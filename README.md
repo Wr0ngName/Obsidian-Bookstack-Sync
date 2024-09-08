@@ -27,6 +27,12 @@ For Windows:
 - winget install Schniz.fnm
 - fnm env --use-on-cd | Out-String | Invoke-Expression
 - fnm use --install-if-missing 20
+- npm install form-data --save
+- npm install typescript --save
+- npm install tslib --save
+- npm install obsidian --save
+- npm install builtin-modules --save
+- npm install
 - cls; npm run build; cp "main.js" "..\obsidian_vault\bookstack\.obsidian\plugins\bookstack-sync"
 
 And don't forget to reload BookStack for changes to be effective.
