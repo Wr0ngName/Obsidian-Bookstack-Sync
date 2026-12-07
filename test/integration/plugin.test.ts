@@ -3,7 +3,7 @@
  * in-memory Obsidian mock against the docker BookStack.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { App, notices, openedModals, TFile } from "../support/obsidian-mock";
+import { App, Menu, notices, openedModals, TFile } from "../support/obsidian-mock";
 import BookStackSyncPlugin from "../../src/main";
 import { BOOKSTACK_URL, makeClient, seedRemote, TOKEN_ID, TOKEN_SECRET, waitForBookStack, wipeBookStack } from "../support/harness";
 
@@ -219,6 +219,57 @@ describe("plugin end-to-end", () => {
 		expect(Buffer.from(f.bytes!).equals(png)).toBe(true);
 		await within(plugin.syncNow());
 		expect(app.vault.paths().filter((p) => p.startsWith("_attachments/"))).toEqual(["_attachments/shot.png"]);
+	});
+
+	it("edits BookStack permissions from the note/folder menu and the command", async () => {
+		const { book, p1 } = await seedRemote(api, "Shelf");
+		await start(settings());
+		await within(plugin.syncNow());
+		await app.vault.userWrite("Unsynced/x.md", "x");
+
+		// right-click: only synced items get the entry
+		const menuFor = (path: string) => {
+			const menu = new Menu();
+			app.workspace.trigger("file-menu", menu, app.vault.getAbstractFileByPath(path));
+			return menu.items.map((i) => i.title);
+		};
+		expect(menuFor("Shelf/Book A")).toEqual(["BookStack permissions…"]);
+		expect(menuFor("Shelf/Book A/Intro.md")).toEqual(["BookStack permissions…"]);
+		expect(menuFor("Unsynced/x.md")).toEqual([]);
+
+		// restrict the book: viewers cannot see it
+		const modal = (await plugin.openPermissions("Shelf/Book A"))!;
+		expect(modal).not.toBeNull();
+		expect(modal.form.inheriting).toBe(true);
+		modal.form.setInheriting(false);
+		modal.form.setFallback("view", true);
+		modal.form.addRole(modal.form.addableRoles().find((r) => r.display_name === "Viewer")!);
+		modal.form.setRole(3, "view", false);
+		expect(await modal.save()).toBe(true);
+		const bookPerms = await api.getPermissions("book", book.id);
+		expect(bookPerms.fallback_permissions).toMatchObject({ inheriting: false, view: true, update: false });
+		expect(bookPerms.role_permissions).toEqual([expect.objectContaining({ role_id: 3, view: false })]);
+
+		// command on the active note: let editors edit this page only
+		app.workspace.activeFile = app.vault.getAbstractFileByPath("Shelf/Book A/Intro.md") as TFile;
+		const cmd = (plugin as unknown as { commands: { id: string; checkCallback?: (c: boolean) => boolean }[] }).commands.find((c) => c.id === "bookstack-permissions")!;
+		expect(cmd.checkCallback!(true)).toBe(true);
+		const pageModal = (await plugin.openPermissions("Shelf/Book A/Intro.md"))!;
+		pageModal.form.addRole(pageModal.form.addableRoles().find((r) => r.display_name === "Editor")!);
+		pageModal.form.setRole(2, "update", true);
+		expect(await pageModal.save()).toBe(true);
+		expect((await api.getPermissions("page", p1.id)).role_permissions).toEqual([
+			expect.objectContaining({ role_id: 2, view: true, update: true }),
+		]);
+
+		// syncing afterwards leaves them alone
+		await app.vault.modify(app.vault.getAbstractFileByPath("Shelf/Book A/Intro.md") as TFile, "edited\n");
+		await within(plugin.syncNow());
+		expect((await api.getPermissions("page", p1.id)).role_permissions).toHaveLength(1);
+		expect((await api.getPermissions("book", book.id)).fallback_permissions.inheriting).toBe(false);
+
+		app.workspace.activeFile = app.vault.getAbstractFileByPath("Unsynced/x.md") as TFile;
+		expect(cmd.checkCallback!(true)).toBe(false);
 	});
 
 	it("reports configuration problems instead of crashing", async () => {

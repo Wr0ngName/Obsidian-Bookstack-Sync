@@ -110,7 +110,7 @@ export class Vault {
 	on(name: string, cb: Handler) {
 		if (!this.handlers.has(name)) this.handlers.set(name, new Set());
 		this.handlers.get(name)!.add(cb);
-		return { name, cb };
+		return { name, cb, source: this };
 	}
 	offref(ref: { name: string; cb: Handler }) {
 		this.handlers.get(ref.name)?.delete(ref.cb);
@@ -289,8 +289,49 @@ export class FileManager {
 	}
 }
 
+export class MenuItem {
+	title = "";
+	icon = "";
+	handler: (() => void) | null = null;
+	setTitle(t: string) {
+		this.title = t;
+		return this;
+	}
+	setIcon(i: string) {
+		this.icon = i;
+		return this;
+	}
+	onClick(cb: () => void) {
+		this.handler = cb;
+		return this;
+	}
+}
+
+export class Menu {
+	items: MenuItem[] = [];
+	addItem(cb: (item: MenuItem) => unknown) {
+		const item = new MenuItem();
+		cb(item);
+		this.items.push(item);
+		return this;
+	}
+}
+
 export class Workspace {
 	private ready: (() => void)[] = [];
+	private handlers = new Map<string, Set<Handler>>();
+	activeFile: TFile | null = null;
+	on(name: string, cb: Handler) {
+		if (!this.handlers.has(name)) this.handlers.set(name, new Set());
+		this.handlers.get(name)!.add(cb);
+		return { name, cb, source: this };
+	}
+	offref(ref: { name: string; cb: Handler }) {
+		this.handlers.get(ref.name)?.delete(ref.cb);
+	}
+	trigger(name: string, ...args: any[]) {
+		for (const cb of this.handlers.get(name) ?? []) cb(...args);
+	}
 	layoutReady = false;
 	onLayoutReady(cb: () => void) {
 		if (this.layoutReady) cb();
@@ -301,7 +342,7 @@ export class Workspace {
 		for (const cb of this.ready.splice(0)) cb();
 	}
 	getActiveFile() {
-		return null;
+		return this.activeFile;
 	}
 }
 
@@ -332,9 +373,8 @@ export class Component {
 	register(cb: () => void) {
 		this.cleanups.push(cb);
 	}
-	registerEvent(ref: { name: string; cb: Handler }) {
-		const vault = (this as any).app?.vault as Vault | undefined;
-		this.cleanups.push(() => vault?.offref(ref));
+	registerEvent(ref: { name: string; cb: Handler; source?: { offref(r: unknown): void } }) {
+		this.cleanups.push(() => ref.source?.offref(ref));
 	}
 	registerDomEvent(_el: any, _type: string, _cb: any) {}
 	registerInterval(id: number) {
@@ -348,7 +388,7 @@ export class Component {
 
 export class Plugin extends Component {
 	settings?: unknown;
-	commands: { id: string; name: string; callback: () => void }[] = [];
+	commands: { id: string; name: string; callback?: () => void; checkCallback?: (checking: boolean) => boolean }[] = [];
 	statusBar: any[] = [];
 	data: unknown = null;
 	constructor(
@@ -357,7 +397,7 @@ export class Plugin extends Component {
 	) {
 		super();
 	}
-	addCommand(c: { id: string; name: string; callback: () => void }) {
+	addCommand(c: { id: string; name: string; callback?: () => void; checkCallback?: (checking: boolean) => boolean }) {
 		this.commands.push(c);
 		return c;
 	}

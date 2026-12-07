@@ -84,6 +84,25 @@ describe("images and attachments", () => {
 		expect(gallery.data).toHaveLength(0);
 	});
 
+	it("keeps the BookStack image when the picture is moved in the vault (no re-upload)", async () => {
+		await ctx.sync();
+		const { id, markdown } = await pageMarkdown("mmWave Radar");
+		const before = await ctx.api.request<{ data: { id: number; url: string }[] }>("GET", `image-gallery?filter[uploaded_to]=${id}`);
+		expect(before.data).toHaveLength(1);
+		// move both files next to the note (note text unchanged: links resolve by name)
+		await ctx.vault.put("DIY/NodeMCU/Projects/_attachments/mmwave_radar.png", PNG1);
+		await ctx.vault.rm("mmwave_radar.png");
+		await ctx.vault.put("DIY/NodeMCU/Projects/_attachments/radar datasheet.pdf", "%PDF-1.4 fake");
+		await ctx.vault.rm("DIY/NodeMCU/_attachments");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect((await pageMarkdown("mmWave Radar")).markdown).toBe(markdown); // same URLs
+		const after = await ctx.api.request<{ data: { id: number; url: string }[] }>("GET", `image-gallery?filter[uploaded_to]=${id}`);
+		expect(after.data.map((i) => i.id)).toEqual(before.data.map((i) => i.id));
+		expect(changes(await ctx.sync())).toBe(0);
+		expect(await ctx.vault.read(NOTE)).toBe(TEXT);
+	});
+
 	it("converts our URLs back to Obsidian embeds when pulling remote edits", async () => {
 		await ctx.sync();
 		const { id, markdown } = await pageMarkdown("mmWave Radar");

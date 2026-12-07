@@ -1,11 +1,13 @@
-import { normalizePath, Notice, Plugin, TAbstractFile, TFolder } from "obsidian";
-import { BookStackClient, BookStackError, validateBaseUrl } from "./core/bookstack-api";
+import { Menu, normalizePath, Notice, Plugin, TAbstractFile, TFolder } from "obsidian";
+import { ApiRole, BookStackClient, BookStackError, validateBaseUrl } from "./core/bookstack-api";
+import { PermissionsForm } from "./core/permissions";
 import { Resolution, runSync, SyncReport } from "./core/engine";
 import { ConsoleLogger } from "./core/logger";
 import { SyncScheduler } from "./core/scheduler";
 import { loadState, StateStore } from "./core/state";
 import { ObsidianVault, obsidianTransport, SelfOps } from "./obsidian/adapters";
 import { ConfirmDeletionModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
+import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
 import { BookStackSyncSettings, isInTargets, normalizeSettings } from "./settings";
 
@@ -45,6 +47,28 @@ export default class BookStackSyncPlugin extends Plugin {
 
 		this.addCommand({ id: "batch-sync-notes", name: "Sync now", callback: () => void this.syncNow() });
 		this.addCommand({ id: "show-last-report", name: "Show last sync report", callback: () => this.showReport() });
+		this.addCommand({
+			id: "bookstack-permissions",
+			name: "BookStack permissions of the current note",
+			checkCallback: (checking) => {
+				const f = this.app.workspace.getActiveFile();
+				if (!f || !this.syncState.getByPath(f.path)) return false;
+				if (!checking) void this.openPermissions(f.path);
+				return true;
+			},
+		});
+		// right-click on a synced note or folder
+		this.registerEvent(
+			this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile) => {
+				if (!this.syncState.getByPath(file.path)) return;
+				menu.addItem((item) =>
+					item
+						.setTitle("BookStack permissions…")
+						.setIcon("lock")
+						.onClick(() => void this.openPermissions(file.path)),
+				);
+			}),
+		);
 
 		this.addSettingTab(new BookStackSyncSettingTab(this.app, this));
 
@@ -291,6 +315,40 @@ export default class BookStackSyncPlugin extends Plugin {
 			{ label: "Errors", items: r.errors.map((e) => `${e.path}: ${e.message}`) },
 			{ label: "Warnings", items: r.warnings },
 		]).open();
+	}
+
+	// ============================================================= permissions
+
+	/** Open the permissions dialog for a synced note/folder. Returns the dialog (null if not possible). */
+	async openPermissions(path: string): Promise<PermissionsModal | null> {
+		const entry = this.syncState.getByPath(path);
+		if (!entry) {
+			new Notice("BookStack: this item is not synced with BookStack yet — run Sync now first.");
+			return null;
+		}
+		const api = this.makeClient();
+		try {
+			const current = await api.getPermissions(entry.type, entry.id);
+			let roles: ApiRole[] | null = null;
+			try {
+				roles = await api.listRoles();
+			} catch (e) {
+				if (!(e instanceof BookStackError && e.kind === "auth")) throw e;
+			}
+			const form = new PermissionsForm(entry.type, current, roles);
+			const modal = new PermissionsModal(this.app, form, entry.name, async (f) => {
+				await api.setPermissions(entry.type, entry.id, f.toPayload());
+			});
+			modal.open();
+			return modal;
+		} catch (e) {
+			const msg =
+				e instanceof BookStackError && e.kind === "auth"
+					? "the API token's user is not allowed to manage permissions of this item"
+					: (e as Error).message;
+			new Notice(`BookStack: cannot open permissions — ${msg}`, 10000);
+			return null;
+		}
 	}
 
 	// =================================================================== state

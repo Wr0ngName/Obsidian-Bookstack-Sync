@@ -68,6 +68,34 @@ export interface ApiPageDetail extends ApiPage {
 	tags?: { name: string; value: string; order?: number }[];
 }
 
+export type PermissionTarget = "bookshelf" | "book" | "chapter" | "page";
+
+export interface ApiPermissionFlags {
+	view: boolean;
+	create: boolean;
+	update: boolean;
+	delete: boolean;
+}
+export interface ApiRolePermission extends ApiPermissionFlags {
+	role_id: number;
+	role?: { id: number; display_name: string };
+}
+export interface ApiContentPermissions {
+	owner: { id: number; name: string; slug?: string };
+	role_permissions: ApiRolePermission[];
+	fallback_permissions: { inheriting: boolean } & Partial<Record<keyof ApiPermissionFlags, boolean | null>>;
+}
+export interface ApiPermissionsUpdate {
+	owner_id?: number;
+	role_permissions: (ApiPermissionFlags & { role_id: number })[];
+	fallback_permissions: { inheriting: boolean } & Partial<ApiPermissionFlags>;
+}
+export interface ApiRole {
+	id: number;
+	display_name: string;
+	system_name?: string | null;
+}
+
 export interface ApiImage {
 	id: number;
 	name: string;
@@ -444,6 +472,19 @@ export class BookStackClient {
 	}
 	getAttachment(id: number): Promise<ApiAttachment> {
 		return this.request<ApiAttachment>("GET", `attachments/${id}`);
+	}
+
+	// ---------------------------------------------------------- permissions
+
+	getPermissions(type: PermissionTarget, id: number): Promise<ApiContentPermissions> {
+		return this.request<ApiContentPermissions>("GET", `content-permissions/${type}/${id}`);
+	}
+	setPermissions(type: PermissionTarget, id: number, body: ApiPermissionsUpdate): Promise<ApiContentPermissions> {
+		return this.request<ApiContentPermissions>("PUT", `content-permissions/${type}/${id}`, body);
+	}
+	/** Needs the "Manage roles" permission; callers must cope with an auth error. */
+	async listRoles(): Promise<ApiRole[]> {
+		return this.listAll<ApiRole>("roles");
 	}
 
 	attachmentUrl(id: number): string {

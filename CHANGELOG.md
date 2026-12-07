@@ -19,6 +19,8 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 ### Added
 - Images embedded in notes are uploaded to the page's BookStack image gallery and shown inline; other linked files become page attachments. Links are converted back when pulling, so notes stay unchanged.
 - Images and linked attachments of BookStack pages are downloaded into the vault's attachment folder when pulling and linked as `![[…]]`/`[[…]]` (size limit setting, shared images downloaded once, never deleted from BookStack).
+- BookStack permissions dialog for synced notes and folders (right-click → *BookStack permissions…*, or command): inheritance, “everyone else” and per-role view/create/edit/delete, applied immediately.
+- A picture or attachment moved/renamed in the vault keeps its BookStack image/attachment (matched by content) instead of being uploaded again.
 - Folders without notes (attachment folders) are never turned into books/chapters; “Ignored files and folders” setting (default `*.excalidraw.md`).
 - Three-way change detection, rename/move propagation both ways (including moves made outside Obsidian).
 - Conflict dialog with both versions side by side, “apply to all”, and a conflict policy setting.
