@@ -1,0 +1,276 @@
+/**
+ * Persistent sync state: one Entry per linked (BookStack item ⇄ vault path) pair,
+ * holding the baseline observed at the last successful sync of that item.
+ *
+ * Change detection is three-way and never compares clocks across machines:
+ *   local changed  ⇔ hash(local text) ≠ entry.hash          (pages)
+ *                    basename/parent of path ≠ baseline      (structure)
+ *   remote changed ⇔ page rev (updated_at#revision_count) ≠ entry.rev
+ *                    remote name/parent ≠ entry.name/parent
+ */
+import { basename, dirname, normalizePath, rebase } from "./names";
+
+export type ItemType = "bookshelf" | "book" | "chapter" | "page";
+export const TYPE_ORDER: Record<ItemType, number> = { bookshelf: 0, book: 1, chapter: 2, page: 3 };
+
+export const keyOf = (type: ItemType, id: number): string => `${type}:${id}`;
+
+export interface Entry {
+	type: ItemType;
+	id: number;
+	/** Current local path (follows local renames reported by the vault). */
+	path: string;
+	/** Local path at the last sync of this item. */
+	syncedPath: string;
+	/** Remote name at last sync. */
+	name: string;
+	/** Key of the remote parent at last sync (undefined for shelves). */
+	parent?: string;
+	/** Pages: remote revision marker at last sync. */
+	rev?: string;
+	/** Pages: hash of the local note at last sync. */
+	hash?: string;
+	/** Pages: local mtime at last sync (fast path to skip reading unchanged files). */
+	mtime?: number;
+	/** Set on entries migrated from v1 until their first reconciliation (epoch ms of v1 lastSynced). */
+	legacySyncedAt?: number;
+}
+
+export interface RenameHint {
+	from: string;
+	to: string;
+}
+
+export interface StateData {
+	version: 2;
+	entries: Entry[];
+	hints: RenameHint[];
+	lastSuccess?: string;
+}
+
+export const LEGACY_NAME = "\u0000legacy";
+
+export class StateStore {
+	private byKey = new Map<string, Entry>();
+	private byPath = new Map<string, Entry>();
+	hints: RenameHint[] = [];
+	lastSuccess?: string;
+	dirty = false;
+
+	constructor(data?: StateData) {
+		if (data) {
+			for (const e of data.entries) this.add(e);
+			this.hints = [...(data.hints ?? [])];
+			this.lastSuccess = data.lastSuccess;
+		}
+		this.dirty = false;
+	}
+
+	get size(): number {
+		return this.byKey.size;
+	}
+	all(): Entry[] {
+		return Array.from(this.byKey.values());
+	}
+	get(key: string): Entry | undefined {
+		return this.byKey.get(key);
+	}
+	getByPath(path: string): Entry | undefined {
+		return this.byPath.get(path);
+	}
+	keyOf(e: Entry): string {
+		return keyOf(e.type, e.id);
+	}
+
+	/** Adds or replaces the entry for a key; an entry holding the same path is unlinked first. */
+	add(e: Entry): Entry {
+		const key = keyOf(e.type, e.id);
+		const prev = this.byKey.get(key);
+		if (prev) this.byPath.delete(prev.path);
+		const clash = this.byPath.get(e.path);
+		if (clash && keyOf(clash.type, clash.id) !== key) this.remove(clash);
+		this.byKey.set(key, e);
+		this.byPath.set(e.path, e);
+		this.dirty = true;
+		return e;
+	}
+
+	remove(e: Entry): void {
+		const key = keyOf(e.type, e.id);
+		if (this.byKey.get(key) === e) this.byKey.delete(key);
+		if (this.byPath.get(e.path) === e) this.byPath.delete(e.path);
+		this.dirty = true;
+	}
+
+	setPath(e: Entry, path: string): void {
+		if (e.path === path) return;
+		if (this.byPath.get(e.path) === e) this.byPath.delete(e.path);
+		e.path = path;
+		const clash = this.byPath.get(path);
+		if (clash && clash !== e) this.remove(clash);
+		this.byPath.set(path, e);
+		this.dirty = true;
+	}
+
+	/** Entries located under `path` (excluding the item at `path`). */
+	descendants(path: string): Entry[] {
+		const prefix = path + "/";
+		return this.all().filter((e) => e.path.startsWith(prefix));
+	}
+
+	/** Rewrite current paths of an item and everything below it. */
+	relocate(from: string, to: string): void {
+		if (from === to) return;
+		const moved = this.all()
+			.map((e) => ({ e, p: rebase(e.path, from, to) }))
+			.filter((x): x is { e: Entry; p: string } => x.p !== null);
+		for (const { e } of moved) if (this.byPath.get(e.path) === e) this.byPath.delete(e.path);
+		for (const { e, p } of moved) {
+			e.path = p;
+			const clash = this.byPath.get(p);
+			if (clash && clash !== e) this.remove(clash);
+			this.byPath.set(p, e);
+		}
+		if (moved.length) this.dirty = true;
+	}
+
+	/** Rewrite baseline paths too — used after the engine itself moved things on disk. */
+	relocateSynced(from: string, to: string): void {
+		for (const e of this.all()) {
+			const p = rebase(e.syncedPath, from, to);
+			if (p !== null) e.syncedPath = p;
+		}
+		this.dirty = true;
+	}
+
+	addHint(from: string, to: string): void {
+		this.hints.push({ from: normalizePath(from), to: normalizePath(to) });
+		this.dirty = true;
+	}
+
+	/** Apply queued vault renames to current paths. Returns number applied. */
+	applyHints(): number {
+		const hints = this.hints;
+		this.hints = [];
+		for (const h of hints) this.relocate(h.from, h.to);
+		if (hints.length) this.dirty = true;
+		return hints.length;
+	}
+
+	toJSON(): StateData {
+		return {
+			version: 2,
+			entries: this.all().sort((a, b) => a.path.localeCompare(b.path)),
+			hints: this.hints,
+			lastSuccess: this.lastSuccess,
+		};
+	}
+}
+
+// ---------------------------------------------------------------- loading
+
+interface V1Local {
+	path: string;
+	lastSynced?: string;
+	lastModified?: string;
+}
+interface V1Remote {
+	type: string;
+	id: number;
+	name: string;
+	shelfId?: number;
+	bookId?: number;
+	chapterId?: number;
+}
+interface V1Data {
+	local?: V1Local[];
+	remote?: V1Remote[];
+	mapping?: { type: string; id: number; path: string }[];
+}
+
+function parseV1Date(s: string | undefined): number {
+	if (!s) return 0;
+	// v1 stored Date.toString(): "Sun Sep 08 2024 13:53:37 GMT+0200 (localised zone name)"
+	const t = Date.parse(s.replace(/\s*\(.*\)\s*$/, ""));
+	return Number.isNaN(t) ? 0 : t;
+}
+
+function isItemType(t: string): t is ItemType {
+	return t === "bookshelf" || t === "book" || t === "chapter" || t === "page";
+}
+
+/**
+ * Convert the v1 database. Only mappings whose local AND remote records exist are
+ * kept; anything inconsistent is dropped (it will be re-paired by path or created),
+ * so a corrupted v1 file can never cause deletions.
+ */
+export function migrateV1(v1: V1Data): StateData {
+	const locals = new Map((v1.local ?? []).filter((l) => l && typeof l.path === "string").map((l) => [l.path, l]));
+	const remotes = new Map(
+		(v1.remote ?? []).filter((r) => r && isItemType(r.type)).map((r) => [keyOf(r.type as ItemType, r.id), r]),
+	);
+	const usedPaths = new Set<string>();
+	const usedKeys = new Set<string>();
+	const entries: Entry[] = [];
+
+	for (const m of v1.mapping ?? []) {
+		if (!m || !isItemType(m.type) || typeof m.id !== "number" || typeof m.path !== "string") continue;
+		const key = keyOf(m.type, m.id);
+		const path = normalizePath(m.path);
+		const local = locals.get(m.path);
+		const remote = remotes.get(key);
+		if (!local || !remote || usedKeys.has(key) || usedPaths.has(path) || path === "") continue;
+		usedKeys.add(key);
+		usedPaths.add(path);
+		let parent: string | undefined;
+		if (m.type === "page") parent = remote.chapterId ? keyOf("chapter", remote.chapterId) : remote.bookId ? keyOf("book", remote.bookId) : undefined;
+		else if (m.type === "chapter") parent = remote.bookId ? keyOf("book", remote.bookId) : undefined;
+		else if (m.type === "book") parent = remote.shelfId ? keyOf("bookshelf", remote.shelfId) : undefined;
+		entries.push({
+			type: m.type,
+			id: m.id,
+			path,
+			syncedPath: path,
+			name: remote.name ?? LEGACY_NAME,
+			parent,
+			legacySyncedAt: parseV1Date(local.lastSynced),
+		});
+	}
+	return { version: 2, entries, hints: [] };
+}
+
+export interface LoadResult {
+	state: StateStore;
+	migratedFrom?: 1;
+	/** Set when the file existed but could not be parsed; caller should back it up. */
+	corrupt?: boolean;
+}
+
+export function loadState(raw: string | null): LoadResult {
+	if (raw === null || raw.trim() === "") return { state: new StateStore() };
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return { state: new StateStore(), corrupt: true };
+	}
+	const obj = parsed as Partial<StateData> & V1Data;
+	if (obj && obj.version === 2 && Array.isArray(obj.entries)) {
+		const valid = obj.entries.filter(
+			(e) => e && isItemType(e.type) && typeof e.id === "number" && typeof e.path === "string" && e.path !== "",
+		);
+		for (const e of valid) {
+			e.path = normalizePath(e.path);
+			e.syncedPath = normalizePath(e.syncedPath ?? e.path);
+		}
+		return { state: new StateStore({ version: 2, entries: valid, hints: obj.hints ?? [], lastSuccess: obj.lastSuccess }) };
+	}
+	if (obj && (Array.isArray(obj.mapping) || Array.isArray(obj.local))) {
+		const s = new StateStore(migrateV1(obj));
+		s.dirty = true;
+		return { state: s, migratedFrom: 1 };
+	}
+	return { state: new StateStore(), corrupt: true };
+}
+
+export { basename, dirname };

@@ -1,0 +1,74 @@
+/** Path / name helpers. Vault paths are always '/'-separated and relative (no leading '/'). */
+
+const INVALID = /[\\/*"<>:|?]/g; // kept identical to v1 so existing files keep matching
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/g;
+const MAX_SEGMENT = 200;
+
+/** Turn a BookStack name into a safe file/folder name (no extension). */
+export function sanitizeName(name: string | undefined | null): string {
+	let n = String(name ?? "")
+		.replace(CONTROL, "")
+		.replace(INVALID, "_")
+		.trim();
+	n = n.replace(/[. ]+$/, ""); // Windows strips trailing dots/spaces
+	if (n.startsWith(".")) n = "_" + n.slice(1); // dot-files are hidden from Obsidian
+	if (Array.from(n).length > MAX_SEGMENT) n = Array.from(n).slice(0, MAX_SEGMENT).join("").trim();
+	return n === "" ? "Untitled" : n;
+}
+
+export function normalizePath(p: string): string {
+	return p
+		.replace(/\\/g, "/")
+		.replace(/\/{2,}/g, "/")
+		.replace(/^\/+|\/+$/g, "");
+}
+
+export function dirname(p: string): string {
+	const i = p.lastIndexOf("/");
+	return i === -1 ? "" : p.slice(0, i);
+}
+
+export function basename(p: string): string {
+	const i = p.lastIndexOf("/");
+	return i === -1 ? p : p.slice(i + 1);
+}
+
+export function joinPath(dir: string, name: string): string {
+	return dir === "" ? name : `${dir}/${name}`;
+}
+
+export function stripMd(name: string): string {
+	return name.toLowerCase().endsWith(".md") ? name.slice(0, -3) : name;
+}
+
+export function isMarkdown(p: string): boolean {
+	return p.toLowerCase().endsWith(".md");
+}
+
+export function depth(p: string): number {
+	return p === "" ? 0 : p.split("/").length;
+}
+
+export function isSameOrUnder(path: string, root: string): boolean {
+	return path === root || path.startsWith(root + "/");
+}
+
+/** Replace `from` prefix with `to` if `path` is `from` or under it; otherwise null. */
+export function rebase(path: string, from: string, to: string): string | null {
+	if (path === from) return to;
+	if (path.startsWith(from + "/")) return to + path.slice(from.length);
+	return null;
+}
+
+/**
+ * Pick a free path `dir/name[ (n)]ext`, comparing case-insensitively because
+ * Windows and macOS file systems are case-insensitive.
+ */
+export function uniquePath(dir: string, name: string, ext: string, taken: (lowerPath: string) => boolean): string {
+	for (let i = 1; i < 1000; i++) {
+		const candidate = joinPath(dir, i === 1 ? `${name}${ext}` : `${name} (${i})${ext}`);
+		if (!taken(candidate.toLowerCase())) return candidate;
+	}
+	throw new Error(`Cannot find a free name for ${joinPath(dir, name + ext)}`);
+}

@@ -1,0 +1,173 @@
+import { describe, expect, it } from "vitest";
+import {
+	BookStackClient,
+	BookStackError,
+	normalizeBaseUrl,
+	stripExportHeader,
+	truncateName,
+	validateBaseUrl,
+} from "../../src/core/bookstack-api";
+import { HttpRequest, HttpResponse } from "../../src/core/http";
+
+type Handler = (req: HttpRequest) => HttpResponse | Promise<HttpResponse> | Error;
+
+function client(handlers: Handler[], opts: { baseUrl?: string } = {}) {
+	const calls: HttpRequest[] = [];
+	const sleeps: number[] = [];
+	let i = 0;
+	const c = new BookStackClient({
+		baseUrl: opts.baseUrl ?? "https://bs.test/",
+		tokenId: " id ",
+		tokenSecret: "secret",
+		transport: async (req) => {
+			calls.push(req);
+			const h = handlers[Math.min(i++, handlers.length - 1)];
+			const r = await h(req);
+			if (r instanceof Error) throw r;
+			return r;
+		},
+		sleep: async (ms) => {
+			sleeps.push(ms);
+		},
+	});
+	return { c, calls, sleeps };
+}
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpResponse => ({
+	status,
+	headers,
+	text: typeof body === "string" ? body : JSON.stringify(body),
+});
+
+describe("BookStackClient", () => {
+	it("sends auth and builds URLs from a sloppy base URL", async () => {
+		const { c, calls } = client([() => json(200, { data: [], total: 0 })], { baseUrl: " https://bs.test/api/ " });
+		await c.listShelves();
+		expect(calls[0].url).toBe("https://bs.test/api/shelves?count=500&offset=0");
+		expect(calls[0].headers.Authorization).toBe("Token id:secret");
+	});
+
+	it("paginates until total is reached", async () => {
+		const page = (n: number, from: number) => Array.from({ length: n }, (_, k) => ({ id: from + k, name: `b${from + k}` }));
+		const { c, calls } = client([
+			() => json(200, { data: page(500, 0), total: 700 }),
+			() => json(200, { data: page(200, 500), total: 700 }),
+		]);
+		const books = await c.listBooks();
+		expect(books).toHaveLength(700);
+		expect(calls.map((x) => x.url.split("?")[1])).toEqual(["count=500&offset=0", "count=500&offset=500"]);
+	});
+
+	it("filters draft pages", async () => {
+		const { c } = client([() => json(200, { data: [{ id: 1, draft: false }, { id: 2, draft: true }], total: 2 })]);
+		expect((await c.listPages()).map((p) => p.id)).toEqual([1]);
+	});
+
+	it("retries 429 honouring Retry-After, then succeeds", async () => {
+		const { c, sleeps } = client([
+			() => json(429, { error: { message: "Too many" } }, { "retry-after": "3" }),
+			() => json(200, { data: [], total: 0 }),
+		]);
+		await c.listChapters();
+		expect(sleeps).toEqual([3250]);
+	});
+
+	it("retries 5xx and network errors with exponential back-off", async () => {
+		const { c, sleeps } = client([
+			() => new Error("ECONNRESET"),
+			() => json(503, "down"),
+			() => json(500, "boom"),
+			() => json(200, { data: [], total: 0 }),
+		]);
+		await c.listBooks();
+		expect(sleeps).toEqual([500, 1000, 2000]);
+	});
+
+	it("gives up with typed errors", async () => {
+		await expect(client([() => new Error("ENOTFOUND")]).c.listBooks()).rejects.toMatchObject({ kind: "network" });
+		await expect(client([() => json(429, "")]).c.listBooks()).rejects.toMatchObject({ kind: "rate_limit" });
+		await expect(client([() => json(401, { error: { message: "No token" } })]).c.listBooks()).rejects.toMatchObject({
+			kind: "auth",
+			status: 401,
+		});
+		await expect(client([() => json(404, { error: { message: "nope" } })]).c.getPage(1)).rejects.toMatchObject({
+			kind: "not_found",
+		});
+		const v = await client([() => json(422, { error: { message: "invalid", validation: { name: ["too long"] } } })])
+			.c.createBook("x")
+			.catch((e) => e);
+		expect(v).toBeInstanceOf(BookStackError);
+		expect(v.kind).toBe("validation");
+		expect(v.message).toContain("too long");
+		expect(v.fatal).toBe(false);
+	});
+
+	it("reports an HTML login page (wrong base URL) as a config error", async () => {
+		await expect(client([() => json(200, "<html>login</html>")]).c.listBooks()).rejects.toMatchObject({ kind: "config" });
+	});
+
+	it("refuses to run without a valid base URL", async () => {
+		await expect(client([() => json(200, {})], { baseUrl: "bs.test" }).c.listBooks()).rejects.toMatchObject({
+			kind: "config",
+		});
+	});
+
+	it("sends empty content as an empty paragraph (BookStack rejects blank markdown)", async () => {
+		const { c, calls } = client([() => json(200, { id: 1 })]);
+		await c.createPage({ book_id: 3 }, "n", "  \n", []);
+		expect(JSON.parse(calls[0].body!)).toEqual({ book_id: 3, name: "n", html: "<p></p>", tags: [] });
+	});
+
+	it("moves pages with chapter_id taking precedence over book_id", async () => {
+		const { c, calls } = client([() => json(200, { id: 1 })]);
+		await c.updatePage(1, { chapter_id: 5, book_id: 2 });
+		expect(JSON.parse(calls[0].body!)).toEqual({ chapter_id: 5 });
+	});
+
+	it("reads markdown pages directly and converts WYSIWYG pages via export", async () => {
+		const md = client([
+			() => json(200, { id: 1, name: "P", editor: "markdown", markdown: "body", book_id: 2, chapter_id: null, updated_at: "u", revision_count: 3, tags: [{ name: "a", value: "" }] }),
+		]);
+		expect(await md.c.getPageContent(1)).toEqual({
+			id: 1,
+			name: "P",
+			book_id: 2,
+			chapter_id: null,
+			markdown: "body",
+			tags: [{ name: "a", value: "" }],
+			rev: "u#3",
+		});
+		const html = client([
+			() => json(200, { id: 1, name: "P", editor: "wysiwyg", markdown: "", book_id: 2, chapter_id: 0, updated_at: "u" }),
+			() => json(200, "# P\n\nConverted"),
+		]);
+		const r = await html.c.getPageContent(1);
+		expect(r.markdown).toBe("Converted");
+		expect(r.chapter_id).toBeNull();
+		expect(html.calls[1].url).toMatch(/pages\/1\/export\/markdown$/);
+	});
+
+	it("adds a book to a shelf without dropping existing books", async () => {
+		const { c, calls } = client([() => json(200, { id: 9, books: [{ id: 1 }, { id: 2 }] }), () => json(200, { id: 9 })]);
+		await c.addBookToShelf(9, 3);
+		expect(JSON.parse(calls[1].body!)).toEqual({ books: [1, 2, 3] });
+	});
+});
+
+describe("helpers", () => {
+	it("normalizes and validates base URLs", () => {
+		expect(normalizeBaseUrl("https://x.y/api/")).toBe("https://x.y");
+		expect(validateBaseUrl("")).toMatch(/not set/);
+		expect(validateBaseUrl("ftp://x")).toMatch(/http/);
+		expect(validateBaseUrl("http://localhost:6875")).toBeNull();
+	});
+	it("truncates names to 255 characters", () => {
+		expect(truncateName("x".repeat(300))).toHaveLength(255);
+		expect(truncateName("  a  ")).toBe("a");
+	});
+	it("strips only the matching export header", () => {
+		expect(stripExportHeader("# Title\n\nBody", "Title")).toBe("Body");
+		expect(stripExportHeader("# Other\n\nBody", "Title")).toBe("# Other\n\nBody");
+		expect(stripExportHeader("# Title", "Title")).toBe("");
+	});
+});
