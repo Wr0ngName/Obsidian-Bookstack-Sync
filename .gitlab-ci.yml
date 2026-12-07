@@ -81,7 +81,10 @@ build:
   script:
     - npm run build
     - test -s main.js
-    - node -e "const m=require('./manifest.json'); if(!m.id||!m.version||!m.minAppVersion) process.exit(1)"
+    - node -e "const m=JSON.parse(require('fs').readFileSync('manifest.json','utf8')); if(!m.id||!m.version||!m.minAppVersion) process.exit(1)"
+    # load the real bundle like Obsidian does (CommonJS, host-provided `obsidian`)
+    - npx esbuild test/support/obsidian-mock.ts --bundle --platform=node --format=cjs --outfile=.smoke/obsidian.cjs --log-level=warning
+    - node scripts/smoke-bundle.cjs
     - ls -l main.js manifest.json
   artifacts:
     name: "bookstack-sync-$CI_COMMIT_REF_SLUG"
