@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findAssetRefs, hashBytes, remoteToken, toLocalMarkdown, toRemoteMarkdown } from "../../src/core/assets";
+import { base64ToBytes, findAssetRefs, findRemoteAssetRefs, hashBytes, remoteToken, toLocalMarkdown, toRemoteMarkdown } from "../../src/core/assets";
 import { resolveLinkAmong } from "../../src/core/vault";
 
 describe("findAssetRefs", () => {
@@ -63,6 +63,33 @@ describe("resolveLinkAmong", () => {
 		expect(resolveLinkAmong("deep.pdf", "a.md", files)).toBe("x/y/deep.pdf");
 		expect(resolveLinkAmong("RADAR.PNG", "a.md", files)).toBe("radar.png");
 		expect(resolveLinkAmong("missing.png", "a.md", files)).toBeNull();
+	});
+});
+
+describe("findRemoteAssetRefs", () => {
+	it("finds BookStack-hosted images and attachment links, host-independently", () => {
+		const md = [
+			"![a](http://bs.local/uploads/images/gallery/2026-12/x%20y.png)",
+			"![b](https://cdn.example/uploads/images/gallery/2026-12/z.png?v=2)",
+			"![c](https://example.com/pic.png)",
+			"[doc](https://bs.local/attachments/12) [doc again](https://bs.local/attachments/12)",
+			"[site](https://example.com/attachments/notes)",
+			"`![d](http://bs.local/uploads/images/gallery/code.png)`",
+		].join("\n");
+		expect(findRemoteAssetRefs(md)).toEqual([
+			{ kind: "image", url: "http://bs.local/uploads/images/gallery/2026-12/x%20y.png", imagePath: "/uploads/images/gallery/2026-12/x%20y.png" },
+			{ kind: "image", url: "https://cdn.example/uploads/images/gallery/2026-12/z.png?v=2", imagePath: "/uploads/images/gallery/2026-12/z.png" },
+			{ kind: "file", url: "https://bs.local/attachments/12", attachmentId: 12 },
+		]);
+	});
+
+	it("ignores markers when converting back", () => {
+		const url = "http://bs.local/uploads/images/gallery/x.png";
+		expect(toLocalMarkdown(`![a](${url})`, [{ path: "", kind: "image", id: 0, url, token: "", hash: "skipped" }])).toBe(`![a](${url})`);
+	});
+
+	it("decodes base64", () => {
+		expect(Array.from(base64ToBytes("AAH/"))).toEqual([0, 1, 255]);
 	});
 });
 

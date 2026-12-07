@@ -58,6 +58,7 @@ export interface Ctx {
 	confirm: boolean;
 	guard: number;
 	ignore: string[];
+	maxDownloadBytes?: number;
 	renamedTargets: [string, string][];
 	/** Record a vault rename, like the plugin's 'rename' event handler does. */
 	hint(from: string, to: string): void;
@@ -100,6 +101,7 @@ export async function makeCtx(targets: string[]): Promise<Ctx> {
 				direction,
 				deletionGuard: ctx.guard,
 				ignore: ctx.ignore,
+				maxDownloadBytes: ctx.maxDownloadBytes,
 				resolveConflict: async (c) => {
 					ctx.conflicts.push(c);
 					return typeof ctx.resolution === "function" ? await ctx.resolution(c) : ctx.resolution;
@@ -128,7 +130,15 @@ export async function makeCtx(targets: string[]): Promise<Ctx> {
 
 export function changes(r: SyncReport): number {
 	return (
-		r.pushed + r.pulled + r.createdLocal + r.createdRemote + r.renamedOrMoved + r.deletedLocal + r.deletedRemote + r.linked
+		r.pushed +
+		r.pulled +
+		r.createdLocal +
+		r.createdRemote +
+		r.renamedOrMoved +
+		r.deletedLocal +
+		r.deletedRemote +
+		r.linked +
+		r.downloaded
 	);
 }
 

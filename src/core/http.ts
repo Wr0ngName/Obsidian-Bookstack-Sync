@@ -21,6 +21,8 @@ export interface HttpResponse {
 	/** Header names are lower-cased. */
 	headers: Record<string, string>;
 	text: string;
+	/** Raw body; transports should provide it (needed for file downloads). */
+	bytes?: Uint8Array;
 }
 
 export type Transport = (req: HttpRequest) => Promise<HttpResponse>;
@@ -46,7 +48,8 @@ export function createFetchTransport(timeoutMs = 30000): Transport {
 			});
 			const headers: Record<string, string> = {};
 			res.headers.forEach((v, k) => (headers[k.toLowerCase()] = v));
-			return { status: res.status, headers, text: await res.text() };
+			const bytes = new Uint8Array(await res.arrayBuffer());
+			return { status: res.status, headers, text: new TextDecoder().decode(bytes), bytes };
 		} finally {
 			clearTimeout(timer);
 		}

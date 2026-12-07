@@ -128,6 +128,12 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 			"deletionGuard",
 		);
 
+		this.numberSetting(
+			"Download limit for images and attachments (MB)",
+			"Images and attachments used by BookStack pages are downloaded into your attachment folder when pulling. Larger files stay BookStack links (0 = never download).",
+			"maxDownloadMB",
+		);
+
 		// --------------------------------------------------------- targets
 		new Setting(containerEl)
 			.setName("Synced shelves")
@@ -210,7 +216,11 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 			);
 	}
 
-	private numberSetting(name: string, desc: string, key: "pullIntervalSec" | "debounceSec" | "deletionGuard"): void {
+	private numberSetting(
+		name: string,
+		desc: string,
+		key: "pullIntervalSec" | "debounceSec" | "deletionGuard" | "maxDownloadMB",
+	): void {
 		const lim = LIMITS[key];
 		new Setting(this.containerEl)
 			.setName(name)

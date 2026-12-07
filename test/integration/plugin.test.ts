@@ -202,6 +202,25 @@ describe("plugin end-to-end", () => {
 		expect(notices.some((n) => /error/i.test(n))).toBe(false);
 	});
 
+	it("downloads a BookStack image into Obsidian's attachment folder through the adapter", async () => {
+		const { book } = await seedRemote(api, "Shelf");
+		const page = await api.createPage({ book_id: book.id }, "Pictured", "x", []);
+		const png = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+			"base64",
+		);
+		const img = await api.uploadImage(page.id, "shot.png", new Uint8Array(png));
+		await api.updatePage(page.id, { markdown: `![shot](${img.url})` });
+		await start(settings());
+		await within(plugin.syncNow());
+		expect(app.vault.text("Shelf/Book A/Pictured.md")).toBe("![[shot.png]]\n");
+		const f = app.vault.getAbstractFileByPath("_attachments/shot.png") as TFile;
+		expect(f).toBeTruthy();
+		expect(Buffer.from(f.bytes!).equals(png)).toBe(true);
+		await within(plugin.syncNow());
+		expect(app.vault.paths().filter((p) => p.startsWith("_attachments/"))).toEqual(["_attachments/shot.png"]);
+	});
+
 	it("reports configuration problems instead of crashing", async () => {
 		await start(settings({ apiTokenSecret: "" }));
 		await within(plugin.syncNow());

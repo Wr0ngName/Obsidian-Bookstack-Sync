@@ -68,6 +68,24 @@ export interface ApiPageDetail extends ApiPage {
 	tags?: { name: string; value: string; order?: number }[];
 }
 
+export interface ApiImage {
+	id: number;
+	name: string;
+	url: string;
+	path: string;
+	type: string;
+	uploaded_to: number;
+}
+export interface ApiAttachment {
+	id: number;
+	name: string;
+	extension: string;
+	external: boolean;
+	uploaded_to: number;
+	/** base64 file content (uploaded files only) */
+	content?: string;
+}
+
 /** Content of a page as seen by the sync engine. */
 export interface PageContent {
 	id: number;
@@ -152,7 +170,7 @@ export class BookStackClient {
 		return Math.min(500 * 2 ** attempt, this.maxBackoffMs);
 	}
 
-	async request<T>(method: HttpMethod, path: string, body?: unknown, raw = false): Promise<T> {
+	async request<T>(method: HttpMethod, path: string, body?: unknown, raw: boolean | "bytes" = false): Promise<T> {
 		const err = validateBaseUrl(this.baseUrl);
 		if (err) throw new BookStackError("config", err);
 		const url = `${this.baseUrl}/api/${path.replace(/^\/+/, "")}`;
@@ -196,6 +214,7 @@ export class BookStackClient {
 			}
 
 			if (status >= 200 && status < 300) {
+				if (raw === "bytes") return (res.bytes ?? new TextEncoder().encode(res.text)) as unknown as T;
 				if (status === 204 || res.text === "") return undefined as T;
 				if (raw) return res.text as unknown as T;
 				try {
@@ -412,6 +431,21 @@ export class BookStackClient {
 	deleteAttachment(id: number): Promise<void> {
 		return this.request<void>("DELETE", `attachments/${id}`);
 	}
+	/** Image record for an `/uploads/images/...` path (host-independent), or null if not visible. */
+	async findImageByPath(path: string): Promise<ApiImage | null> {
+		const res = await this.request<{ data?: ApiImage[] }>(
+			"GET",
+			`image-gallery?count=1&filter[path]=${encodeURIComponent(path)}`,
+		);
+		return res?.data?.[0] ?? null;
+	}
+	downloadImage(id: number): Promise<Uint8Array> {
+		return this.request<Uint8Array>("GET", `image-gallery/${id}/data`, undefined, "bytes");
+	}
+	getAttachment(id: number): Promise<ApiAttachment> {
+		return this.request<ApiAttachment>("GET", `attachments/${id}`);
+	}
+
 	attachmentUrl(id: number): string {
 		return `${this.baseUrl}/attachments/${id}`;
 	}

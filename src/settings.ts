@@ -24,6 +24,8 @@ export interface BookStackSyncSettings {
 	deletionGuard: number;
 	/** File/folder names never synced (`*`/`?` wildcards). */
 	ignorePatterns: string[];
+	/** Largest image/attachment downloaded from BookStack, in MB (0 = never download). */
+	maxDownloadMB: number;
 }
 
 export const DEFAULT_SETTINGS: BookStackSyncSettings = {
@@ -40,12 +42,14 @@ export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	debounceSec: 5,
 	deletionGuard: 10,
 	ignorePatterns: ["*.excalidraw.md"],
+	maxDownloadMB: 20,
 };
 
 export const LIMITS = {
 	pullIntervalSec: { min: 15, max: 86400 },
 	debounceSec: { min: 1, max: 600 },
 	deletionGuard: { min: 0, max: 100000 },
+	maxDownloadMB: { min: 0, max: 2048 },
 };
 
 function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
@@ -98,6 +102,7 @@ export function normalizeSettings(raw: unknown): BookStackSyncSettings {
 					),
 				)
 			: [...d.ignorePatterns],
+		maxDownloadMB: clampInt(r.maxDownloadMB, LIMITS.maxDownloadMB.min, LIMITS.maxDownloadMB.max, d.maxDownloadMB),
 	};
 }
 

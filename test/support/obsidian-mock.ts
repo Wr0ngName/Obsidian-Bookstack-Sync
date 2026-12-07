@@ -21,8 +21,10 @@ export async function requestUrl(req: { url: string; method?: string; headers?: 
 	const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body });
 	const headers: Record<string, string> = {};
 	res.headers.forEach((v, k) => (headers[k] = v));
-	const text = await res.text();
-	return { status: res.status, headers, text, json: undefined, arrayBuffer: new ArrayBuffer(0) };
+	// like Obsidian's requestUrl: the same body exposed as text and as ArrayBuffer
+	const arrayBuffer = await res.arrayBuffer();
+	const text = new TextDecoder().decode(arrayBuffer);
+	return { status: res.status, headers, text, json: undefined, arrayBuffer };
 }
 
 export class Notice {
@@ -68,6 +70,7 @@ export abstract class TAbstractFile {
 export class TFile extends TAbstractFile {
 	stat = { ctime: 0, mtime: 0, size: 0 };
 	content = "";
+	bytes?: Uint8Array;
 	get basename() {
 		return this.name.replace(/\.[^.]+$/, "");
 	}
@@ -173,7 +176,14 @@ export class Vault {
 		if (this.items.get(f.path) !== f) throw new Error(`File gone: ${f.path}`);
 		return f.content;
 	}
+	async createBinary(path: string, data: ArrayBuffer): Promise<TFile> {
+		const f = await this.create(path, "");
+		f.bytes = new Uint8Array(data);
+		f.stat = { ...f.stat, size: f.bytes.length };
+		return f;
+	}
 	async readBinary(f: TFile): Promise<ArrayBuffer> {
+		if (f.bytes) return f.bytes.buffer.slice(f.bytes.byteOffset, f.bytes.byteOffset + f.bytes.byteLength) as ArrayBuffer;
 		const bytes = new TextEncoder().encode(f.content);
 		return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 	}
@@ -263,6 +273,17 @@ export class DataAdapter {
 
 export class FileManager {
 	constructor(private vault: Vault) {}
+	attachmentFolder = "_attachments";
+	async getAvailablePathForAttachment(filename: string, _source?: string): Promise<string> {
+		if (!this.vault.getAbstractFileByPath(this.attachmentFolder)) await this.vault.createFolder(this.attachmentFolder);
+		const dot = filename.lastIndexOf(".");
+		const stem = dot > 0 ? filename.slice(0, dot) : filename;
+		const ext = dot > 0 ? filename.slice(dot) : "";
+		for (let i = 0; ; i++) {
+			const p = `${this.attachmentFolder}/${i === 0 ? stem : `${stem} ${i}`}${ext}`;
+			if (!this.vault.getAbstractFileByPath(p)) return p;
+		}
+	}
 	renameFile(f: TAbstractFile, newPath: string) {
 		return this.vault.rename(f, newPath);
 	}
@@ -286,6 +307,11 @@ export class Workspace {
 
 export class MetadataCache {
 	constructor(private vault: Vault) {}
+	fileToLinktext(file: TFile, _source: string, omitMd = true): string {
+		const same = this.vault.getFiles().filter((f) => f.name.toLowerCase() === file.name.toLowerCase());
+		const text = same.length <= 1 ? file.name : file.path;
+		return omitMd ? text.replace(/\.md$/, "") : text;
+	}
 	getFirstLinkpathDest(linkpath: string, _source: string): TFile | null {
 		const lower = linkpath.toLowerCase();
 		const m = this.vault.getFiles().filter((f) => f.path.toLowerCase() === lower || f.path.toLowerCase().endsWith("/" + lower));

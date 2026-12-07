@@ -62,6 +62,28 @@ export class FsVault implements VaultAdapter {
 	async readBinary(p: string): Promise<Uint8Array> {
 		return new Uint8Array(await fs.readFile(this.abs(p)));
 	}
+	/** Attachment folder used by attachmentPath() (Obsidian's "In the folder specified below"). */
+	attachmentFolder = "_attachments";
+
+	async createBinary(p: string, data: Uint8Array): Promise<void> {
+		await fs.mkdir(nodePath.dirname(this.abs(p)), { recursive: true });
+		await fs.writeFile(this.abs(p), data, { flag: "wx" });
+	}
+	async attachmentPath(filename: string, _notePath: string): Promise<string> {
+		const dot = filename.lastIndexOf(".");
+		const stem = dot > 0 ? filename.slice(0, dot) : filename;
+		const ext = dot > 0 ? filename.slice(dot) : "";
+		for (let i = 0; ; i++) {
+			const p = `${this.attachmentFolder}/${i === 0 ? stem : `${stem} ${i}`}${ext}`;
+			if (!(await this.stat(p))) return p;
+		}
+	}
+	async linkText(path: string, _fromPath: string): Promise<string> {
+		const name = path.split("/").pop()!;
+		const files = (await this.tree()).filter((f) => !f.endsWith("/"));
+		const same = files.filter((f) => f.split("/").pop()!.toLowerCase() === name.toLowerCase());
+		return same.length <= 1 ? name : path;
+	}
 	async resolveLink(linkpath: string, fromPath: string): Promise<string | null> {
 		const files = (await this.tree()).filter((f) => !f.endsWith("/"));
 		return resolveLinkAmong(linkpath, fromPath, files);

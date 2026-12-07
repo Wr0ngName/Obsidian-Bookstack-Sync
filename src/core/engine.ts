@@ -21,7 +21,19 @@
  * without duplicates (unlinked pairs are re-paired by path and content).
  */
 import { ApiTag, BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
-import { AssetRecord, assetKind, findAssetRefs, hashBytes, remoteToken, toLocalMarkdown, toRemoteMarkdown } from "./assets";
+import {
+	AssetRecord,
+	assetKind,
+	base64ToBytes,
+	findAssetRefs,
+	findRemoteAssetRefs,
+	hashBytes,
+	isMarker,
+	RemoteAssetRef,
+	remoteToken,
+	toLocalMarkdown,
+	toRemoteMarkdown,
+} from "./assets";
 import { hashText, parseNote, remoteContentHash, renderNote, sameContent } from "./content";
 import { Logger, silentLogger } from "./logger";
 import {
@@ -67,6 +79,8 @@ export interface SyncReport {
 	deletedLocal: number;
 	deletedRemote: number;
 	linked: number;
+	/** Images/attachments downloaded from BookStack into the vault. */
+	downloaded: number;
 	conflicts: number;
 	skippedDeletions: number;
 	warnings: string[];
@@ -86,6 +100,8 @@ export interface EngineOptions {
 	deletionGuard: number;
 	/** Persist state (called after mutations). */
 	persist: () => Promise<void>;
+	/** Largest BookStack image/attachment downloaded into the vault on pull (0 = never download). */
+	maxDownloadBytes?: number;
 	/** File/folder names to skip entirely (`*`/`?` wildcards), e.g. "*.excalidraw.md". */
 	ignore?: string[];
 	/** A shelf was renamed remotely and its target folder renamed locally. */
@@ -123,6 +139,7 @@ function emptyReport(): SyncReport {
 		deletedLocal: 0,
 		deletedRemote: 0,
 		linked: 0,
+		downloaded: 0,
 		conflicts: 0,
 		skippedDeletions: 0,
 		warnings: [],
@@ -950,6 +967,7 @@ export class SyncEngine {
 	/** Has an embedded file changed (or a new one become resolvable) since it was uploaded? */
 	private async assetsDirty(e: Entry, text: string | undefined): Promise<boolean> {
 		for (const a of e.assets ?? []) {
+			if (isMarker(a)) continue;
 			const st = await this.vault.stat(a.path);
 			if (!st || st.mtime !== a.mtime) return true;
 		}
@@ -993,7 +1011,9 @@ export class SyncEngine {
 			if (rec.id !== 0) replacements.set(ref.token, remoteToken(rec.kind, ref.label, rec.url));
 		}
 		for (const old of previous) {
-			if (kept.has(old.path) || old.id === 0) continue;
+			if (isMarker(old) || kept.has(old.path) || old.id === 0) continue;
+			// never delete files we did not upload, or that another synced page still uses
+			if (!old.owned || this.assetUsedElsewhere(e, old)) continue;
 			try {
 				if (old.kind === "image") await this.api.deleteImage(old.id);
 				else await this.api.deleteAttachment(old.id);
@@ -1001,9 +1021,114 @@ export class SyncEngine {
 				if (err instanceof BookStackError && err.fatal) throw err;
 			}
 		}
-		e.assets = kept.size ? Array.from(kept.values()) : undefined;
+		const all = [...kept.values(), ...previous.filter(isMarker)];
+		e.assets = all.length ? all : undefined;
 		this.state.dirty = true;
 		return toRemoteMarkdown(body, replacements);
+	}
+
+	private assetUsedElsewhere(e: Entry, a: AssetRecord): boolean {
+		return this.state
+			.all()
+			.some((o) => o !== e && (o.assets ?? []).some((x) => x.kind === a.kind && x.id === a.id && !isMarker(x)));
+	}
+
+	/**
+	 * Download the BookStack images/attachments a remote page uses that the vault does not
+	 * have yet, into Obsidian's attachment location, and record them so pulling rewrites
+	 * their URLs to normal Obsidian links (and pushing reuses them instead of re-uploading).
+	 */
+	private async localizeAssets(
+		pageId: number,
+		notePath: string,
+		markdown: string,
+		existing: AssetRecord[] | undefined,
+	): Promise<AssetRecord[] | undefined> {
+		const limit = this.opts.maxDownloadBytes ?? 20 * 1024 * 1024;
+		const records = [...(existing ?? [])];
+		if (limit <= 0) return existing;
+		const known = new Set(records.map((r) => r.url));
+		for (const ref of findRemoteAssetRefs(markdown)) {
+			if (known.has(ref.url)) continue;
+			known.add(ref.url);
+			const shared = await this.sharedAsset(ref.url);
+			if (shared) {
+				records.push({ ...shared, token: await this.localToken(shared.kind, shared.path, notePath) });
+				continue;
+			}
+			try {
+				const rec = await this.download(pageId, notePath, ref, limit);
+				records.push(rec);
+				if (!isMarker(rec)) this.report.downloaded++;
+			} catch (err) {
+				if (err instanceof BookStackError && err.fatal) throw err;
+				this.report.warnings.push(`${notePath}: could not download ${ref.url}: ${(err as Error).message}`);
+				records.push(this.marker(ref));
+			}
+		}
+		return records.length ? records : undefined;
+	}
+
+	private marker(ref: RemoteAssetRef): AssetRecord {
+		return { path: "", kind: ref.kind, id: 0, url: ref.url, token: "", hash: "skipped" };
+	}
+
+	/** A file another synced page already has locally for the same BookStack URL. */
+	private async sharedAsset(url: string): Promise<AssetRecord | undefined> {
+		for (const o of this.state.all()) {
+			const a = (o.assets ?? []).find((x) => x.url === url && !isMarker(x) && x.id !== 0);
+			if (a && (await this.vault.stat(a.path))?.kind === "file") return a;
+		}
+		return undefined;
+	}
+
+	private async localToken(kind: "image" | "file", path: string, notePath: string): Promise<string> {
+		const link = await this.vault.linkText(path, notePath);
+		return kind === "image" ? `![[${link}]]` : `[[${link}]]`;
+	}
+
+	private async download(pageId: number, notePath: string, ref: RemoteAssetRef, limit: number): Promise<AssetRecord> {
+		let id: number;
+		let name: string;
+		let data: Uint8Array;
+		if (ref.kind === "image") {
+			const img = await this.api.findImageByPath(ref.imagePath!);
+			if (!img || img.type !== "gallery") return this.marker(ref); // not ours to fetch (drawio, other site, no access)
+			id = img.id;
+			data = await this.api.downloadImage(img.id);
+			const fromUrl = decodeURIComponent(ref.imagePath!.split("/").pop() ?? "image");
+			const ext = fromUrl.includes(".") ? fromUrl.slice(fromUrl.lastIndexOf(".")) : "";
+			name = img.name && ext && !img.name.toLowerCase().endsWith(ext.toLowerCase()) ? img.name + ext : img.name || fromUrl;
+		} else {
+			const att = await this.api.getAttachment(ref.attachmentId!);
+			if (att.external || !att.content || att.uploaded_to !== pageId) return this.marker(ref);
+			id = att.id;
+			data = base64ToBytes(att.content);
+			const ext = att.extension ? `.${att.extension}` : "";
+			name = ext && !att.name.toLowerCase().endsWith(ext.toLowerCase()) ? att.name + ext : att.name;
+		}
+		if (data.length > limit) {
+			this.report.warnings.push(
+				`${notePath}: ${name} not downloaded (${Math.ceil(data.length / 1048576)} MB > download limit); it stays a BookStack link`,
+			);
+			return this.marker(ref);
+		}
+		const dot = name.lastIndexOf(".");
+		const safe = dot > 0 ? sanitizeName(name.slice(0, dot)) + name.slice(dot).replace(/[\\/*"<>:|?]/g, "_") : sanitizeName(name);
+		const path = await this.vault.attachmentPath(safe, notePath);
+		await this.vault.createBinary(path, data);
+		const st = await this.vault.stat(path);
+		this.log.info(`downloaded ${ref.kind} ${path} for ${notePath}`);
+		return {
+			path,
+			kind: ref.kind,
+			id,
+			url: ref.url,
+			token: await this.localToken(ref.kind, path, notePath),
+			mtime: st?.mtime,
+			hash: hashBytes(data),
+			owned: false,
+		};
 	}
 
 	private async ensureAsset(e: Entry, rec: AssetRecord | undefined, path: string, token: string): Promise<AssetRecord> {
@@ -1024,7 +1149,7 @@ export class SyncEngine {
 		}
 		res ??= kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
 		this.log.info(`uploaded ${kind} ${path} for ${e.path}`);
-		return { path, kind, id: res.id, url: res.url, token: rec?.token ?? token, mtime: st?.mtime, hash };
+		return { path, kind, id: res.id, url: res.url, token: rec?.token ?? token, mtime: st?.mtime, hash, owned: rec ? rec.owned : true };
 	}
 
 	/**
@@ -1082,6 +1207,7 @@ export class SyncEngine {
 			this.report.warnings.push(`${e.path}: changed while syncing, will retry next run`);
 			return false;
 		}
+		e.assets = await this.localizeAssets(e.id, e.path, rc.markdown, e.assets);
 		const text = renderNote(toLocalMarkdown(rc.markdown, e.assets), rc.tags);
 		await this.vault.write(e.path, text);
 		this.textCache.set(e.path, text);
@@ -1200,13 +1326,15 @@ export class SyncEngine {
 		}
 		if (r.type === "page") {
 			const rc = await this.api.getPageContent(r.id);
-			const text = renderNote(rc.markdown, rc.tags);
+			const assets = await this.localizeAssets(r.id, target, rc.markdown, undefined);
+			const text = renderNote(toLocalMarkdown(rc.markdown, assets), rc.tags);
 			await this.vault.create(target, text);
 			const hash = hashText(text);
 			const mtime = await this.verifiedMtime(target, hash);
 			this.trackLocal(target, "file", mtime ?? 0);
 			this.textCache.set(target, text);
-			this.link(r, target, { rev: rc.rev, hash, mtime, name: rc.name, rhash: remoteContentHash(rc.markdown, rc.tags) });
+			const e = this.link(r, target, { rev: rc.rev, hash, mtime, name: rc.name, rhash: remoteContentHash(rc.markdown, rc.tags) });
+			e.assets = assets;
 		} else {
 			await this.vault.mkdir(target);
 			this.trackLocal(target, "folder", 0);

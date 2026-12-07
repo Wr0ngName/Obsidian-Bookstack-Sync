@@ -23,6 +23,12 @@ export interface VaultAdapter {
 	/** Move to the (recoverable) trash. */
 	trash(path: string): Promise<void>;
 	readBinary(path: string): Promise<Uint8Array>;
+	/** Create a new binary file (parent folders are created if needed). */
+	createBinary(path: string, data: Uint8Array): Promise<void>;
+	/** Free path for a new attachment of note `notePath`, honouring the vault's attachment settings. */
+	attachmentPath(filename: string, notePath: string): Promise<string>;
+	/** Shortest link text that resolves to `path` from note `fromPath`. */
+	linkText(path: string, fromPath: string): Promise<string>;
 	/** Resolve a link target written in note `fromPath` the way Obsidian does; null if unresolved. */
 	resolveLink(linkpath: string, fromPath: string): Promise<string | null>;
 }

@@ -190,6 +190,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			direction,
 			deletionGuard: s.deletionGuard,
 			ignore: s.ignorePatterns,
+			maxDownloadBytes: s.maxDownloadMB * 1024 * 1024,
 			logger: this.logger,
 			persist: () => this.saveStateNow(),
 			resolveConflict: async (c) => {
@@ -225,6 +226,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (report.pushed + report.createdRemote) parts.push(`↑ ${report.pushed + report.createdRemote}`);
 		if (report.pulled + report.createdLocal) parts.push(`↓ ${report.pulled + report.createdLocal}`);
 		if (report.renamedOrMoved) parts.push(`${report.renamedOrMoved} moved/renamed`);
+		if (report.downloaded) parts.push(`${report.downloaded} file(s) downloaded`);
 		if (report.deletedLocal + report.deletedRemote) parts.push(`${report.deletedLocal + report.deletedRemote} deleted`);
 		if (report.conflicts) parts.push(`${report.conflicts} conflict(s) skipped`);
 		if (report.errors.length) parts.push(`${report.errors.length} error(s)`);

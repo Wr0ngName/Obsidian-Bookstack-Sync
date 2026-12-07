@@ -14,13 +14,19 @@ export const obsidianTransport: Transport = async (req) => {
 				: req.body,
 		throw: false,
 	});
+	let bytes: Uint8Array | undefined;
+	try {
+		bytes = new Uint8Array(res.arrayBuffer);
+	} catch {
+		bytes = undefined;
+	}
 	let text = "";
 	try {
-		text = res.text;
+		text = bytes && bytes.length > 0 ? new TextDecoder().decode(bytes) : res.text;
 	} catch {
 		text = "";
 	}
-	return { status: res.status, headers: lowerCaseHeaders(res.headers), text };
+	return { status: res.status, headers: lowerCaseHeaders(res.headers), text, bytes };
 };
 
 interface ExpectedOp {
@@ -163,6 +169,34 @@ export class ObsidianVault implements VaultAdapter {
 
 	async readBinary(path: string): Promise<Uint8Array> {
 		return new Uint8Array(await this.app.vault.readBinary(this.file(path)));
+	}
+
+	private async ensureFolder(dir: string): Promise<void> {
+		if (dir === "" || dir === "/") return;
+		const existing = this.get(dir);
+		if (existing instanceof TFolder) return;
+		const i = dir.lastIndexOf("/");
+		if (i > 0) await this.ensureFolder(dir.slice(0, i));
+		this.selfOps.expectChange(normalizePath(dir));
+		await this.app.vault.createFolder(normalizePath(dir));
+	}
+
+	async createBinary(path: string, data: Uint8Array): Promise<void> {
+		const p = normalizePath(path);
+		const i = p.lastIndexOf("/");
+		if (i > 0) await this.ensureFolder(p.slice(0, i));
+		this.selfOps.expectChange(p);
+		await this.app.vault.createBinary(p, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+	}
+
+	async attachmentPath(filename: string, notePath: string): Promise<string> {
+		// "Default location for new attachments" + de-duplicated file name, like a paste in Obsidian
+		return normalizePath(await this.app.fileManager.getAvailablePathForAttachment(filename, notePath));
+	}
+
+	async linkText(path: string, fromPath: string): Promise<string> {
+		const f = this.get(path);
+		return f instanceof TFile ? this.app.metadataCache.fileToLinktext(f, fromPath, true) : path;
 	}
 
 	async resolveLink(linkpath: string, fromPath: string): Promise<string | null> {

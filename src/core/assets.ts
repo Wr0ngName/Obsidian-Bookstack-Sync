@@ -33,6 +33,53 @@ export interface AssetRecord {
 	token: string;
 	mtime?: number;
 	hash: string;
+	/**
+	 * True when the file was uploaded by this plugin. Files downloaded from BookStack
+	 * may be used by other pages there: they are never deleted remotely.
+	 */
+	owned?: boolean;
+}
+
+/** A record that only remembers a remote file we chose not to (or could not) download. */
+export function isMarker(a: AssetRecord): boolean {
+	return a.path === "";
+}
+
+export interface RemoteAssetRef {
+	kind: "image" | "file";
+	url: string;
+	/** images: "/uploads/images/…" path (host independent) */
+	imagePath?: string;
+	/** files: attachment id */
+	attachmentId?: number;
+}
+
+/** BookStack-hosted images and attachment links in remote markdown, outside code. */
+export function findRemoteAssetRefs(markdown: string): RemoteAssetRef[] {
+	const masked = maskCode(markdown);
+	const out: RemoteAssetRef[] = [];
+	const seen = new Set<string>();
+	const re = PATTERNS[1];
+	re.lastIndex = 0;
+	for (const m of masked.matchAll(re)) {
+		let url = markdown.slice(m.index!, m.index! + m[0].length).match(/\]\(\s*<?([^)\s>]+)/)?.[1] ?? "";
+		url = url.trim();
+		if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+		const isImage = m[0].startsWith("!");
+		const clean = url.split(/[?#]/)[0];
+		if (isImage) {
+			const i = clean.indexOf("/uploads/images/");
+			if (i === -1) continue;
+			seen.add(url);
+			out.push({ kind: "image", url, imagePath: clean.slice(i) });
+		} else {
+			const a = /\/attachments\/(\d+)$/.exec(clean);
+			if (!a) continue;
+			seen.add(url);
+			out.push({ kind: "file", url, attachmentId: Number(a[1]) });
+		}
+	}
+	return out;
 }
 
 export function extensionOf(path: string): string {
@@ -140,6 +187,7 @@ export function toLocalMarkdown(markdown: string, assets: AssetRecord[] | undefi
 	if (!assets || assets.length === 0) return markdown;
 	let out = markdown;
 	for (const a of assets) {
+		if (isMarker(a) || a.id === 0) continue;
 		const url = escapeRe(a.url);
 		const re = a.kind === "image" ? new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g") : new RegExp(`(?<!!)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g");
 		out = out.replace(re, () => a.token);
@@ -159,4 +207,11 @@ export function hashBytes(data: Uint8Array): string {
 	h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
 	h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
 	return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16) + ":" + data.length.toString(16);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
 }
