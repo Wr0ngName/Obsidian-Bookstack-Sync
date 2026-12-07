@@ -8,6 +8,7 @@
  *   remote changed ⇔ page rev (updated_at#revision_count) ≠ entry.rev
  *                    remote name/parent ≠ entry.name/parent
  */
+import type { AssetRecord } from "./assets";
 import { basename, dirname, normalizePath, rebase } from "./names";
 
 export type ItemType = "bookshelf" | "book" | "chapter" | "page";
@@ -34,6 +35,8 @@ export interface Entry {
 	mtime?: number;
 	/** Pages: hash of the remote content (markdown + tags) at last sync. */
 	rhash?: string;
+	/** Pages: files embedded/linked by the note and uploaded to BookStack. */
+	assets?: AssetRecord[];
 	/** Books: created by us, not yet confirmed on their shelf (`parent`). Retried every run. */
 	pendingShelf?: boolean;
 	/** Set on entries migrated from v1 until their first reconciliation (epoch ms of v1 lastSynced). */

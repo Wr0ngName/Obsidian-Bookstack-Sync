@@ -14,8 +14,10 @@ Each **synced top-level folder** is a BookStack **shelf** with the same name:
 <Shelf>/<Book>/<Chapter>/<Page>.md→ page in the chapter
 ```
 
-- Only Markdown files are synced; images and other attachments are ignored.
-- Notes placed directly in a shelf folder, or folders nested below a chapter, cannot exist in BookStack: they are skipped and listed as warnings in the sync report.
+- Only Markdown notes become pages. Folders that contain no note (e.g. an `_attachments` folder full of images) never become books or chapters, so attachments can live anywhere — inside the synced folders or not.
+- **Images and attachments** referenced by a note are uploaded with it: embedded images (`![[photo.png]]`, `![alt](img/photo.png)`) go to the page's image gallery and appear inline in BookStack; other linked files (`[[manual.pdf]]`, `[text](docs/spec.docx)`) become page attachments. Links are resolved like Obsidian does. When pulling, those BookStack URLs are turned back into your original links, so notes do not change. Images added in BookStack's own editor stay as image URLs in the note. A changed file is re-uploaded in place (same URL); a file no longer referenced is removed from BookStack.
+- Notes placed directly in a shelf folder, or below chapter level, cannot exist in BookStack: they are skipped and listed as warnings in the sync report.
+- *Ignored files and folders* (setting, default `*.excalidraw.md`) are never synced.
 - BookStack page **tags** appear on the last line of the note as `Tags: #name #name/value` (spaces become `_`). Inline `#hashtags` in the note are also sent as tags.
 - Names that are invalid as file names (`\ / : * ? " < > |`) are replaced by `_` locally; the BookStack name is kept unchanged. Duplicate names get a ` (2)` suffix locally.
 

@@ -1,6 +1,6 @@
 import { promises as fs } from "fs";
 import * as nodePath from "path";
-import { VaultAdapter, VaultEntry } from "../../src/core/vault";
+import { resolveLinkAmong, VaultAdapter, VaultEntry } from "../../src/core/vault";
 
 /** VaultAdapter over a real directory; trash goes to <root>/.trash like Obsidian's "vault trash". */
 export class FsVault implements VaultAdapter {
@@ -59,10 +59,18 @@ export class FsVault implements VaultAdapter {
 		await fs.rename(this.abs(p), dest);
 	}
 
+	async readBinary(p: string): Promise<Uint8Array> {
+		return new Uint8Array(await fs.readFile(this.abs(p)));
+	}
+	async resolveLink(linkpath: string, fromPath: string): Promise<string | null> {
+		const files = (await this.tree()).filter((f) => !f.endsWith("/"));
+		return resolveLinkAmong(linkpath, fromPath, files);
+	}
+
 	// ---- test helpers (bypass the engine, like a user editing files)
-	async put(p: string, content: string): Promise<void> {
+	async put(p: string, content: string | Uint8Array): Promise<void> {
 		await fs.mkdir(nodePath.dirname(this.abs(p)), { recursive: true });
-		await fs.writeFile(this.abs(p), content, "utf8");
+		await fs.writeFile(this.abs(p), content);
 		// make sure mtime differs from any recorded baseline
 		const t = new Date(Date.now() + Math.floor(Math.random() * 1000) + 1000);
 		await fs.utimes(this.abs(p), t, t);

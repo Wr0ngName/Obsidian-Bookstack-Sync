@@ -12,7 +12,8 @@ export interface HttpRequest {
 	method: HttpMethod;
 	url: string;
 	headers: Record<string, string>;
-	body?: string;
+	/** JSON text, or raw bytes for multipart uploads. */
+	body?: string | Uint8Array;
 }
 
 export interface HttpResponse {
@@ -40,7 +41,7 @@ export function createFetchTransport(timeoutMs = 30000): Transport {
 			const res = await fetch(req.url, {
 				method: req.method,
 				headers: req.headers,
-				body: req.body,
+				body: req.body as BodyInit | undefined,
 				signal: ctrl.signal,
 			});
 			const headers: Record<string, string> = {};

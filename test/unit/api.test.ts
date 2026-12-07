@@ -115,13 +115,13 @@ describe("BookStackClient", () => {
 	it("sends empty content as an empty paragraph (BookStack rejects blank markdown)", async () => {
 		const { c, calls } = client([() => json(200, { id: 1 })]);
 		await c.createPage({ book_id: 3 }, "n", "  \n", []);
-		expect(JSON.parse(calls[0].body!)).toEqual({ book_id: 3, name: "n", html: "<p></p>", tags: [] });
+		expect(JSON.parse(calls[0].body as string)).toEqual({ book_id: 3, name: "n", html: "<p></p>", tags: [] });
 	});
 
 	it("moves pages with chapter_id taking precedence over book_id", async () => {
 		const { c, calls } = client([() => json(200, { id: 1 })]);
 		await c.updatePage(1, { chapter_id: 5, book_id: 2 });
-		expect(JSON.parse(calls[0].body!)).toEqual({ chapter_id: 5 });
+		expect(JSON.parse(calls[0].body as string)).toEqual({ chapter_id: 5 });
 	});
 
 	it("reads markdown pages directly and converts WYSIWYG pages via export", async () => {
@@ -150,7 +150,7 @@ describe("BookStackClient", () => {
 	it("adds a book to a shelf without dropping existing books", async () => {
 		const { c, calls } = client([() => json(200, { id: 9, books: [{ id: 1 }, { id: 2 }] }), () => json(200, { id: 9 })]);
 		await c.addBookToShelf(9, 3);
-		expect(JSON.parse(calls[1].body!)).toEqual({ books: [1, 2, 3] });
+		expect(JSON.parse(calls[1].body as string)).toEqual({ books: [1, 2, 3] });
 	});
 });
 

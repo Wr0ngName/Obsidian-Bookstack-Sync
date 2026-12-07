@@ -22,4 +22,35 @@ export interface VaultAdapter {
 	rename(from: string, to: string): Promise<void>;
 	/** Move to the (recoverable) trash. */
 	trash(path: string): Promise<void>;
+	readBinary(path: string): Promise<Uint8Array>;
+	/** Resolve a link target written in note `fromPath` the way Obsidian does; null if unresolved. */
+	resolveLink(linkpath: string, fromPath: string): Promise<string | null>;
+}
+
+/** Shared resolution rules: relative paths, exact vault path, then unique-ish suffix match. */
+export function resolveLinkAmong(linkpath: string, fromPath: string, files: string[]): string | null {
+	const dir = fromPath.includes("/") ? fromPath.slice(0, fromPath.lastIndexOf("/")) : "";
+	const norm = (p: string): string => {
+		const out: string[] = [];
+		for (const seg of p.split("/")) {
+			if (seg === "" || seg === ".") continue;
+			if (seg === "..") out.pop();
+			else out.push(seg);
+		}
+		return out.join("/");
+	};
+	const set = new Set(files);
+	const lower = new Map(files.map((f) => [f.toLowerCase(), f]));
+	const tryPath = (p: string): string | null => (set.has(p) ? p : (lower.get(p.toLowerCase()) ?? null));
+	if (linkpath.startsWith("./") || linkpath.startsWith("../")) return tryPath(norm(`${dir}/${linkpath}`));
+	const exact = tryPath(norm(linkpath));
+	if (exact) return exact;
+	const rel = tryPath(norm(`${dir}/${linkpath}`));
+	if (rel) return rel;
+	const suffix = "/" + norm(linkpath).toLowerCase();
+	const matches = files.filter((f) => ("/" + f.toLowerCase()).endsWith(suffix));
+	if (matches.length === 0) return null;
+	const sameDir = matches.find((f) => f.startsWith(dir + "/") && !f.slice(dir.length + 1).includes("/"));
+	if (sameDir) return sameDir;
+	return matches.sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b))[0];
 }

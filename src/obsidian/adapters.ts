@@ -1,6 +1,6 @@
 import { App, normalizePath, requestUrl, TAbstractFile, TFile, TFolder } from "obsidian";
 import { lowerCaseHeaders, Transport } from "../core/http";
-import { VaultAdapter, VaultEntry } from "../core/vault";
+import { resolveLinkAmong, VaultAdapter, VaultEntry } from "../core/vault";
 
 /** HTTP through Obsidian's requestUrl: no CORS restrictions, works on desktop and mobile. */
 export const obsidianTransport: Transport = async (req) => {
@@ -8,7 +8,10 @@ export const obsidianTransport: Transport = async (req) => {
 		url: req.url,
 		method: req.method,
 		headers: req.headers,
-		body: req.body,
+		body:
+			req.body instanceof Uint8Array
+				? (req.body.buffer.slice(req.body.byteOffset, req.body.byteOffset + req.body.byteLength) as ArrayBuffer)
+				: req.body,
 		throw: false,
 	});
 	let text = "";
@@ -156,6 +159,20 @@ export class ObsidianVault implements VaultAdapter {
 			this.selfOps.forgetRename(from, to);
 			throw e;
 		}
+	}
+
+	async readBinary(path: string): Promise<Uint8Array> {
+		return new Uint8Array(await this.app.vault.readBinary(this.file(path)));
+	}
+
+	async resolveLink(linkpath: string, fromPath: string): Promise<string | null> {
+		if (!linkpath.startsWith("./") && !linkpath.startsWith("../")) {
+			// Obsidian's own resolution (shortest path / same folder rules, attachment settings)
+			const f = this.app.metadataCache.getFirstLinkpathDest(linkpath, fromPath);
+			if (f) return f.path;
+		}
+		const files = this.app.vault.getFiles().map((f) => f.path);
+		return resolveLinkAmong(linkpath, fromPath, files);
 	}
 
 	async trash(path: string): Promise<void> {

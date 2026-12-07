@@ -189,6 +189,19 @@ describe("plugin end-to-end", () => {
 		expect(JSON.parse(adapter.files.get(`${MANIFEST.dir}/bookstack-sync.json`)!).version).toBe(2);
 	});
 
+	it("uploads a linked file through the Obsidian adapter (metadataCache, readBinary, requestUrl multipart)", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings());
+		await within(plugin.syncNow());
+		await app.vault.userWrite("_attachments/spec sheet.pdf", "%PDF-1.4 fake");
+		await app.vault.modify(app.vault.getAbstractFileByPath("Shelf/Book A/Intro.md") as TFile, "See [[spec sheet.pdf]]\n");
+		await within(plugin.syncNow());
+		const page = (await api.listPages()).find((p) => p.name === "Intro")!;
+		expect((await api.getPageContent(page.id)).markdown).toMatch(/^See \[spec sheet\.pdf\]\(http[^)]+\/attachments\/\d+\)$/);
+		expect(app.vault.text("Shelf/Book A/Intro.md")).toBe("See [[spec sheet.pdf]]\n");
+		expect(notices.some((n) => /error/i.test(n))).toBe(false);
+	});
+
 	it("reports configuration problems instead of crashing", async () => {
 		await start(settings({ apiTokenSecret: "" }));
 		await within(plugin.syncNow());

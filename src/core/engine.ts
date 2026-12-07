@@ -21,6 +21,7 @@
  * without duplicates (unlinked pairs are re-paired by path and content).
  */
 import { ApiTag, BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
+import { AssetRecord, assetKind, findAssetRefs, hashBytes, remoteToken, toLocalMarkdown, toRemoteMarkdown } from "./assets";
 import { hashText, parseNote, remoteContentHash, renderNote, sameContent } from "./content";
 import { Logger, silentLogger } from "./logger";
 import {
@@ -906,6 +907,8 @@ export class SyncEngine {
 			localChanged = localHash !== e.hash;
 			if (!localChanged) e.mtime = l.mtime; // touched but identical
 		}
+		// a changed/new embedded image or attachment is a local change too
+		if (!localChanged && this.canPush && (await this.assetsDirty(e, localText))) localChanged = true;
 		const remoteChanged = r.rev !== e.rev;
 		if (!localChanged && !remoteChanged) return;
 
@@ -919,7 +922,8 @@ export class SyncEngine {
 
 		const rc = await this.api.getPageContent(e.id);
 		const rcHash = remoteContentHash(rc.markdown, rc.tags);
-		if (sameContent(localText, rc.markdown, rc.tags)) {
+		const remoteAsLocal = toLocalMarkdown(rc.markdown, e.assets);
+		if (sameContent(localText, remoteAsLocal, rc.tags) && !(await this.assetsDirty(e, localText))) {
 			this.setBaseline(e, localHash, l.mtime, rc.rev, rcHash);
 			return;
 		}
@@ -938,9 +942,89 @@ export class SyncEngine {
 			type: "page",
 			reason: "both-modified",
 			localText,
-			remoteText: renderNote(rc.markdown, rc.tags),
+			remoteText: renderNote(remoteAsLocal, rc.tags),
 		});
 		await this.applyChoice(e, choice, rc, localHash, l.mtime);
+	}
+
+	/** Has an embedded file changed (or a new one become resolvable) since it was uploaded? */
+	private async assetsDirty(e: Entry, text: string | undefined): Promise<boolean> {
+		for (const a of e.assets ?? []) {
+			const st = await this.vault.stat(a.path);
+			if (!st || st.mtime !== a.mtime) return true;
+		}
+		if (text !== undefined) {
+			const known = new Set((e.assets ?? []).map((a) => a.path));
+			for (const ref of findAssetRefs(parseNote(text).body)) {
+				const p = await this.vault.resolveLink(ref.linkpath, e.path);
+				if (p && !known.has(p)) return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Upload/replace the files a note embeds or links, delete the ones it no longer uses,
+	 * and return the body with local references rewritten to BookStack URLs.
+	 * A failed upload never blocks the text: its reference is left as written.
+	 */
+	private async syncAssets(e: Entry, body: string): Promise<string> {
+		const refs = findAssetRefs(body);
+		const previous = e.assets ?? [];
+		const kept = new Map<string, AssetRecord>();
+		const replacements = new Map<string, string>();
+		for (const ref of refs) {
+			if (replacements.has(ref.token)) continue;
+			const path = await this.vault.resolveLink(ref.linkpath, e.path);
+			if (!path) continue;
+			let rec = kept.get(path);
+			if (!rec) {
+				try {
+					rec = await this.ensureAsset(e, previous.find((a) => a.path === path), path, ref.token);
+				} catch (err) {
+					if (err instanceof BookStackError && err.fatal) throw err;
+					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
+					const st = await this.vault.stat(path);
+					// remember the failure so it is retried only when the file changes
+					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, mtime: st?.mtime, hash: "failed" };
+				}
+				kept.set(path, rec);
+			}
+			if (rec.id !== 0) replacements.set(ref.token, remoteToken(rec.kind, ref.label, rec.url));
+		}
+		for (const old of previous) {
+			if (kept.has(old.path) || old.id === 0) continue;
+			try {
+				if (old.kind === "image") await this.api.deleteImage(old.id);
+				else await this.api.deleteAttachment(old.id);
+			} catch (err) {
+				if (err instanceof BookStackError && err.fatal) throw err;
+			}
+		}
+		e.assets = kept.size ? Array.from(kept.values()) : undefined;
+		this.state.dirty = true;
+		return toRemoteMarkdown(body, replacements);
+	}
+
+	private async ensureAsset(e: Entry, rec: AssetRecord | undefined, path: string, token: string): Promise<AssetRecord> {
+		const st = await this.vault.stat(path);
+		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return rec;
+		const data = await this.vault.readBinary(path);
+		const hash = hashBytes(data);
+		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime };
+		const kind = assetKind(path);
+		const name = path.split("/").pop() ?? path;
+		let res: { id: number; url: string } | undefined;
+		if (rec && rec.id !== 0 && rec.kind === kind) {
+			try {
+				res = kind === "image" ? await this.api.replaceImage(rec.id, name, data) : await this.api.replaceAttachment(rec.id, name, data);
+			} catch (err) {
+				if (!(err instanceof BookStackError && err.kind === "not_found")) throw err;
+			}
+		}
+		res ??= kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
+		this.log.info(`uploaded ${kind} ${path} for ${e.path}`);
+		return { path, kind, id: res.id, url: res.url, token: rec?.token ?? token, mtime: st?.mtime, hash };
 	}
 
 	/**
@@ -984,8 +1068,9 @@ export class SyncEngine {
 		const text = await this.vault.read(e.path);
 		this.textCache.set(e.path, text);
 		const note = parseNote(text);
-		const res = await this.api.updatePage(e.id, { markdown: note.body, tags: note.tags });
-		this.setBaseline(e, hashText(text), st?.mtime, pageRev(res), remoteContentHash(note.body, note.tags));
+		const remoteBody = await this.syncAssets(e, note.body);
+		const res = await this.api.updatePage(e.id, { markdown: remoteBody, tags: note.tags });
+		this.setBaseline(e, hashText(text), st?.mtime, pageRev(res), remoteContentHash(remoteBody, note.tags));
 		this.report.pushed++;
 		this.log.info(`pushed ${e.path}`);
 	}
@@ -997,7 +1082,7 @@ export class SyncEngine {
 			this.report.warnings.push(`${e.path}: changed while syncing, will retry next run`);
 			return false;
 		}
-		const text = renderNote(rc.markdown, rc.tags);
+		const text = renderNote(toLocalMarkdown(rc.markdown, e.assets), rc.tags);
 		await this.vault.write(e.path, text);
 		this.textCache.set(e.path, text);
 		const hash = hashText(text);
@@ -1152,6 +1237,8 @@ export class SyncEngine {
 			});
 			this.blocked.delete(l.path);
 			this.report.linked++;
+			const e = this.state.get(r.key)!;
+			if (this.canPush && (await this.assetsDirty(e, text))) await this.pushContent(e);
 			return;
 		}
 		const choice = await this.opts.resolveConflict({
@@ -1240,6 +1327,16 @@ export class SyncEngine {
 			e.hash = hashText(text);
 			e.mtime = n.mtime;
 			e.rhash = remoteContentHash(note.body, note.tags);
+			if (findAssetRefs(note.body).length > 0) {
+				// the page must exist before files can be attached to it
+				await this.checkpoint(true);
+				const remoteBody = await this.syncAssets(e, note.body);
+				if (remoteBody !== note.body) {
+					const res = await this.api.updatePage(p.id, { markdown: remoteBody });
+					e.rev = pageRev(res);
+					e.rhash = remoteContentHash(remoteBody, note.tags);
+				}
+			}
 		}
 		this.report.createdRemote++;
 		this.log.info(`created remote ${type} for ${n.path}`);

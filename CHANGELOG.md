@@ -17,6 +17,8 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 - The API secret field corrupted the secret when edited; listing failed entirely without recycle-bin (admin) permissions.
 
 ### Added
+- Images embedded in notes are uploaded to the page's BookStack image gallery and shown inline; other linked files become page attachments. Links are converted back when pulling, so notes stay unchanged.
+- Folders without notes (attachment folders) are never turned into books/chapters; “Ignored files and folders” setting (default `*.excalidraw.md`).
 - Three-way change detection, rename/move propagation both ways (including moves made outside Obsidian).
 - Conflict dialog with both versions side by side, “apply to all”, and a conflict policy setting.
 - Deletion safety threshold with confirmation; deletions never discard unsynced edits.

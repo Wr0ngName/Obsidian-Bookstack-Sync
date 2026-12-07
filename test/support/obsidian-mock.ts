@@ -173,6 +173,13 @@ export class Vault {
 		if (this.items.get(f.path) !== f) throw new Error(`File gone: ${f.path}`);
 		return f.content;
 	}
+	async readBinary(f: TFile): Promise<ArrayBuffer> {
+		const bytes = new TextEncoder().encode(f.content);
+		return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+	}
+	getFiles(): TFile[] {
+		return Array.from(this.items.values()).filter((f): f is TFile => f instanceof TFile);
+	}
 	cachedRead(f: TFile) {
 		return this.read(f);
 	}
@@ -277,8 +284,18 @@ export class Workspace {
 	}
 }
 
+export class MetadataCache {
+	constructor(private vault: Vault) {}
+	getFirstLinkpathDest(linkpath: string, _source: string): TFile | null {
+		const lower = linkpath.toLowerCase();
+		const m = this.vault.getFiles().filter((f) => f.path.toLowerCase() === lower || f.path.toLowerCase().endsWith("/" + lower));
+		return m.sort((a, b) => a.path.length - b.path.length)[0] ?? null;
+	}
+}
+
 export class App {
 	vault = new Vault();
+	metadataCache = new MetadataCache(this.vault);
 	workspace = new Workspace();
 	fileManager = new FileManager(this.vault);
 }

@@ -157,17 +157,19 @@ export class BookStackClient {
 		if (err) throw new BookStackError("config", err);
 		const url = `${this.baseUrl}/api/${path.replace(/^\/+/, "")}`;
 		const headers: Record<string, string> = { Authorization: this.auth, Accept: "application/json" };
-		if (body !== undefined) headers["Content-Type"] = "application/json";
+		let payload: string | Uint8Array | undefined;
+		if (body instanceof MultipartBody) {
+			headers["Content-Type"] = body.contentType;
+			payload = body.data;
+		} else if (body !== undefined) {
+			headers["Content-Type"] = "application/json";
+			payload = JSON.stringify(body);
+		}
 
 		for (let attempt = 0; ; attempt++) {
 			let res;
 			try {
-				res = await this.transport({
-					method,
-					url,
-					headers,
-					body: body === undefined ? undefined : JSON.stringify(body),
-				});
+				res = await this.transport({ method, url, headers, body: payload });
 			} catch (e) {
 				if (attempt < this.maxRetries) {
 					const wait = this.backoff(attempt);
@@ -376,10 +378,98 @@ export class BookStackClient {
 		return this.request<void>("DELETE", `pages/${id}`);
 	}
 
+	// ---------------------------------------------------------- page assets
+
+	/** Upload an image to a page's gallery; the returned URL is stable across replaceImage(). */
+	async uploadImage(pageId: number, name: string, data: Uint8Array): Promise<{ id: number; url: string }> {
+		const body = new MultipartBody(
+			{ type: "gallery", uploaded_to: String(pageId), name: truncateName(name) },
+			{ field: "image", name, data },
+		);
+		const r = await this.request<{ id: number; url: string }>("POST", "image-gallery", body);
+		return { id: r.id, url: r.url };
+	}
+	async replaceImage(id: number, name: string, data: Uint8Array): Promise<{ id: number; url: string }> {
+		// multipart PUT is only understood by Laravel through method spoofing
+		const body = new MultipartBody({ _method: "PUT", name: truncateName(name) }, { field: "image", name, data });
+		const r = await this.request<{ id: number; url: string }>("POST", `image-gallery/${id}`, body);
+		return { id: r.id, url: r.url };
+	}
+	deleteImage(id: number): Promise<void> {
+		return this.request<void>("DELETE", `image-gallery/${id}`);
+	}
+
+	async uploadAttachment(pageId: number, name: string, data: Uint8Array): Promise<{ id: number; url: string }> {
+		const body = new MultipartBody({ uploaded_to: String(pageId), name: truncateName(name) }, { field: "file", name, data });
+		const r = await this.request<{ id: number }>("POST", "attachments", body);
+		return { id: r.id, url: this.attachmentUrl(r.id) };
+	}
+	async replaceAttachment(id: number, name: string, data: Uint8Array): Promise<{ id: number; url: string }> {
+		const body = new MultipartBody({ _method: "PUT", name: truncateName(name) }, { field: "file", name, data });
+		await this.request<unknown>("POST", `attachments/${id}`, body);
+		return { id, url: this.attachmentUrl(id) };
+	}
+	deleteAttachment(id: number): Promise<void> {
+		return this.request<void>("DELETE", `attachments/${id}`);
+	}
+	attachmentUrl(id: number): string {
+		return `${this.baseUrl}/attachments/${id}`;
+	}
+
 	/** Cheap authenticated call used by the settings "Test connection" button. */
 	async ping(): Promise<number> {
 		const res = await this.request<{ total?: number }>("GET", "shelves?count=1");
 		return res?.total ?? 0;
+	}
+}
+
+const MIME: Record<string, string> = {
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	gif: "image/gif",
+	webp: "image/webp",
+	svg: "image/svg+xml",
+	pdf: "application/pdf",
+	txt: "text/plain",
+	zip: "application/zip",
+};
+
+export function mimeOf(name: string): string {
+	const ext = name.split(".").pop()?.toLowerCase() ?? "";
+	return MIME[ext] ?? "application/octet-stream";
+}
+
+/** multipart/form-data body built by hand (works with any transport, including requestUrl). */
+export class MultipartBody {
+	readonly contentType: string;
+	readonly data: Uint8Array;
+
+	constructor(fields: Record<string, string>, file: { field: string; name: string; data: Uint8Array }) {
+		const boundary = `----bsync${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+		const CRLF = "\r\n";
+		const enc = new TextEncoder();
+		const quote = (v: string) => v.replace(/[\r\n"]/g, "_");
+		const parts: Uint8Array[] = [];
+		for (const [k, v] of Object.entries(fields)) {
+			parts.push(enc.encode(`--${boundary}${CRLF}Content-Disposition: form-data; name="${k}"${CRLF}${CRLF}${v}${CRLF}`));
+		}
+		parts.push(
+			enc.encode(
+				`--${boundary}${CRLF}Content-Disposition: form-data; name="${file.field}"; filename="${quote(file.name)}"${CRLF}` +
+					`Content-Type: ${mimeOf(file.name)}${CRLF}${CRLF}`,
+			),
+		);
+		parts.push(file.data);
+		parts.push(enc.encode(`${CRLF}--${boundary}--${CRLF}`));
+		const total = parts.reduce((n, p) => n + p.length, 0);
+		this.data = new Uint8Array(total);
+		let o = 0;
+		for (const p of parts) {
+			this.data.set(p, o);
+			o += p.length;
+		}
+		this.contentType = `multipart/form-data; boundary=${boundary}`;
 	}
 }
 
