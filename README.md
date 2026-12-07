@@ -1,43 +1,91 @@
-# Obsidian-BookStack Sync
+# Obsidian ⇄ BookStack Sync
 
-## Description
+Obsidian plugin that keeps notes in your vault in sync with a [BookStack](https://www.bookstackapp.com/) instance — one way or both ways.
 
-Allows for notes to be synced between BookStack and Obsidian. Works as an Obsidian plugin.
+## How the vault maps to BookStack
 
-## Specificities
+Each **synced top-level folder** is a BookStack **shelf** with the same name:
 
-The BookStack hierarchy has to be maintained in Obsidian for sync to be able to pull new entries to BookStack.
+```
+<Shelf>/                          → shelf
+<Shelf>/<Book>/                   → book (on that shelf)
+<Shelf>/<Book>/<Page>.md          → page directly in the book
+<Shelf>/<Book>/<Chapter>/         → chapter
+<Shelf>/<Book>/<Chapter>/<Page>.md→ page in the chapter
+```
+
+- Only Markdown files are synced; images and other attachments are ignored.
+- Notes placed directly in a shelf folder, or folders nested below a chapter, cannot exist in BookStack: they are skipped and listed as warnings in the sync report.
+- BookStack page **tags** appear on the last line of the note as `Tags: #name #name/value` (spaces become `_`). Inline `#hashtags` in the note are also sent as tags.
+- Names that are invalid as file names (`\ / : * ? " < > |`) are replaced by `_` locally; the BookStack name is kept unchanged. Duplicate names get a ` (2)` suffix locally.
+
+## Installation
+
+1. Download `main.js` and `manifest.json` from the latest [release](https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync/-/releases).
+2. Copy them into `<vault>/.obsidian/plugins/bookstack-sync/` and reload Obsidian.
+3. Enable **BookStack Sync with Obsidian** in *Settings → Community plugins*.
 
 ## Setup
 
-Install the plugin by copying the full folder (included) in '<vault path>/.obsidian/plugins/.
+1. In BookStack, create an API token (*your profile → API Tokens*). The user needs the **Access system API** role permission, and should be able to view/edit the content you want to sync. Admin permissions are **not** required.
+2. In the plugin settings, enter the BookStack URL (without `/api`), the token ID and secret, then click **Test connection**.
+3. Pick the **direction**: *Pull* (BookStack → Obsidian), *Push* (Obsidian → BookStack) or *Both*.
+4. Pick the **mode**: *Manual* (status bar click / “Sync now” command) or *Live* (after edits, plus a periodic check of BookStack).
+5. Toggle the **shelves** (top-level folders) to sync. Nothing outside them is ever touched.
 
-At first laucnh, the direction of the sync is asked.
+## Behaviour
 
-Go to the settings, to enter the URL of the BookStack remote installation.
-You must have a key and secret for the API (with ability to see settings and all books).
-The direction of the sync can be changed in this panel.
-Syncing can be manually launched only or automatically initiated after a modification (LiveSync).
-Finally, in targets, selected the shelves/folders to be synced. If none, the sync will not be active. Multiple can be selected.
+- **Change detection** compares each side to what was seen at the last sync (content hash, page revision, name, parent), never clocks across machines.
+- **Conflicts** (a note changed on both sides) are resolved per the *Conflicts* setting. With *Ask*, a dialog shows both versions. Automatic syncs never open dialogs: they skip conflicts and tell you to run **Sync now**.
+- **Renames and moves** propagate in both directions, including moves done outside Obsidian (detected by content).
+- **Deletions** propagate both ways but are never destructive: BookStack items go to its recycle bin, notes go to the vault’s `.trash` folder. An item is *not* deleted if the other side has unsynced edits — the edited version is restored/re-uploaded instead. Syncs that would delete more items than the *Deletion safety threshold* need confirmation (automatic syncs skip them).
+- A book removed from a synced shelf in BookStack is left alone locally (it is no longer synced).
+- **Show last sync report** (command palette) lists what happened, warnings and errors.
+- If something goes wrong, **Reset sync state** (settings) forgets all links; the next sync re-pairs items by path and content, asking when they differ. It never deletes anything.
 
-## Dev Kit
+### Upgrading from 1.x
 
-Requires nodejs to compile.
-For Windows:
-- winget install Schniz.fnm
-- fnm env --use-on-cd | Out-String | Invoke-Expression
-- fnm use --install-if-missing 20
-- npm install form-data --save
-- npm install typescript --save
-- npm install tslib --save
-- npm install obsidian --save
-- npm install builtin-modules --save
-- npm install
-- cls; npm run build; cp "main.js" "..\obsidian_vault\bookstack\.obsidian\plugins\bookstack-sync"
+The 1.x sync database is migrated automatically on first load (a backup is kept as `bookstack-sync.v1-backup.json` in the plugin folder). Migration never deletes anything: inconsistent 1.x entries are simply re-paired by path.
 
-And don't forget to reload BookStack for changes to be effective.
+Note: if you sync your `.obsidian` folder between devices (e.g. Obsidian Sync), the plugin’s state file travels too. Prefer enabling the plugin on one device only, or exclude `bookstack-sync.json` from that sync.
+
+## Development
+
+Requires Node 22 (or just Docker).
+
+```sh
+npm ci
+npm run build        # typecheck + bundle main.js
+npm test             # unit tests
+```
+
+Integration tests run against a disposable BookStack in Docker — **never** against a real instance:
+
+```sh
+docker compose -f docker/docker-compose.yml up -d --wait
+docker cp docker/bootstrap-token.php bsync-test-bookstack-1:/tmp/bt.php
+docker exec bsync-test-bookstack-1 php /app/www/artisan tinker /tmp/bt.php
+BOOKSTACK_URL=http://localhost:6875 npm run test:integration
+```
+
+On a Linux Docker host, `sh scripts/integration.sh` does all of the above (this is what CI runs).
+
+Layout:
+
+- `src/core/` — headless sync engine, BookStack API client, state store (no Obsidian dependency)
+- `src/obsidian/`, `src/main.ts` — Obsidian adapters, settings tab, modals, plugin lifecycle
+- `test/unit`, `test/integration` — vitest suites; `test/support/obsidian-mock.ts` lets the real plugin class run headless
+
+### Releasing
+
+```sh
+npm version 2.1.0     # bumps package.json, manifest.json, versions.json; commits; tags 2.1.0
+git push && git push origin 2.1.0
+```
+
+The tag pipeline checks version consistency, uploads `main.js`/`manifest.json` to the package registry and creates the GitLab release.
 
 ## Useful docs
 
-- https://demo.bookstackapp.com/api/docs
-- https://docs.obsidian.md/Reference/TypeScript+API/Vault
+- BookStack API: https://demo.bookstackapp.com/api/docs
+- Obsidian plugin API: https://docs.obsidian.md/Reference/TypeScript+API

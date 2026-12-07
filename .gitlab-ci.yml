@@ -1,0 +1,101 @@
+# BookStack Sync — CI/CD
+#
+#   test        typecheck + unit tests                         (docker runner)
+#   integration full suite against a throw-away BookStack      (shell runner: needs `docker exec`)
+#   build       main.js + manifest.json artifacts              (docker runner)
+#   release     on tags X.Y.Z: version checks, package registry upload, GitLab release
+#
+# Releases: `npm version X.Y.Z` (bumps package.json/manifest.json/versions.json,
+# commits, tags X.Y.Z without "v"), then push the commit and the tag.
+
+stages:
+  - test
+  - integration
+  - build
+  - release
+
+variables:
+  NODE_IMAGE: "node:22-bookworm-slim"
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+    # branch pipelines, except for branches that already have an open MR (avoid duplicates)
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+.node:
+  image: $NODE_IMAGE
+  tags: [docker]
+  cache:
+    key:
+      files: [package-lock.json]
+    paths: [.npm/]
+  before_script:
+    - npm ci --prefer-offline --no-audit --no-fund
+
+typecheck-and-unit:
+  extends: .node
+  stage: test
+  script:
+    - npm run typecheck
+    - npx vitest run --project unit --reporter=default --reporter=junit --outputFile.junit=junit-unit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: junit-unit.xml
+    expire_in: 1 week
+
+integration:
+  stage: integration
+  tags: [shell]
+  # one BookStack per job; keep integration runs on the shared shell runner serialised
+  resource_group: bookstack-integration
+  variables:
+    GIT_CLEAN_FLAGS: none
+  before_script:
+    # files created inside containers may belong to another uid on reused checkouts
+    - docker run --rm -v "$CI_PROJECT_DIR:/app" alpine chown -R "$(id -u):$(id -g)" /app || true
+    - git clean -ffdx -e .npm/ || true
+  script:
+    - sh scripts/integration.sh
+  after_script:
+    # belt and braces if the job was killed before the script's own trap ran
+    - docker rm -f "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
+    - docker network rm "bsync-net-$CI_JOB_ID" >/dev/null 2>&1 || true
+  artifacts:
+    when: always
+    reports:
+      junit: junit-integration.xml
+    expire_in: 1 week
+  retry:
+    max: 1
+    when: [runner_system_failure, stuck_or_timeout_failure]
+
+build:
+  extends: .node
+  stage: build
+  script:
+    - npm run build
+    - test -s main.js
+    - node -e "const m=require('./manifest.json'); if(!m.id||!m.version||!m.minAppVersion) process.exit(1)"
+    - ls -l main.js manifest.json
+  artifacts:
+    name: "bookstack-sync-$CI_COMMIT_REF_SLUG"
+    paths: [main.js, manifest.json]
+    expire_in: 4 weeks
+
+release:
+  extends: .node
+  stage: release
+  needs:
+    - job: build
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/
+  before_script: []
+  script:
+    - node scripts/release.mjs
