@@ -1,0 +1,33 @@
+# Changelog
+
+## 2.0.0
+
+Complete rework of the sync engine. Existing installs are migrated automatically (backup kept).
+
+### Fixed
+- Syncing could freeze until Obsidian was restarted after renaming/moving a file outside the synced folders (e.g. an image at the vault root), renaming any synced folder, or any API error during a rename/delete.
+- Choosing “None” at first run enabled push-like behaviour (local deletions deleted BookStack pages).
+- In push mode a conflict overwrote BookStack even when “BookStack” or “Cancel” was chosen.
+- Closing a dialog with Esc could hang the plugin or the sync forever.
+- The periodic BookStack check kept running after disabling live sync or the plugin, and was duplicated when re-enabled.
+- Database corruption: removing an unknown entry deleted the last entry instead; folder deletion left orphaned entries.
+- Pages were created in the wrong book (shelf id used as book id), folders in chapters created stray books, binary files were pushed as pages, empty notes could not be created in BookStack.
+- Remote renames did not propagate to the vault; local moves were only partly applied in BookStack.
+- Changes were detected by comparing clocks across machines (missed or phantom updates).
+- The API secret field corrupted the secret when edited; listing failed entirely without recycle-bin (admin) permissions.
+
+### Added
+- Images embedded in notes are uploaded to the page's BookStack image gallery and shown inline; other linked files become page attachments. Links are converted back when pulling, so notes stay unchanged.
+- Images and linked attachments of BookStack pages are downloaded into the vault's attachment folder when pulling and linked as `![[…]]`/`[[…]]` (size limit setting, shared images downloaded once, never deleted from BookStack).
+- Folders without notes (attachment folders) are never turned into books/chapters; “Ignored files and folders” setting (default `*.excalidraw.md`).
+- Three-way change detection, rename/move propagation both ways (including moves made outside Obsidian).
+- Conflict dialog with both versions side by side, “apply to all”, and a conflict policy setting.
+- Deletion safety threshold with confirmation; deletions never discard unsynced edits.
+- Status bar indicator, “Show last sync report”, “Test connection”, “Reset sync state”.
+- Automatic retry with back-off for rate limits (HTTP 429) and transient server/network errors.
+- Works on mobile (uses Obsidian’s request API; axios removed).
+- CI pipeline with unit + integration tests against a real BookStack in Docker, and tagged releases.
+
+### Changed
+- Minimum Obsidian version 1.4.0.
+- The “Sync Note with BookStack” command was removed; use “Sync now” (the sync is incremental and fast).

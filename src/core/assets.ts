@@ -1,0 +1,217 @@
+/**
+ * Local file references in notes (images, attachments) and their BookStack form.
+ *
+ *   Obsidian (local)              BookStack (remote markdown)
+ *   ![[radar.png]]                ![radar.png](https://bs/uploads/images/gallery/…/radar.png)
+ *   ![alt](../img/radar.png)      ![alt](https://bs/uploads/images/gallery/…/radar.png)
+ *   [[manual.pdf]] / ![[x.pdf]]   [manual.pdf](https://bs/attachments/12)
+ *   [text](docs/manual.pdf)       [text](https://bs/attachments/12)
+ *
+ * The mapping is stored per page (AssetRecord) so pulling converts remote URLs back
+ * into the exact local syntax, keeping notes stable across round trips.
+ */
+
+export const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
+
+export interface AssetRef {
+	/** Exact text in the note, e.g. "![[radar.png|300]]". */
+	token: string;
+	/** Link target as written, without #heading / |alias. */
+	linkpath: string;
+	/** Alt text / label for the remote form. */
+	label: string;
+}
+
+export interface AssetRecord {
+	/** Vault path of the file. */
+	path: string;
+	kind: "image" | "file";
+	/** BookStack image-gallery id or attachment id. */
+	id: number;
+	url: string;
+	/** Local syntax used when converting remote → local. */
+	token: string;
+	mtime?: number;
+	hash: string;
+	/**
+	 * True when the file was uploaded by this plugin. Files downloaded from BookStack
+	 * may be used by other pages there: they are never deleted remotely.
+	 */
+	owned?: boolean;
+}
+
+/** A record that only remembers a remote file we chose not to (or could not) download. */
+export function isMarker(a: AssetRecord): boolean {
+	return a.path === "";
+}
+
+export interface RemoteAssetRef {
+	kind: "image" | "file";
+	url: string;
+	/** images: "/uploads/images/…" path (host independent) */
+	imagePath?: string;
+	/** files: attachment id */
+	attachmentId?: number;
+}
+
+/** BookStack-hosted images and attachment links in remote markdown, outside code. */
+export function findRemoteAssetRefs(markdown: string): RemoteAssetRef[] {
+	const masked = maskCode(markdown);
+	const out: RemoteAssetRef[] = [];
+	const seen = new Set<string>();
+	const re = PATTERNS[1];
+	re.lastIndex = 0;
+	for (const m of masked.matchAll(re)) {
+		let url = markdown.slice(m.index!, m.index! + m[0].length).match(/\]\(\s*<?([^)\s>]+)/)?.[1] ?? "";
+		url = url.trim();
+		if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+		const isImage = m[0].startsWith("!");
+		const clean = url.split(/[?#]/)[0];
+		if (isImage) {
+			const i = clean.indexOf("/uploads/images/");
+			if (i === -1) continue;
+			seen.add(url);
+			out.push({ kind: "image", url, imagePath: clean.slice(i) });
+		} else {
+			const a = /\/attachments\/(\d+)$/.exec(clean);
+			if (!a) continue;
+			seen.add(url);
+			out.push({ kind: "file", url, attachmentId: Number(a[1]) });
+		}
+	}
+	return out;
+}
+
+export function extensionOf(path: string): string {
+	const base = path.split("/").pop() ?? "";
+	const i = base.lastIndexOf(".");
+	return i <= 0 ? "" : base.slice(i + 1).toLowerCase();
+}
+
+export function assetKind(path: string): "image" | "file" {
+	return IMAGE_EXTENSIONS.has(extensionOf(path)) ? "image" : "file";
+}
+
+function isExternal(target: string): boolean {
+	return /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("#") || target.startsWith("//");
+}
+
+/** Only references to non-note files are assets. */
+function isAssetTarget(linkpath: string): boolean {
+	const ext = extensionOf(linkpath);
+	return ext !== "" && ext !== "md";
+}
+
+/** Replace fenced code and inline code with same-length blanks so offsets stay valid. */
+function maskCode(body: string): string {
+	const blank = (m: string) => m.replace(/[^\n]/g, " ");
+	return body.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, blank).replace(/`[^`\n]*`/g, blank);
+}
+
+const PATTERNS: RegExp[] = [
+	/!?\[\[([^\]\n]+?)\]\]/g, // wiki embed / link
+	/!?\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)/g, // markdown image / link
+];
+
+/** All asset references outside code, in order of appearance (duplicates kept). */
+export function findAssetRefs(body: string): AssetRef[] {
+	const masked = maskCode(body);
+	const found: { index: number; ref: AssetRef }[] = [];
+	for (const re of PATTERNS) {
+		re.lastIndex = 0;
+		for (const m of masked.matchAll(re)) {
+			const token = body.slice(m.index!, m.index! + m[0].length);
+			let linkpath: string;
+			let label: string;
+			if (m[0].includes("[[")) {
+				const inner = m[1];
+				linkpath = inner.split("|")[0].split("#")[0].trim();
+				label = linkpath.split("/").pop() ?? linkpath;
+			} else {
+				let target = m[2];
+				if (target.startsWith("<")) target = target.slice(1, -1);
+				if (isExternal(target)) continue;
+				try {
+					linkpath = decodeURI(target);
+				} catch {
+					linkpath = target;
+				}
+				linkpath = linkpath.split("#")[0];
+				label = m[1] || (linkpath.split("/").pop() ?? linkpath);
+			}
+			if (!linkpath || !isAssetTarget(linkpath)) continue;
+			found.push({ index: m.index!, ref: { token, linkpath, label } });
+		}
+	}
+	return found.sort((a, b) => a.index - b.index).map((f) => f.ref);
+}
+
+function escapeLabel(s: string): string {
+	return s.replace(/[[\]]/g, "");
+}
+
+export function remoteToken(kind: "image" | "file", label: string, url: string): string {
+	return kind === "image" ? `![${escapeLabel(label)}](${url})` : `[${escapeLabel(label)}](${url})`;
+}
+
+/** Rewrite local tokens to their remote form (outside code). */
+export function toRemoteMarkdown(body: string, replacements: Map<string, string>): string {
+	if (replacements.size === 0) return body;
+	const masked = maskCode(body);
+	let out = "";
+	let last = 0;
+	for (const re of PATTERNS) re.lastIndex = 0;
+	const hits: { start: number; end: number; text: string }[] = [];
+	for (const re of PATTERNS) {
+		for (const m of masked.matchAll(re)) {
+			const token = body.slice(m.index!, m.index! + m[0].length);
+			const rep = replacements.get(token);
+			if (rep !== undefined) hits.push({ start: m.index!, end: m.index! + m[0].length, text: rep });
+		}
+	}
+	hits.sort((a, b) => a.start - b.start);
+	for (const h of hits) {
+		if (h.start < last) continue;
+		out += body.slice(last, h.start) + h.text;
+		last = h.end;
+	}
+	return out + body.slice(last);
+}
+
+function escapeRe(s: string): string {
+	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Rewrite remote URLs we uploaded back to the local syntax recorded for them. */
+export function toLocalMarkdown(markdown: string, assets: AssetRecord[] | undefined): string {
+	if (!assets || assets.length === 0) return markdown;
+	let out = markdown;
+	for (const a of assets) {
+		if (isMarker(a) || a.id === 0) continue;
+		const url = escapeRe(a.url);
+		const re = a.kind === "image" ? new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g") : new RegExp(`(?<!!)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g");
+		out = out.replace(re, () => a.token);
+	}
+	return out;
+}
+
+/** cyrb53 over bytes. */
+export function hashBytes(data: Uint8Array): string {
+	let h1 = 0xdeadbeef;
+	let h2 = 0x41c6ce57;
+	for (let i = 0; i < data.length; i++) {
+		const ch = data[i];
+		h1 = Math.imul(h1 ^ ch, 2654435761);
+		h2 = Math.imul(h2 ^ ch, 1597334677);
+	}
+	h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+	h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+	return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16) + ":" + data.length.toString(16);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}

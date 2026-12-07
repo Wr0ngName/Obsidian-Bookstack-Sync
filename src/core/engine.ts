@@ -1,0 +1,1480 @@
+/**
+ * Headless two-way sync engine between a vault (VaultAdapter) and BookStack.
+ *
+ * Layout mapping (relative to the vault root):
+ *   <Shelf>/                         bookshelf   (top-level folder listed in the sync targets)
+ *   <Shelf>/<Book>/                  book
+ *   <Shelf>/<Book>/<Page>.md         page in a book
+ *   <Shelf>/<Book>/<Chapter>/        chapter
+ *   <Shelf>/<Book>/<Chapter>/<P>.md  page in a chapter
+ * Anything else (non-markdown files, notes directly in a shelf, deeper nesting) is ignored.
+ *
+ * One run = snapshot both sides, then reconcile in phases:
+ *   1. apply queued vault renames, detect moves done outside Obsidian
+ *   2. linked items: structure (rename/move) + content, top-down
+ *   3. planned deletions (bottom-up safety: guarded, confirm above threshold)
+ *   4. unlinked remote items: pair with an existing local item by path, else create locally
+ *   5. unlinked local items: create remotely
+ *   6. structure changes that waited for a parent created in 4/5
+ *
+ * Every mutation is followed by a state checkpoint so an interrupted run can resume
+ * without duplicates (unlinked pairs are re-paired by path and content).
+ */
+import { ApiTag, BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
+import {
+	AssetRecord,
+	assetKind,
+	base64ToBytes,
+	findAssetRefs,
+	findRemoteAssetRefs,
+	hashBytes,
+	isMarker,
+	RemoteAssetRef,
+	remoteToken,
+	toLocalMarkdown,
+	toRemoteMarkdown,
+} from "./assets";
+import { hashText, parseNote, remoteContentHash, renderNote, sameContent } from "./content";
+import { Logger, silentLogger } from "./logger";
+import {
+	basename,
+	depth,
+	dirname,
+	isMarkdown,
+	isSameOrUnder,
+	joinPath,
+	rebase,
+	sanitizeName,
+	stripMd,
+	uniquePath,
+} from "./names";
+import { Entry, ItemType, keyOf, LEGACY_NAME, StateStore, TYPE_ORDER } from "./state";
+import { VaultAdapter, VaultEntry } from "./vault";
+
+export type Direction = "pull" | "push" | "both";
+export type Resolution = "local" | "remote" | "skip";
+
+export interface Conflict {
+	path: string;
+	type: ItemType;
+	reason: "both-modified" | "first-sync";
+	localText: string;
+	remoteText: string;
+}
+
+export interface PlannedDeletion {
+	side: "local" | "remote";
+	type: ItemType;
+	path: string;
+	/** Items removed including descendants. */
+	count: number;
+}
+
+export interface SyncReport {
+	pushed: number;
+	pulled: number;
+	createdLocal: number;
+	createdRemote: number;
+	renamedOrMoved: number;
+	deletedLocal: number;
+	deletedRemote: number;
+	linked: number;
+	/** Images/attachments downloaded from BookStack into the vault. */
+	downloaded: number;
+	conflicts: number;
+	skippedDeletions: number;
+	warnings: string[];
+	errors: { path: string; message: string }[];
+}
+
+export interface EngineOptions {
+	api: BookStackClient;
+	vault: VaultAdapter;
+	state: StateStore;
+	/** Top-level vault folders that mirror BookStack shelves. */
+	targets: string[];
+	direction: Direction;
+	resolveConflict: (c: Conflict) => Promise<Resolution>;
+	/** Called when the run would delete more than `deletionGuard` items. */
+	confirmDeletions: (plan: PlannedDeletion[], total: number) => Promise<boolean>;
+	deletionGuard: number;
+	/** Persist state (called after mutations). */
+	persist: () => Promise<void>;
+	/** Largest BookStack image/attachment downloaded into the vault on pull (0 = never download). */
+	maxDownloadBytes?: number;
+	/** File/folder names to skip entirely (`*`/`?` wildcards), e.g. "*.excalidraw.md". */
+	ignore?: string[];
+	/** A shelf was renamed remotely and its target folder renamed locally. */
+	onTargetRenamed?: (from: string, to: string) => void;
+	logger?: Logger;
+	now?: () => number;
+}
+
+type Role = ItemType | "unsupported-note" | "unsupported-folder";
+
+interface LocalNode extends VaultEntry {
+	role: Role;
+}
+
+interface RemoteNode {
+	key: string;
+	type: ItemType;
+	id: number;
+	name: string;
+	parent?: string;
+	/** pages only */
+	rev?: string;
+	updatedAt: string;
+}
+
+const LEGACY_TOLERANCE_MS = 2000;
+
+function emptyReport(): SyncReport {
+	return {
+		pushed: 0,
+		pulled: 0,
+		createdLocal: 0,
+		createdRemote: 0,
+		renamedOrMoved: 0,
+		deletedLocal: 0,
+		deletedRemote: 0,
+		linked: 0,
+		downloaded: 0,
+		conflicts: 0,
+		skippedDeletions: 0,
+		warnings: [],
+		errors: [],
+	};
+}
+
+export function roleOf(path: string, kind: "file" | "folder"): Role | null {
+	const d = depth(path);
+	if (basename(path).startsWith(".")) return null;
+	if (kind === "folder") {
+		if (d === 1) return "bookshelf";
+		if (d === 2) return "book";
+		if (d === 3) return "chapter";
+		return "unsupported-folder";
+	}
+	if (!isMarkdown(path)) return null;
+	if (d === 3 || d === 4) return "page";
+	return "unsupported-note";
+}
+
+const expectedKind = (t: ItemType): "file" | "folder" => (t === "page" ? "file" : "folder");
+const extOf = (t: ItemType): string => (t === "page" ? ".md" : "");
+const localNameOf = (path: string): string => stripMd(basename(path));
+
+export class SyncEngine {
+	private readonly api: BookStackClient;
+	private readonly vault: VaultAdapter;
+	private readonly state: StateStore;
+	private readonly log: Logger;
+	private readonly opts: EngineOptions;
+	private readonly targets: Set<string>;
+
+	private report = emptyReport();
+	private local = new Map<string, LocalNode>();
+	private localLower = new Map<string, string>();
+	private remote = new Map<string, RemoteNode>();
+	/** Every key listed by the API, in scope or not. */
+	private remoteAll = new Set<string>();
+	private remoteChildren = new Map<string, RemoteNode[]>();
+	/** book id → ids of synced shelves holding it */
+	private bookShelves = new Map<number, number[]>();
+	private textCache = new Map<string, string>();
+	/** Paths excluded from creation this run (pending deletion, skipped conflict, dormant). */
+	private blocked = new Set<string>();
+	private deletions: { entry: Entry; side: "local" | "remote"; extraRemote: Entry[] }[] = [];
+	private deferred: Entry[] = [];
+	private lastPersist = 0;
+
+	constructor(opts: EngineOptions) {
+		this.opts = opts;
+		this.api = opts.api;
+		this.vault = opts.vault;
+		this.state = opts.state;
+		this.log = opts.logger ?? silentLogger;
+		this.targets = new Set(opts.targets.map((t) => t.replace(/^\/+|\/+$/g, "")).filter((t) => t && !t.includes("/")));
+	}
+
+	private get canPush(): boolean {
+		return this.opts.direction !== "pull";
+	}
+	private get canPull(): boolean {
+		return this.opts.direction !== "push";
+	}
+
+	// =================================================================== run
+
+	async run(): Promise<SyncReport> {
+		this.report = emptyReport();
+		if (this.targets.size === 0) {
+			this.report.warnings.push("No sync targets selected — nothing to do.");
+			return this.report;
+		}
+		try {
+			this.state.applyHints();
+			await this.snapshotLocal();
+			// absorb renames that happened while we were listing
+			if (this.state.applyHints() > 0) await this.snapshotLocal();
+			await this.snapshotRemote();
+
+			this.initLegacyEntries();
+			await this.detectLocalMoves();
+
+			for (const e of this.sortedEntries()) await this.reconcileEntry(e);
+			await this.executeDeletions();
+			await this.createFromRemote();
+			await this.createFromLocal();
+			for (const e of this.deferred) await this.guarded(e.path, () => this.retryDeferred(e));
+
+			if (this.report.errors.length === 0) this.state.lastSuccess = new Date(this.now()).toISOString();
+		} finally {
+			await this.checkpoint(true);
+		}
+		return this.report;
+	}
+
+	private now(): number {
+		return this.opts.now ? this.opts.now() : Date.now();
+	}
+
+	private async checkpoint(force = false): Promise<void> {
+		if (!this.state.dirty) return;
+		if (!force && this.now() - this.lastPersist < 1500) return;
+		await this.opts.persist();
+		this.state.dirty = false;
+		this.lastPersist = this.now();
+	}
+
+	/** Run one item operation; record non-fatal errors and continue, rethrow fatal ones. */
+	private async guarded(path: string, fn: () => Promise<void>): Promise<void> {
+		try {
+			await fn();
+		} catch (e) {
+			if (e instanceof BookStackError && e.fatal) throw e;
+			const message = e instanceof Error ? e.message : String(e);
+			if (e instanceof BookStackError && e.kind === "not_found") {
+				this.report.warnings.push(`${path}: remote item vanished during sync, will retry next run`);
+			} else {
+				this.report.errors.push({ path, message });
+			}
+			this.log.error(`sync failed for ${path}: ${message}`);
+		}
+		await this.checkpoint();
+	}
+
+	// ============================================================= snapshots
+
+	private inTargets(path: string): boolean {
+		const top = path.split("/")[0];
+		return this.targets.has(top);
+	}
+
+	private async snapshotLocal(): Promise<void> {
+		this.local.clear();
+		this.localLower.clear();
+		this.textCache.clear();
+		const unsupported = new Set<string>();
+		const candidates: LocalNode[] = [];
+		for (const t of this.targets) {
+			for (const v of await this.vault.list(t)) {
+				const role = roleOf(v.path, v.kind);
+				if (role === null) continue;
+				// skip anything below a hidden folder, and user-ignored names
+				if (v.path.split("/").some((s) => s.startsWith(".") || this.ignored(s))) continue;
+				candidates.push({ ...v, role });
+			}
+		}
+		// Folders become books/chapters only if they hold notes: attachment folders
+		// (images only) are never turned into BookStack items. Linked folders and the
+		// shelf (target) folders themselves are always kept.
+		const withNotes = new Set<string>();
+		for (const n of candidates) {
+			if (n.role !== "page") continue; // only syncable notes qualify a folder
+			for (let d = dirname(n.path); d !== ""; d = dirname(d)) withNotes.add(d);
+		}
+		for (const n of candidates) {
+			const keep =
+				n.kind === "file" || n.role === "bookshelf" || withNotes.has(n.path) || this.state.getByPath(n.path) !== undefined;
+			if (!keep) continue;
+			this.local.set(n.path, n);
+			this.localLower.set(n.path.toLowerCase(), n.path);
+			if (n.role === "unsupported-note") {
+				unsupported.add(`${n.path}: notes must be at Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md — not synced`);
+			}
+		}
+		this.report.warnings.push(...unsupported);
+	}
+
+	private ignoreRes: RegExp[] | null = null;
+
+	/** Name-level glob match against the ignore list (`*` and `?` wildcards, case-insensitive). */
+	private ignored(name: string): boolean {
+		this.ignoreRes ??= (this.opts.ignore ?? []).map(
+			(g) =>
+				new RegExp(
+					"^" +
+						g
+							.trim()
+							.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+							.replace(/\*/g, ".*")
+							.replace(/\?/g, ".") +
+						"$",
+					"i",
+				),
+		);
+		return this.ignoreRes.some((re) => re.test(name));
+	}
+
+	private async snapshotRemote(): Promise<void> {
+		this.remote.clear();
+		this.remoteAll.clear();
+		this.remoteChildren.clear();
+		const [shelves, books, chapters, pages] = [
+			await this.api.listShelves(),
+			await this.api.listBooks(),
+			await this.api.listChapters(),
+			await this.api.listPages(),
+		];
+		for (const s of shelves) this.remoteAll.add(keyOf("bookshelf", s.id));
+		for (const b of books) this.remoteAll.add(keyOf("book", b.id));
+		for (const c of chapters) this.remoteAll.add(keyOf("chapter", c.id));
+		for (const p of pages) this.remoteAll.add(keyOf("page", p.id));
+
+		// Shelves in scope: linked to an entry inside a target, or named like a target.
+		// Linked shelves claim their folder first, so another shelf renamed to the same
+		// name can never take over (and freeze) an already-synced folder.
+		const linkedFolder = (id: number): string | undefined => {
+			const e = this.state.get(keyOf("bookshelf", id));
+			return e && this.inTargets(e.path) ? e.path : undefined;
+		};
+		const byName = new Map<string, number>();
+		const scoped: typeof shelves = [];
+		const ordered = [...shelves].sort(
+			(a, b) => Number(linkedFolder(b.id) !== undefined) - Number(linkedFolder(a.id) !== undefined) || a.id - b.id,
+		);
+		for (const s of ordered) {
+			const linked = linkedFolder(s.id);
+			const named = this.targets.has(sanitizeName(s.name));
+			if (linked === undefined && !named) continue;
+			const local = linked ?? sanitizeName(s.name);
+			if (byName.has(local.toLowerCase())) {
+				this.report.warnings.push(
+					`Several BookStack shelves map to folder "${local}" — only shelf #${byName.get(local.toLowerCase())} is synced`,
+				);
+				continue;
+			}
+			byName.set(local.toLowerCase(), s.id);
+			scoped.push(s);
+		}
+		const scopedIds = new Set(scoped.map((s) => s.id));
+
+		const bookShelves = new Map<number, number[]>();
+		for (const s of scoped) {
+			const detail = await this.api.getShelf(s.id);
+			this.addRemote({ key: keyOf("bookshelf", s.id), type: "bookshelf", id: s.id, name: s.name, updatedAt: s.updated_at });
+			for (const b of detail.books ?? []) {
+				const list = bookShelves.get(b.id) ?? [];
+				list.push(s.id);
+				bookShelves.set(b.id, list);
+			}
+		}
+
+		this.bookShelves = bookShelves;
+		for (const b of books) {
+			const entry = this.state.get(keyOf("book", b.id));
+			let candidates = bookShelves.get(b.id);
+			if ((!candidates || candidates.length === 0) && entry?.pendingShelf && entry.parent) {
+				// created by us, but adding it to its shelf did not complete: finish it this run
+				const shelfId = Number(entry.parent.slice("bookshelf:".length));
+				if (scopedIds.has(shelfId)) candidates = [shelfId];
+			}
+			if (!candidates || candidates.length === 0) continue;
+			const current = entry?.parent && candidates.map((id) => keyOf("bookshelf", id)).includes(entry.parent) ? entry.parent : undefined;
+			const shelfKey = current ?? keyOf("bookshelf", Math.min(...candidates));
+			if (candidates.length > 1) {
+				this.report.warnings.push(`Book "${b.name}" is on several synced shelves; it is synced under ${shelfKey} only`);
+			}
+			this.addRemote({ key: keyOf("book", b.id), type: "book", id: b.id, name: b.name, parent: shelfKey, updatedAt: b.updated_at });
+		}
+		for (const c of chapters) {
+			const parent = keyOf("book", c.book_id);
+			if (!this.remote.has(parent)) continue;
+			this.addRemote({ key: keyOf("chapter", c.id), type: "chapter", id: c.id, name: c.name, parent, updatedAt: c.updated_at });
+		}
+		for (const p of pages) {
+			const parent = p.chapter_id ? keyOf("chapter", p.chapter_id) : keyOf("book", p.book_id);
+			if (!this.remote.has(parent)) continue;
+			this.addRemote({
+				key: keyOf("page", p.id),
+				type: "page",
+				id: p.id,
+				name: p.name,
+				parent,
+				rev: pageRev(p),
+				updatedAt: p.updated_at,
+			});
+		}
+	}
+
+	private addRemote(n: RemoteNode): void {
+		this.remote.set(n.key, n);
+		if (n.parent) {
+			const list = this.remoteChildren.get(n.parent) ?? [];
+			list.push(n);
+			this.remoteChildren.set(n.parent, list);
+		}
+	}
+
+	private untrackRemoteTree(key: string): void {
+		for (const n of this.remoteDescendants(key)) this.remote.delete(n.key);
+		this.remote.delete(key);
+	}
+
+	private remoteDescendants(key: string): RemoteNode[] {
+		const out: RemoteNode[] = [];
+		const stack = [...(this.remoteChildren.get(key) ?? [])];
+		while (stack.length) {
+			const n = stack.pop()!;
+			out.push(n);
+			stack.push(...(this.remoteChildren.get(n.key) ?? []));
+		}
+		return out;
+	}
+
+	// ========================================================= local helpers
+
+	private localFor(e: Entry): LocalNode | undefined {
+		const n = this.local.get(e.path);
+		return n && n.kind === expectedKind(e.type) ? n : undefined;
+	}
+
+	private takenLower(lowerPath: string): boolean {
+		return this.localLower.has(lowerPath) || this.state.all().some((e) => e.path.toLowerCase() === lowerPath);
+	}
+
+	private async readText(path: string): Promise<string> {
+		const cached = this.textCache.get(path);
+		if (cached !== undefined) return cached;
+		const t = await this.vault.read(path);
+		this.textCache.set(path, t);
+		return t;
+	}
+
+	private trackLocal(path: string, kind: "file" | "folder", mtime: number): void {
+		const role = roleOf(path, kind);
+		if (role === null) return;
+		this.local.set(path, { path, kind, mtime, role });
+		this.localLower.set(path.toLowerCase(), path);
+	}
+
+	private untrackLocalTree(path: string): void {
+		for (const p of Array.from(this.local.keys())) {
+			if (isSameOrUnder(p, path)) {
+				this.local.delete(p);
+				this.localLower.delete(p.toLowerCase());
+				this.textCache.delete(p);
+			}
+		}
+	}
+
+	/** Mirror an on-disk move of `from` → `to` in the snapshot and state. */
+	private relocateTracked(from: string, to: string): void {
+		const moved: LocalNode[] = [];
+		for (const [p, n] of Array.from(this.local.entries())) {
+			const np = rebase(p, from, to);
+			if (np === null) continue;
+			this.local.delete(p);
+			this.localLower.delete(p.toLowerCase());
+			const t = this.textCache.get(p);
+			this.textCache.delete(p);
+			if (t !== undefined) this.textCache.set(np, t);
+			moved.push({ ...n, path: np });
+		}
+		for (const n of moved) {
+			const role = roleOf(n.path, n.kind);
+			if (role === null) continue;
+			this.local.set(n.path, { ...n, role });
+			this.localLower.set(n.path.toLowerCase(), n.path);
+		}
+		this.state.relocate(from, to);
+		this.state.relocateSynced(from, to);
+	}
+
+	private async renameOnDisk(from: string, to: string): Promise<void> {
+		if (from === to) return;
+		if (from.toLowerCase() === to.toLowerCase()) {
+			// case-only rename: go through a temporary name for case-insensitive file systems
+			const tmp = `${to}.bsync-tmp-${this.now()}`;
+			await this.vault.rename(from, tmp);
+			await this.vault.rename(tmp, to);
+		} else {
+			await this.vault.rename(from, to);
+		}
+		this.relocateTracked(from, to);
+		this.report.renamedOrMoved++;
+	}
+
+	private parentEntryOfPath(path: string): Entry | undefined | null {
+		const dir = dirname(path);
+		if (dir === "") return undefined; // shelf level
+		return this.state.getByPath(dir) ?? null; // null = parent folder not linked
+	}
+
+	private sortedEntries(): Entry[] {
+		return this.state
+			.all()
+			.sort((a, b) => TYPE_ORDER[a.type] - TYPE_ORDER[b.type] || depth(a.path) - depth(b.path) || a.path.localeCompare(b.path));
+	}
+
+	// ================================================================ legacy
+
+	/** One-time baseline for entries migrated from the v1 database. */
+	private initLegacyEntries(): void {
+		for (const e of this.state.all()) {
+			if (e.legacySyncedAt === undefined) continue;
+			if (!this.inTargets(e.path)) continue;
+			const r = this.remote.get(keyOf(e.type, e.id));
+			const l = this.localFor(e);
+			if (!r || !l) {
+				// Never propagate deletions from migrated data: just unlink.
+				this.state.remove(e);
+				continue;
+			}
+			if (sanitizeName(r.name) === localNameOf(e.path)) e.name = r.name;
+			else if (e.name !== r.name) e.name = LEGACY_NAME;
+			const lp = this.parentEntryOfPath(e.path);
+			const localParent = lp === undefined ? undefined : lp === null ? null : keyOf(lp.type, lp.id);
+			if (localParent === r.parent) e.parent = r.parent;
+			if (e.type === "page") {
+				const since = e.legacySyncedAt + LEGACY_TOLERANCE_MS;
+				e.hash = l.mtime <= since ? "legacy:unchanged" : "legacy:changed";
+				e.rev = Date.parse(r.updatedAt) <= since ? r.rev : "legacy:changed";
+			}
+			e.syncedPath = e.path;
+			delete e.legacySyncedAt;
+			this.state.dirty = true;
+		}
+	}
+
+	// ======================================================== move detection
+
+	/**
+	 * Files/folders moved outside Obsidian show up as missing + new. Re-link pages by
+	 * content hash and containers by where the majority of their pages went.
+	 */
+	private async detectLocalMoves(): Promise<void> {
+		const missingPages = this.state
+			.all()
+			.filter((e) => e.type === "page" && this.inTargets(e.path) && !this.localFor(e) && e.hash && !e.hash.startsWith("legacy"));
+		if (missingPages.length === 0) return;
+
+		const unlinked = Array.from(this.local.values()).filter((n) => n.role === "page" && !this.state.getByPath(n.path));
+		const byHash = new Map<string, string[]>();
+		for (const n of unlinked) {
+			const h = hashText(await this.readText(n.path));
+			byHash.set(h, [...(byHash.get(h) ?? []), n.path]);
+		}
+		const oldPaths = new Map<Entry, string>();
+		for (const e of missingPages) {
+			const candidates = byHash.get(e.hash!);
+			if (!candidates || candidates.length !== 1) continue;
+			oldPaths.set(e, e.path);
+			this.state.setPath(e, candidates[0]);
+			byHash.delete(e.hash!);
+			this.log.info(`detected move ${oldPaths.get(e)} → ${e.path}`);
+		}
+
+		// Containers: a missing folder whose re-linked pages all ended up in one unlinked folder.
+		const missingContainers = this.state
+			.all()
+			.filter((e) => e.type !== "page" && e.type !== "bookshelf" && this.inTargets(e.path) && !this.localFor(e));
+		for (const c of missingContainers) {
+			const votes = new Map<string, number>();
+			for (const [e, oldPath] of oldPaths) {
+				const rel = rebase(oldPath, c.path, "");
+				if (rel === null) continue;
+				// new folder at the same depth as the container
+				const newDir = e.path.split("/").slice(0, depth(c.path)).join("/");
+				if (!this.local.has(newDir) || this.state.getByPath(newDir)) continue;
+				votes.set(newDir, (votes.get(newDir) ?? 0) + 1);
+			}
+			if (votes.size !== 1) continue;
+			const [newDir] = Array.from(votes.keys());
+			const node = this.local.get(newDir)!;
+			if (node.role !== c.type) continue;
+			this.log.info(`detected folder move ${c.path} → ${newDir}`);
+			// move the container and its not-yet-relinked descendants
+			const from = c.path;
+			for (const d of this.state.descendants(from)) {
+				if (!this.localFor(d)) {
+					const np = rebase(d.path, from, newDir);
+					if (np !== null) this.state.setPath(d, np);
+				}
+			}
+			this.state.setPath(c, newDir);
+		}
+	}
+
+	// ============================================================ reconcile
+
+	private dormant(e: Entry, why: string): void {
+		this.blocked.add(e.path);
+		this.report.warnings.push(`${e.path}: ${why}`);
+	}
+
+	private isBlocked(path: string): boolean {
+		for (const b of this.blocked) if (isSameOrUnder(path, b)) return true;
+		return false;
+	}
+
+	private async reconcileEntry(e: Entry): Promise<void> {
+		if (!this.state.get(keyOf(e.type, e.id))) return; // removed while processing a parent
+		if (!this.inTargets(e.path)) return; // outside synced folders: left untouched
+		if (this.isBlocked(e.path)) return;
+
+		const key = keyOf(e.type, e.id);
+		const r = this.remote.get(key);
+		const node = this.local.get(e.path);
+		if (node && node.kind === expectedKind(e.type) && node.role !== e.type) {
+			this.dormant(e, `a ${e.type} cannot live at this depth in BookStack; item left unsynced (move it back to sync it)`);
+			return;
+		}
+		const l = this.localFor(e);
+
+		if (!r && this.remoteAll.has(key)) {
+			this.dormant(e, `no longer in a synced shelf in BookStack; local copy kept but not synced`);
+			return;
+		}
+		await this.guarded(e.path, async () => {
+			if (!r && !l) {
+				this.forgetTree(e);
+			} else if (!r && l) {
+				await this.remoteGone(e);
+			} else if (r && !l) {
+				await this.localGone(e, r);
+			} else if (r && l) {
+				if (e.type === "book" && e.pendingShelf && e.parent) {
+					await this.api.addBookToShelf(Number(e.parent.slice("bookshelf:".length)), e.id);
+					delete e.pendingShelf;
+					this.state.dirty = true;
+				}
+				const res = await this.reconcileStructure(e, r);
+				if (res === "defer") {
+					this.deferred.push(e);
+					return;
+				}
+				if (e.type === "page") await this.reconcileContent(e, r);
+			}
+		});
+	}
+
+	private forgetTree(e: Entry): void {
+		for (const d of this.state.descendants(e.path)) this.state.remove(d);
+		this.state.remove(e);
+	}
+
+	private planDeletion(e: Entry, side: "local" | "remote", extraRemote: Entry[] = []): void {
+		this.deletions.push({ entry: e, side, extraRemote });
+		this.blocked.add(e.path);
+	}
+
+	// ------------------------------------------------------------ gone cases
+
+	private async localDirty(e: Entry): Promise<boolean> {
+		const l = this.localFor(e);
+		if (!l) return false;
+		if (e.hash && e.mtime !== undefined && l.mtime === e.mtime) return false;
+		return hashText(await this.readText(e.path)) !== e.hash;
+	}
+
+	private async subtreeLocallyDirty(e: Entry): Promise<boolean> {
+		if (e.type === "page") return this.localDirty(e);
+		for (const d of this.state.descendants(e.path)) {
+			if (d.type === "page" && (await this.localDirty(d))) return true;
+		}
+		for (const n of this.local.values()) {
+			if (n.role === "page" && isSameOrUnder(n.path, e.path) && !this.state.getByPath(n.path)) return true;
+		}
+		return false;
+	}
+
+	private remoteSubtreeDirty(e: Entry, r: RemoteNode): boolean {
+		const nodes = [r, ...this.remoteDescendants(r.key)];
+		for (const n of nodes) {
+			if (n.type !== "page") continue;
+			const entry = this.state.get(n.key);
+			if (!entry) return true; // created remotely since last sync
+			if (entry.rev !== n.rev) return true;
+		}
+		return false;
+	}
+
+	/** Linked item exists locally but is gone from BookStack. */
+	private async remoteGone(e: Entry): Promise<void> {
+		if (!this.canPull) {
+			// push mirror: recreate remotely
+			this.forgetTree(e);
+			this.report.warnings.push(`${e.path}: deleted in BookStack, re-uploading (push mode)`);
+			return;
+		}
+		if (await this.subtreeLocallyDirty(e)) {
+			this.forgetTree(e);
+			this.report.warnings.push(
+				this.canPush
+					? `${e.path}: deleted in BookStack but modified locally — re-uploading local version`
+					: `${e.path}: deleted in BookStack but modified locally — kept locally, now unlinked`,
+			);
+			if (!this.canPush) this.blocked.add(e.path);
+			return;
+		}
+		if (e.type !== "page") {
+			// Never trash files the sync does not manage (images, deeper notes, ...):
+			// trash only the synced notes and keep the folder with everything else.
+			const raw = await this.vault.list(e.path);
+			const unmanaged = raw.filter((v) => v.kind === "file" && this.state.getByPath(v.path)?.type !== "page");
+			if (unmanaged.length > 0) {
+				const pages = this.state.descendants(e.path).filter((d) => d.type === "page");
+				for (const p of pages) this.planDeletion(p, "local");
+				for (const c of [e, ...this.state.descendants(e.path).filter((d) => d.type !== "page")]) this.state.remove(c);
+				this.blocked.add(e.path);
+				this.report.warnings.push(
+					`${e.path}: deleted in BookStack; its notes were moved to the trash but the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`,
+				);
+				return;
+			}
+		}
+		this.planDeletion(e, "local");
+	}
+
+	/** Linked remote descendants whose local copy now lives outside `e` (moved away locally). */
+	private hasDescendantsMovedOut(e: Entry, r: RemoteNode): boolean {
+		for (const n of this.remoteDescendants(r.key)) {
+			const d = this.state.get(n.key);
+			if (d && this.localFor(d) && !isSameOrUnder(d.path, e.path)) return true;
+		}
+		return false;
+	}
+
+	/** Linked item exists in BookStack but is gone locally. */
+	private async localGone(e: Entry, r: RemoteNode): Promise<void> {
+		if (!this.canPush) {
+			this.forgetTree(e); // pull mirror: re-download
+			return;
+		}
+		if (e.type !== "page" && this.hasDescendantsMovedOut(e, r)) {
+			// Contents were moved elsewhere before the folder was deleted: deleting the remote
+			// container now would delete them too. Their moves are applied first; the
+			// container is deleted on a later run once it no longer holds them.
+			this.report.warnings.push(`${e.path}: deletion postponed until the items moved out of it are synced`);
+			this.blocked.add(e.path);
+			return;
+		}
+		if (this.opts.direction === "both" && this.remoteSubtreeDirty(e, r)) {
+			this.forgetTree(e);
+			this.report.warnings.push(`${e.path}: deleted locally but changed in BookStack — restoring from BookStack`);
+			return;
+		}
+		// Deleting a shelf in BookStack does not delete its books: delete them explicitly —
+		// but only books currently on this shelf (live membership) that are gone locally too.
+		const extra: Entry[] = [];
+		if (e.type === "bookshelf") {
+			for (const n of this.remoteChildren.get(r.key) ?? []) {
+				const b = this.state.get(n.key);
+				if (!b || this.localFor(b)) continue;
+				if ((this.bookShelves.get(n.id) ?? []).length > 1) continue; // also on another synced shelf
+				extra.push(b);
+			}
+		}
+		this.planDeletion(e, "remote", extra);
+	}
+
+	// ------------------------------------------------------------- structure
+
+	private async reconcileStructure(e: Entry, r: RemoteNode): Promise<"done" | "defer"> {
+		const lpEntry = this.parentEntryOfPath(e.path);
+		const localParent = lpEntry === undefined ? undefined : lpEntry === null ? null : keyOf(lpEntry.type, lpEntry.id);
+		const localName = localNameOf(e.path);
+		const localRenamed = localNameOf(e.syncedPath) !== localName;
+		const localMoved = localParent !== e.parent;
+		const remoteRenamed = r.name !== e.name;
+		const remoteMoved = r.parent !== e.parent;
+		const dir = this.opts.direction;
+
+		const pullName = remoteRenamed && this.canPull && !(localRenamed && dir === "push");
+		const pushName = !pullName && localRenamed && this.canPush;
+		const pullMove = remoteMoved && this.canPull && !(localMoved && dir === "push");
+		const pushMove = !pullMove && localMoved && this.canPush;
+
+		if (localRenamed && remoteRenamed && pullName && sanitizeName(r.name) !== localName) {
+			this.report.warnings.push(`${e.path}: renamed on both sides, keeping BookStack name "${r.name}"`);
+		}
+
+		// ---- remote → local
+		if (pullName || pullMove) {
+			let parentPath = dirname(e.path);
+			if (pullMove) {
+				const pe = r.parent ? this.state.get(r.parent) : undefined;
+				if (r.parent && (!pe || !this.local.has(pe.path))) return "defer";
+				parentPath = pe ? pe.path : "";
+			}
+			const wanted = pullName ? sanitizeName(r.name) : localName;
+			let target = joinPath(parentPath, wanted + extOf(e.type));
+			if (e.type === "bookshelf") target = e.path; // shelf folder name is the target name; handled by onTargetRenamed
+			if (target !== e.path) {
+				if (target.toLowerCase() !== e.path.toLowerCase() && this.takenLower(target.toLowerCase())) {
+					target = uniquePath(parentPath, wanted, extOf(e.type), (p) => this.takenLower(p));
+				}
+				await this.renameOnDisk(e.path, target);
+			}
+			if (e.type === "bookshelf" && pullName && sanitizeName(r.name) !== e.path) {
+				const newTop = sanitizeName(r.name);
+				if (newTop.toLowerCase() === e.path.toLowerCase() || !this.takenLower(newTop.toLowerCase())) {
+					const old = e.path;
+					await this.renameOnDisk(old, newTop);
+					this.targets.delete(old);
+					this.targets.add(newTop);
+					this.opts.onTargetRenamed?.(old, newTop);
+				} else {
+					this.report.warnings.push(`Shelf renamed to "${r.name}" but folder "${newTop}" already exists; folder not renamed`);
+				}
+			}
+		}
+
+		// ---- local → remote
+		let pushedName: string | undefined;
+		if (pushName) {
+			pushedName = localNameOf(e.path);
+			if (e.type === "bookshelf") pushedName = (await this.api.renameShelf(e.id, pushedName)).name;
+			else if (e.type === "book") pushedName = (await this.api.renameBook(e.id, pushedName)).name;
+			else if (e.type === "chapter") pushedName = (await this.api.updateChapter(e.id, { name: pushedName })).name;
+			else {
+				const res = await this.api.updatePage(e.id, { name: pushedName });
+				pushedName = res.name;
+				if (e.rev === r.rev) e.rev = pageRev(res); // our own change, not a remote edit
+				r.rev = pageRev(res);
+			}
+			this.report.renamedOrMoved++;
+		}
+		let pushedParent: string | undefined;
+		if (pushMove) {
+			if (localParent === null || (localParent === undefined && e.type !== "bookshelf")) return "defer";
+			const pe = this.state.get(localParent!)!;
+			if (e.type === "page") {
+				const res = await this.api.updatePage(e.id, pe.type === "chapter" ? { chapter_id: pe.id } : { book_id: pe.id });
+				if (e.rev === r.rev) e.rev = pageRev(res);
+				r.rev = pageRev(res);
+			} else if (e.type === "chapter") {
+				await this.api.updateChapter(e.id, { book_id: pe.id });
+			} else if (e.type === "book") {
+				await this.api.addBookToShelf(pe.id, e.id); // add first: never leave the book unshelved
+				const old = e.parent?.startsWith("bookshelf:") ? Number(e.parent.slice(10)) : undefined;
+				if (old !== undefined && old !== pe.id && this.remoteAll.has(e.parent!)) {
+					await this.api.removeBookFromShelf(old, e.id);
+				}
+			}
+			pushedParent = localParent!;
+			this.report.renamedOrMoved++;
+		}
+
+		// ---- baseline
+		if (pushName) e.name = pushedName!;
+		else if (pullName || !remoteRenamed) e.name = r.name;
+		if (pushMove) e.parent = pushedParent;
+		else if (pullMove || !remoteMoved) e.parent = r.parent;
+		const pendingLocal = (localRenamed && !pushName && !pullName) || (localMoved && !pushMove && !pullMove);
+		if (!pendingLocal) e.syncedPath = e.path;
+		this.state.dirty = true;
+		return "done";
+	}
+
+	private async retryDeferred(e: Entry): Promise<void> {
+		const r = this.remote.get(keyOf(e.type, e.id));
+		if (!r || !this.localFor(e)) {
+			this.report.warnings.push(`${e.path}: pending move could not be applied (item changed during sync), will retry`);
+			return;
+		}
+		if ((await this.reconcileStructure(e, r)) === "defer") {
+			this.report.warnings.push(`${e.path}: move could not be applied yet (parent not synced), will retry`);
+			return;
+		}
+		if (e.type === "page") await this.reconcileContent(e, r);
+	}
+
+	// --------------------------------------------------------------- content
+
+	private async reconcileContent(e: Entry, r: RemoteNode): Promise<void> {
+		const l = this.localFor(e)!;
+		let localText: string | undefined;
+		let localHash: string | undefined;
+		let localChanged: boolean;
+		if (e.hash === "legacy:unchanged") {
+			localText = await this.readText(e.path);
+			localHash = hashText(localText);
+			e.hash = localHash;
+			e.mtime = l.mtime;
+			localChanged = false;
+		} else if (e.hash && e.mtime !== undefined && l.mtime === e.mtime) {
+			localChanged = false;
+		} else {
+			localText = await this.readText(e.path);
+			localHash = hashText(localText);
+			localChanged = localHash !== e.hash;
+			if (!localChanged) e.mtime = l.mtime; // touched but identical
+		}
+		// a changed/new embedded image or attachment is a local change too
+		if (!localChanged && this.canPush && (await this.assetsDirty(e, localText))) localChanged = true;
+		const remoteChanged = r.rev !== e.rev;
+		if (!localChanged && !remoteChanged) return;
+
+		localText ??= await this.readText(e.path);
+		localHash ??= hashText(localText);
+
+		if (localChanged && !remoteChanged) {
+			if (this.canPush) await this.pushContent(e);
+			return;
+		}
+
+		const rc = await this.api.getPageContent(e.id);
+		const rcHash = remoteContentHash(rc.markdown, rc.tags);
+		const remoteAsLocal = toLocalMarkdown(rc.markdown, e.assets);
+		if (sameContent(localText, remoteAsLocal, rc.tags) && !(await this.assetsDirty(e, localText))) {
+			this.setBaseline(e, localHash, l.mtime, rc.rev, rcHash);
+			return;
+		}
+		if (localChanged && e.rhash !== undefined && rcHash === e.rhash) {
+			// Only the revision moved (rename/move in BookStack): the text there is what we
+			// last synced, so this is a plain local edit — not a conflict.
+			if (this.canPush) await this.pushContent(e);
+			return;
+		}
+		if (!localChanged) {
+			if (this.canPull) await this.pullContent(e, rc, localHash);
+			return;
+		}
+		const choice = await this.opts.resolveConflict({
+			path: e.path,
+			type: "page",
+			reason: "both-modified",
+			localText,
+			remoteText: renderNote(remoteAsLocal, rc.tags),
+		});
+		await this.applyChoice(e, choice, rc, localHash, l.mtime);
+	}
+
+	/** Has an embedded file changed (or a new one become resolvable) since it was uploaded? */
+	private async assetsDirty(e: Entry, text: string | undefined): Promise<boolean> {
+		for (const a of e.assets ?? []) {
+			if (isMarker(a)) continue;
+			const st = await this.vault.stat(a.path);
+			if (!st || st.mtime !== a.mtime) return true;
+		}
+		if (text !== undefined) {
+			const known = new Set((e.assets ?? []).map((a) => a.path));
+			for (const ref of findAssetRefs(parseNote(text).body)) {
+				const p = await this.vault.resolveLink(ref.linkpath, e.path);
+				if (p && !known.has(p)) return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Upload/replace the files a note embeds or links, delete the ones it no longer uses,
+	 * and return the body with local references rewritten to BookStack URLs.
+	 * A failed upload never blocks the text: its reference is left as written.
+	 */
+	private async syncAssets(e: Entry, body: string): Promise<string> {
+		const refs = findAssetRefs(body);
+		const previous = e.assets ?? [];
+		const kept = new Map<string, AssetRecord>();
+		const replacements = new Map<string, string>();
+		for (const ref of refs) {
+			if (replacements.has(ref.token)) continue;
+			const path = await this.vault.resolveLink(ref.linkpath, e.path);
+			if (!path) continue;
+			let rec = kept.get(path);
+			if (!rec) {
+				try {
+					rec = await this.ensureAsset(e, previous.find((a) => a.path === path), path, ref.token);
+				} catch (err) {
+					if (err instanceof BookStackError && err.fatal) throw err;
+					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
+					const st = await this.vault.stat(path);
+					// remember the failure so it is retried only when the file changes
+					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, mtime: st?.mtime, hash: "failed" };
+				}
+				kept.set(path, rec);
+			}
+			if (rec.id !== 0) replacements.set(ref.token, remoteToken(rec.kind, ref.label, rec.url));
+		}
+		for (const old of previous) {
+			if (isMarker(old) || kept.has(old.path) || old.id === 0) continue;
+			// never delete files we did not upload, or that another synced page still uses
+			if (!old.owned || this.assetUsedElsewhere(e, old)) continue;
+			try {
+				if (old.kind === "image") await this.api.deleteImage(old.id);
+				else await this.api.deleteAttachment(old.id);
+			} catch (err) {
+				if (err instanceof BookStackError && err.fatal) throw err;
+			}
+		}
+		const all = [...kept.values(), ...previous.filter(isMarker)];
+		e.assets = all.length ? all : undefined;
+		this.state.dirty = true;
+		return toRemoteMarkdown(body, replacements);
+	}
+
+	private assetUsedElsewhere(e: Entry, a: AssetRecord): boolean {
+		return this.state
+			.all()
+			.some((o) => o !== e && (o.assets ?? []).some((x) => x.kind === a.kind && x.id === a.id && !isMarker(x)));
+	}
+
+	/**
+	 * Download the BookStack images/attachments a remote page uses that the vault does not
+	 * have yet, into Obsidian's attachment location, and record them so pulling rewrites
+	 * their URLs to normal Obsidian links (and pushing reuses them instead of re-uploading).
+	 */
+	private async localizeAssets(
+		pageId: number,
+		notePath: string,
+		markdown: string,
+		existing: AssetRecord[] | undefined,
+	): Promise<AssetRecord[] | undefined> {
+		const limit = this.opts.maxDownloadBytes ?? 20 * 1024 * 1024;
+		const records = [...(existing ?? [])];
+		if (limit <= 0) return existing;
+		const known = new Set(records.map((r) => r.url));
+		for (const ref of findRemoteAssetRefs(markdown)) {
+			if (known.has(ref.url)) continue;
+			known.add(ref.url);
+			const shared = await this.sharedAsset(ref.url);
+			if (shared) {
+				records.push({ ...shared, token: await this.localToken(shared.kind, shared.path, notePath) });
+				continue;
+			}
+			try {
+				const rec = await this.download(pageId, notePath, ref, limit);
+				records.push(rec);
+				if (!isMarker(rec)) this.report.downloaded++;
+			} catch (err) {
+				if (err instanceof BookStackError && err.fatal) throw err;
+				this.report.warnings.push(`${notePath}: could not download ${ref.url}: ${(err as Error).message}`);
+				records.push(this.marker(ref));
+			}
+		}
+		return records.length ? records : undefined;
+	}
+
+	private marker(ref: RemoteAssetRef): AssetRecord {
+		return { path: "", kind: ref.kind, id: 0, url: ref.url, token: "", hash: "skipped" };
+	}
+
+	/** A file another synced page already has locally for the same BookStack URL. */
+	private async sharedAsset(url: string): Promise<AssetRecord | undefined> {
+		for (const o of this.state.all()) {
+			const a = (o.assets ?? []).find((x) => x.url === url && !isMarker(x) && x.id !== 0);
+			if (a && (await this.vault.stat(a.path))?.kind === "file") return a;
+		}
+		return undefined;
+	}
+
+	private async localToken(kind: "image" | "file", path: string, notePath: string): Promise<string> {
+		const link = await this.vault.linkText(path, notePath);
+		return kind === "image" ? `![[${link}]]` : `[[${link}]]`;
+	}
+
+	private async download(pageId: number, notePath: string, ref: RemoteAssetRef, limit: number): Promise<AssetRecord> {
+		let id: number;
+		let name: string;
+		let data: Uint8Array;
+		if (ref.kind === "image") {
+			const img = await this.api.findImageByPath(ref.imagePath!);
+			if (!img || img.type !== "gallery") return this.marker(ref); // not ours to fetch (drawio, other site, no access)
+			id = img.id;
+			data = await this.api.downloadImage(img.id);
+			const fromUrl = decodeURIComponent(ref.imagePath!.split("/").pop() ?? "image");
+			const ext = fromUrl.includes(".") ? fromUrl.slice(fromUrl.lastIndexOf(".")) : "";
+			name = img.name && ext && !img.name.toLowerCase().endsWith(ext.toLowerCase()) ? img.name + ext : img.name || fromUrl;
+		} else {
+			const att = await this.api.getAttachment(ref.attachmentId!);
+			if (att.external || !att.content || att.uploaded_to !== pageId) return this.marker(ref);
+			id = att.id;
+			data = base64ToBytes(att.content);
+			const ext = att.extension ? `.${att.extension}` : "";
+			name = ext && !att.name.toLowerCase().endsWith(ext.toLowerCase()) ? att.name + ext : att.name;
+		}
+		if (data.length > limit) {
+			this.report.warnings.push(
+				`${notePath}: ${name} not downloaded (${Math.ceil(data.length / 1048576)} MB > download limit); it stays a BookStack link`,
+			);
+			return this.marker(ref);
+		}
+		const dot = name.lastIndexOf(".");
+		const safe = dot > 0 ? sanitizeName(name.slice(0, dot)) + name.slice(dot).replace(/[\\/*"<>:|?]/g, "_") : sanitizeName(name);
+		const path = await this.vault.attachmentPath(safe, notePath);
+		await this.vault.createBinary(path, data);
+		const st = await this.vault.stat(path);
+		this.log.info(`downloaded ${ref.kind} ${path} for ${notePath}`);
+		return {
+			path,
+			kind: ref.kind,
+			id,
+			url: ref.url,
+			token: await this.localToken(ref.kind, path, notePath),
+			mtime: st?.mtime,
+			hash: hashBytes(data),
+			owned: false,
+		};
+	}
+
+	private async ensureAsset(e: Entry, rec: AssetRecord | undefined, path: string, token: string): Promise<AssetRecord> {
+		const st = await this.vault.stat(path);
+		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return rec;
+		const data = await this.vault.readBinary(path);
+		const hash = hashBytes(data);
+		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime };
+		const kind = assetKind(path);
+		const name = path.split("/").pop() ?? path;
+		let res: { id: number; url: string } | undefined;
+		if (rec && rec.id !== 0 && rec.kind === kind) {
+			try {
+				res = kind === "image" ? await this.api.replaceImage(rec.id, name, data) : await this.api.replaceAttachment(rec.id, name, data);
+			} catch (err) {
+				if (!(err instanceof BookStackError && err.kind === "not_found")) throw err;
+			}
+		}
+		res ??= kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
+		this.log.info(`uploaded ${kind} ${path} for ${e.path}`);
+		return { path, kind, id: res.id, url: res.url, token: rec?.token ?? token, mtime: st?.mtime, hash, owned: rec ? rec.owned : true };
+	}
+
+	/**
+	 * Apply a conflict decision without ever writing against the sync direction: in a
+	 * one-way mode, choosing the side that cannot be written just keeps both as they
+	 * are and acknowledges the other side's change.
+	 */
+	private async applyChoice(e: Entry, choice: Resolution, rc: PageContent, localHash: string, mtime: number): Promise<void> {
+		if (choice === "local" && this.canPush) await this.pushContent(e);
+		else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
+		else if (choice === "skip") {
+			this.report.conflicts++;
+		} else {
+			this.setBaseline(e, localHash, mtime, rc.rev, remoteContentHash(rc.markdown, rc.tags));
+			this.report.warnings.push(`${e.path}: kept both versions as they are (${this.opts.direction} only)`);
+		}
+	}
+
+	private setBaseline(e: Entry, hash: string, mtime: number | undefined, rev: string, rhash?: string): void {
+		e.hash = hash;
+		e.mtime = mtime;
+		e.rev = rev;
+		e.rhash = rhash;
+		this.state.dirty = true;
+	}
+
+	/**
+	 * mtime to record for a file whose content should hash to `expectedHash`. Stat first,
+	 * read second: if the user saved in between, the hash differs and no mtime is recorded,
+	 * which forces a full comparison next run (an edit is never hidden behind a stale mtime).
+	 */
+	private async verifiedMtime(path: string, expectedHash: string): Promise<number | undefined> {
+		const st = await this.vault.stat(path);
+		const text = await this.vault.read(path);
+		return st && hashText(text) === expectedHash ? st.mtime : undefined;
+	}
+
+	private async pushContent(e: Entry): Promise<void> {
+		// Read fresh (stat before read): the baseline must describe exactly what was sent.
+		const st = await this.vault.stat(e.path);
+		const text = await this.vault.read(e.path);
+		this.textCache.set(e.path, text);
+		const note = parseNote(text);
+		const remoteBody = await this.syncAssets(e, note.body);
+		const res = await this.api.updatePage(e.id, { markdown: remoteBody, tags: note.tags });
+		this.setBaseline(e, hashText(text), st?.mtime, pageRev(res), remoteContentHash(remoteBody, note.tags));
+		this.report.pushed++;
+		this.log.info(`pushed ${e.path}`);
+	}
+
+	private async pullContent(e: Entry, rc: PageContent, expectedLocalHash: string): Promise<boolean> {
+		// Re-read right before writing: never clobber an edit made during this run.
+		const current = await this.vault.read(e.path);
+		if (hashText(current) !== expectedLocalHash) {
+			this.report.warnings.push(`${e.path}: changed while syncing, will retry next run`);
+			return false;
+		}
+		e.assets = await this.localizeAssets(e.id, e.path, rc.markdown, e.assets);
+		const text = renderNote(toLocalMarkdown(rc.markdown, e.assets), rc.tags);
+		await this.vault.write(e.path, text);
+		this.textCache.set(e.path, text);
+		const hash = hashText(text);
+		this.setBaseline(e, hash, await this.verifiedMtime(e.path, hash), rc.rev, remoteContentHash(rc.markdown, rc.tags));
+		this.report.pulled++;
+		this.log.info(`pulled ${e.path}`);
+		return true;
+	}
+
+	// ============================================================= deletions
+
+	private async executeDeletions(): Promise<void> {
+		if (this.deletions.length === 0) return;
+		const plan: PlannedDeletion[] = this.deletions.map((d) => ({
+			side: d.side,
+			type: d.entry.type,
+			path: d.entry.path,
+			count: 1 + this.state.descendants(d.entry.path).length + d.extraRemote.length,
+		}));
+		const total = plan.reduce((s, p) => s + p.count, 0);
+		// A whole shelf going away (e.g. a synced folder missing or renamed while Obsidian
+		// was closed) always needs confirmation, whatever the threshold.
+		if (total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
+			const ok = await this.opts.confirmDeletions(plan, total);
+			if (!ok) {
+				this.report.skippedDeletions += total;
+				this.report.warnings.push(`Deletion of ${total} item(s) was not confirmed — skipped (nothing deleted)`);
+				return;
+			}
+		}
+		for (const d of this.deletions) {
+			const e = d.entry;
+			const allExtras = d.extraRemote;
+			await this.guarded(e.path, async () => {
+				if (d.side === "remote") {
+					if (d.extraRemote.length > 0) {
+						const elsewhere = await this.booksOnOtherShelves(e.id);
+						const keep = d.extraRemote.filter((b) => elsewhere.has(b.id));
+						for (const b of keep) {
+							this.report.warnings.push(`${b.path}: book kept in BookStack, it is also on another shelf`);
+						}
+						d.extraRemote = d.extraRemote.filter((b) => !elsewhere.has(b.id));
+					}
+					for (const b of d.extraRemote) await this.deleteRemote(b);
+					await this.deleteRemote(e);
+					// the snapshot must not resurrect what we just deleted
+					for (const x of [e, ...d.extraRemote]) this.untrackRemoteTree(keyOf(x.type, x.id));
+					this.report.deletedRemote += 1 + d.extraRemote.length;
+				} else {
+					if (await this.vault.stat(e.path)) await this.vault.trash(e.path);
+					this.untrackLocalTree(e.path);
+					this.report.deletedLocal++;
+				}
+				for (const b of allExtras) this.forgetTree(b); // kept books are unlinked, not deleted
+				this.forgetTree(e);
+				this.log.info(`deleted ${d.side} ${e.type} ${e.path}`);
+			});
+		}
+	}
+
+	/** Ids of books found on any shelf other than `shelfId` (all shelves, synced or not). */
+	private async booksOnOtherShelves(shelfId: number): Promise<Set<number>> {
+		const out = new Set<number>();
+		for (const s of await this.api.listShelves()) {
+			if (s.id === shelfId) continue;
+			for (const b of (await this.api.getShelf(s.id)).books ?? []) out.add(b.id);
+		}
+		return out;
+	}
+
+	private async deleteRemote(e: Entry): Promise<void> {
+		try {
+			if (e.type === "page") await this.api.deletePage(e.id);
+			else if (e.type === "chapter") await this.api.deleteChapter(e.id);
+			else if (e.type === "book") await this.api.deleteBook(e.id);
+			else await this.api.deleteShelf(e.id);
+		} catch (err) {
+			if (!(err instanceof BookStackError && err.kind === "not_found")) throw err;
+		}
+	}
+
+	// ====================================================== remote → local
+
+	private async createFromRemote(): Promise<void> {
+		const nodes = Array.from(this.remote.values()).sort(
+			(a, b) => TYPE_ORDER[a.type] - TYPE_ORDER[b.type] || a.name.localeCompare(b.name) || a.id - b.id,
+		);
+		for (const r of nodes) {
+			if (this.state.get(r.key)) continue;
+			let parentPath = "";
+			if (r.type !== "bookshelf") {
+				const pe = r.parent ? this.state.get(r.parent) : undefined;
+				if (!pe || !this.local.has(pe.path) || this.isBlocked(pe.path) || !this.inTargets(pe.path)) continue;
+				parentPath = pe.path;
+			}
+			const name = sanitizeName(r.name);
+			const projected = joinPath(parentPath, name + extOf(r.type));
+			await this.guarded(projected, () => this.pairOrPull(r, parentPath, name, projected));
+		}
+	}
+
+	private async pairOrPull(r: RemoteNode, parentPath: string, name: string, projected: string): Promise<void> {
+		const existingPath = this.localLower.get(projected.toLowerCase());
+		const existing = existingPath ? this.local.get(existingPath) : undefined;
+		if (existing && !this.state.getByPath(existing.path) && existing.role === r.type && !this.blocked.has(existing.path)) {
+			await this.pair(r, existing);
+			return;
+		}
+		if (!this.canPull) return;
+		let target = projected;
+		if (r.type === "bookshelf") {
+			if (existing) return; // occupied by something else; never rename the user's target
+		} else if (existing || this.takenLower(projected.toLowerCase())) {
+			target = uniquePath(parentPath, name, extOf(r.type), (p) => this.takenLower(p));
+		}
+		if (r.type === "page") {
+			const rc = await this.api.getPageContent(r.id);
+			const assets = await this.localizeAssets(r.id, target, rc.markdown, undefined);
+			const text = renderNote(toLocalMarkdown(rc.markdown, assets), rc.tags);
+			await this.vault.create(target, text);
+			const hash = hashText(text);
+			const mtime = await this.verifiedMtime(target, hash);
+			this.trackLocal(target, "file", mtime ?? 0);
+			this.textCache.set(target, text);
+			const e = this.link(r, target, { rev: rc.rev, hash, mtime, name: rc.name, rhash: remoteContentHash(rc.markdown, rc.tags) });
+			e.assets = assets;
+		} else {
+			await this.vault.mkdir(target);
+			this.trackLocal(target, "folder", 0);
+			this.link(r, target);
+		}
+		this.report.createdLocal++;
+		this.log.info(`created local ${target}`);
+	}
+
+	/** An unlinked local item sits exactly where an unlinked remote item would go. */
+	private async pair(r: RemoteNode, l: LocalNode): Promise<void> {
+		this.blocked.add(l.path); // never also create it remotely in this run
+		if (r.type !== "page") {
+			this.link(r, l.path);
+			this.blocked.delete(l.path);
+			this.report.linked++;
+			return;
+		}
+		const text = await this.readText(l.path);
+		const rc = await this.api.getPageContent(r.id);
+		if (sameContent(text, rc.markdown, rc.tags)) {
+			this.link(r, l.path, {
+				rev: rc.rev,
+				hash: hashText(text),
+				mtime: l.mtime,
+				name: rc.name,
+				rhash: remoteContentHash(rc.markdown, rc.tags),
+			});
+			this.blocked.delete(l.path);
+			this.report.linked++;
+			const e = this.state.get(r.key)!;
+			if (this.canPush && (await this.assetsDirty(e, text))) await this.pushContent(e);
+			return;
+		}
+		const choice = await this.opts.resolveConflict({
+			path: l.path,
+			type: "page",
+			reason: "first-sync",
+			localText: text,
+			remoteText: renderNote(rc.markdown, rc.tags),
+		});
+		if (choice === "skip") {
+			this.report.conflicts++;
+			return;
+		}
+		// Baseline that makes both sides look changed: if applying the choice is interrupted,
+		// the next run asks again instead of silently picking a side.
+		const e = this.link(r, l.path, { rev: "first-sync", hash: "first-sync", mtime: undefined, name: rc.name });
+		this.blocked.delete(l.path);
+		await this.applyChoice(e, choice, rc, hashText(text), l.mtime);
+	}
+
+	private link(
+		r: RemoteNode,
+		path: string,
+		page?: { rev: string; hash: string; mtime: number | undefined; name: string; rhash?: string },
+	): Entry {
+		return this.state.add({
+			type: r.type,
+			id: r.id,
+			path,
+			syncedPath: path,
+			name: page?.name ?? r.name,
+			parent: r.parent,
+			rev: page?.rev,
+			hash: page?.hash,
+			mtime: page?.mtime,
+			rhash: page?.rhash,
+		});
+	}
+
+	// ====================================================== local → remote
+
+	private async createFromLocal(): Promise<void> {
+		if (!this.canPush) return;
+		const nodes = Array.from(this.local.values())
+			.filter((n) => n.role === "bookshelf" || n.role === "book" || n.role === "chapter" || n.role === "page")
+			.sort((a, b) => depth(a.path) - depth(b.path) || a.path.localeCompare(b.path));
+		for (const n of nodes) {
+			if (this.state.getByPath(n.path) || this.isBlocked(n.path)) continue;
+			await this.guarded(n.path, () => this.pushNew(n));
+		}
+	}
+
+	private async pushNew(n: LocalNode): Promise<void> {
+		const type = n.role as ItemType;
+		const name = localNameOf(n.path);
+		let parent: Entry | undefined;
+		if (type !== "bookshelf") {
+			const pe = this.parentEntryOfPath(n.path);
+			if (!pe) return; // parent failed to sync; error already reported
+			parent = pe;
+		}
+		if (type === "bookshelf") {
+			const s = await this.api.createShelf(name);
+			this.linkNew("bookshelf", s.id, s.name, n.path, undefined);
+		} else if (type === "book") {
+			const b = await this.api.createBook(name);
+			// Link (and persist) BEFORE shelving: if shelving fails or we crash, the next run
+			// finishes it instead of creating another, invisible, unshelved copy.
+			const e = this.linkNew("book", b.id, b.name, n.path, keyOf("bookshelf", parent!.id));
+			e.pendingShelf = true;
+			await this.checkpoint(true);
+			await this.api.addBookToShelf(parent!.id, b.id);
+			delete e.pendingShelf;
+			this.state.dirty = true;
+		} else if (type === "chapter") {
+			if (parent!.type !== "book") return;
+			const c = await this.api.createChapter(parent!.id, name);
+			this.linkNew("chapter", c.id, c.name, n.path, keyOf("book", parent!.id));
+		} else {
+			const text = await this.readText(n.path);
+			const note = parseNote(text);
+			const where = parent!.type === "chapter" ? { chapter_id: parent!.id } : { book_id: parent!.id };
+			const p = await this.api.createPage(where, name, note.body, note.tags as ApiTag[]);
+			const e = this.linkNew("page", p.id, p.name, n.path, keyOf(parent!.type, parent!.id));
+			e.rev = pageRev(p);
+			e.hash = hashText(text);
+			e.mtime = n.mtime;
+			e.rhash = remoteContentHash(note.body, note.tags);
+			if (findAssetRefs(note.body).length > 0) {
+				// the page must exist before files can be attached to it
+				await this.checkpoint(true);
+				const remoteBody = await this.syncAssets(e, note.body);
+				if (remoteBody !== note.body) {
+					const res = await this.api.updatePage(p.id, { markdown: remoteBody });
+					e.rev = pageRev(res);
+					e.rhash = remoteContentHash(remoteBody, note.tags);
+				}
+			}
+		}
+		this.report.createdRemote++;
+		this.log.info(`created remote ${type} for ${n.path}`);
+	}
+
+	private linkNew(type: ItemType, id: number, name: string, path: string, parent: string | undefined): Entry {
+		return this.state.add({ type, id, path, syncedPath: path, name, parent });
+	}
+}
+
+export async function runSync(opts: EngineOptions): Promise<SyncReport> {
+	return new SyncEngine(opts).run();
+}

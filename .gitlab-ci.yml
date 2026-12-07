@@ -1,0 +1,138 @@
+# BookStack Sync — CI/CD
+#
+#   test        typecheck + unit tests                         (docker runner)
+#   integration full suite against a throw-away BookStack      (shell runner: needs `docker exec`)
+#   build       main.js + manifest.json artifacts              (docker runner)
+#   release     on tags: package registry upload + GitLab release with a ready-to-extract zip
+#   cleanup     philibert's retention policy (RC: keep only the latest RC; stable: drop all
+#               RCs, keep the last KEEP_LAST_N stable releases and packages)
+#
+# Tags (Obsidian-style, no "v"):
+#   X.Y.Z-rc.N  release candidate from any commit: `git tag 2.1.0-rc.1 && git push origin 2.1.0-rc.1`
+#   X.Y.Z       stable: `npm version X.Y.Z` (bumps package.json/manifest.json/versions.json,
+#               commits, tags), then push the commit and the tag.
+
+stages:
+  - test
+  - integration
+  - build
+  - release
+  - cleanup
+
+variables:
+  NODE_IMAGE: "node:22-bookworm-slim"
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+    # branch pipelines, except for branches that already have an open MR (avoid duplicates)
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+.node:
+  image: $NODE_IMAGE
+  tags: [docker]
+  cache:
+    key:
+      files: [package-lock.json]
+    paths: [.npm/]
+  before_script:
+    - npm ci --prefer-offline --no-audit --no-fund
+
+typecheck-and-unit:
+  extends: .node
+  stage: test
+  script:
+    - npm run typecheck
+    - npx vitest run --project unit --reporter=default --reporter=junit --outputFile.junit=junit-unit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: junit-unit.xml
+    expire_in: 1 week
+
+integration:
+  stage: integration
+  tags: [shell]
+  # one BookStack per job; keep integration runs on the shared shell runner serialised
+  resource_group: bookstack-integration
+  variables:
+    GIT_CLEAN_FLAGS: none
+  before_script:
+    # files created inside containers may belong to another uid on reused checkouts
+    - docker run --rm -v "$CI_PROJECT_DIR:/app" alpine chown -R "$(id -u):$(id -g)" /app || true
+    - git clean -ffdx -e .npm/ || true
+  script:
+    - sh scripts/integration.sh
+  after_script:
+    # belt and braces if the job was killed before the script's own trap ran
+    - docker rm -f "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
+    - docker network rm "bsync-net-$CI_JOB_ID" >/dev/null 2>&1 || true
+  artifacts:
+    when: always
+    reports:
+      junit: junit-integration.xml
+    expire_in: 1 week
+  retry:
+    max: 1
+    when: [runner_system_failure, job_execution_timeout]
+
+build:
+  extends: .node
+  stage: build
+  script:
+    - npm run build
+    - test -s main.js
+    - node -e "const m=JSON.parse(require('fs').readFileSync('manifest.json','utf8')); if(!m.id||!m.version||!m.minAppVersion) process.exit(1)"
+    # load the real bundle like Obsidian does (CommonJS, host-provided `obsidian`)
+    - npx esbuild test/support/obsidian-mock.ts --bundle --platform=node --format=cjs --outfile=.smoke/obsidian.cjs --log-level=warning
+    - node scripts/smoke-bundle.cjs
+    - ls -l main.js manifest.json
+  artifacts:
+    name: "bookstack-sync-$CI_COMMIT_REF_SLUG"
+    paths: [main.js, manifest.json]
+    expire_in: 4 weeks
+
+release:
+  extends: .node
+  stage: release
+  needs:
+    - job: build
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+(-rc\.\d+)?$/
+  before_script: []
+  script:
+    - node scripts/release.mjs
+  artifacts:
+    name: "bookstack-sync-$CI_COMMIT_TAG"
+    paths: [dist/]
+    expire_in: 1 week
+
+# Same job as philibert: delete older releases and package versions per tag type.
+# allow_failure: the release itself is done; a janitorial failure must not turn it red.
+cleanup:old:
+  stage: cleanup
+  tags:
+    - shell
+  needs:
+    - job: release
+  variables:
+    KEEP_LAST_N: "3"
+  script:
+    - |
+      docker run --rm \
+        -v "$CI_PROJECT_DIR:/work:ro" \
+        -w /work \
+        -e CI_API_V4_URL \
+        -e CI_PROJECT_ID \
+        -e CI_JOB_TOKEN \
+        -e CI_COMMIT_TAG \
+        -e KEEP_LAST_N \
+        alpine:latest sh -c "apk add --no-cache --quiet curl jq >/dev/null && sh scripts/cleanup-old-releases.sh"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+(-rc\.\d+)?$/
+  allow_failure: true

@@ -1,0 +1,10 @@
+node_modules/
+# build output (published as release assets by CI)
+main.js
+dist/
+# local plugin data when the repo is symlinked into a vault
+data.json
+bookstack-sync.json
+*.log
+.DS_Store
+.smoke/

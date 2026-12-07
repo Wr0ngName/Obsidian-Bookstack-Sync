@@ -1,0 +1,219 @@
+import { App, normalizePath, requestUrl, TAbstractFile, TFile, TFolder } from "obsidian";
+import { lowerCaseHeaders, Transport } from "../core/http";
+import { resolveLinkAmong, VaultAdapter, VaultEntry } from "../core/vault";
+
+/** HTTP through Obsidian's requestUrl: no CORS restrictions, works on desktop and mobile. */
+export const obsidianTransport: Transport = async (req) => {
+	const res = await requestUrl({
+		url: req.url,
+		method: req.method,
+		headers: req.headers,
+		body:
+			req.body instanceof Uint8Array
+				? (req.body.buffer.slice(req.body.byteOffset, req.body.byteOffset + req.body.byteLength) as ArrayBuffer)
+				: req.body,
+		throw: false,
+	});
+	let bytes: Uint8Array | undefined;
+	try {
+		bytes = new Uint8Array(res.arrayBuffer);
+	} catch {
+		bytes = undefined;
+	}
+	let text = "";
+	try {
+		text = bytes && bytes.length > 0 ? new TextDecoder().decode(bytes) : res.text;
+	} catch {
+		text = "";
+	}
+	return { status: res.status, headers: lowerCaseHeaders(res.headers), text, bytes };
+};
+
+interface ExpectedOp {
+	kind: "rename" | "change";
+	from: string;
+	to?: string;
+	/** Matches events for descendants too (folder rename / trash). */
+	subtree: boolean;
+	expires: number;
+}
+
+/**
+ * Vault operations performed by the sync engine fire the same events as user
+ * actions. They are announced here first so the plugin can tell them apart:
+ * - a single create/modify is matched by exactly one event (count based), so a
+ *   user edit right after a pull is never swallowed;
+ * - folder renames and trashes also emit one event per descendant, matched by
+ *   prefix until they expire.
+ */
+export class SelfOps {
+	private ops: ExpectedOp[] = [];
+
+	constructor(
+		private readonly now: () => number = () => Date.now(),
+		private readonly ttlMs = 15000,
+	) {}
+
+	private prune(): void {
+		const t = this.now();
+		this.ops = this.ops.filter((o) => o.expires >= t);
+	}
+
+	expectRename(from: string, to: string): void {
+		this.ops.push({ kind: "rename", from, to, subtree: true, expires: this.now() + this.ttlMs });
+	}
+
+	expectChange(path: string, subtree = false): void {
+		this.ops.push({ kind: "change", from: path, subtree, expires: this.now() + this.ttlMs });
+	}
+
+	forgetRename(from: string, to: string): void {
+		this.ops = this.ops.filter((o) => !(o.kind === "rename" && o.from === from && o.to === to));
+	}
+
+	isOwnRename(from: string, to: string): boolean {
+		this.prune();
+		return this.ops.some(
+			(o) =>
+				o.kind === "rename" &&
+				(from === o.from ? to === o.to : from.startsWith(o.from + "/") && to === o.to + from.slice(o.from.length)),
+		);
+	}
+
+	isOwnChange(path: string): boolean {
+		this.prune();
+		const i = this.ops.findIndex((o) => o.kind === "change" && o.from === path && !o.subtree);
+		if (i >= 0) {
+			this.ops.splice(i, 1);
+			return true;
+		}
+		return this.ops.some((o) => o.kind === "change" && o.subtree && (path === o.from || path.startsWith(o.from + "/")));
+	}
+}
+
+export class ObsidianVault implements VaultAdapter {
+	constructor(
+		private readonly app: App,
+		private readonly selfOps: SelfOps,
+	) {}
+
+	private get(path: string): TAbstractFile | null {
+		return this.app.vault.getAbstractFileByPath(normalizePath(path));
+	}
+
+	private file(path: string): TFile {
+		const f = this.get(path);
+		if (!(f instanceof TFile)) throw new Error(`Not a file: ${path}`);
+		return f;
+	}
+
+	private toEntry(f: TAbstractFile): VaultEntry {
+		return f instanceof TFile
+			? { path: f.path, kind: "file", mtime: f.stat.mtime }
+			: { path: f.path, kind: "folder", mtime: 0 };
+	}
+
+	async list(root: string): Promise<VaultEntry[]> {
+		const top = this.get(root);
+		if (!top) return [];
+		const out: VaultEntry[] = [];
+		const walk = (f: TAbstractFile) => {
+			out.push(this.toEntry(f));
+			if (f instanceof TFolder) for (const c of f.children) walk(c);
+		};
+		walk(top);
+		return out;
+	}
+
+	async stat(path: string): Promise<VaultEntry | null> {
+		const f = this.get(path);
+		return f ? this.toEntry(f) : null;
+	}
+
+	read(path: string): Promise<string> {
+		return this.app.vault.read(this.file(path));
+	}
+
+	async write(path: string, content: string): Promise<void> {
+		this.selfOps.expectChange(normalizePath(path));
+		await this.app.vault.modify(this.file(path), content);
+	}
+
+	async create(path: string, content: string): Promise<void> {
+		this.selfOps.expectChange(normalizePath(path));
+		await this.app.vault.create(normalizePath(path), content);
+	}
+
+	async mkdir(path: string): Promise<void> {
+		const existing = this.get(path);
+		if (existing instanceof TFolder) return;
+		if (existing) throw new Error(`A file already exists at ${path}`);
+		this.selfOps.expectChange(normalizePath(path));
+		await this.app.vault.createFolder(normalizePath(path));
+	}
+
+	async rename(fromPath: string, toPath: string): Promise<void> {
+		const f = this.get(fromPath);
+		if (!f) throw new Error(`Not found: ${fromPath}`);
+		const from = f.path;
+		const to = normalizePath(toPath);
+		this.selfOps.expectRename(from, to);
+		try {
+			// fileManager keeps [[links]] in other notes up to date
+			await this.app.fileManager.renameFile(f, to);
+		} catch (e) {
+			this.selfOps.forgetRename(from, to);
+			throw e;
+		}
+	}
+
+	async readBinary(path: string): Promise<Uint8Array> {
+		return new Uint8Array(await this.app.vault.readBinary(this.file(path)));
+	}
+
+	private async ensureFolder(dir: string): Promise<void> {
+		if (dir === "" || dir === "/") return;
+		const existing = this.get(dir);
+		if (existing instanceof TFolder) return;
+		const i = dir.lastIndexOf("/");
+		if (i > 0) await this.ensureFolder(dir.slice(0, i));
+		this.selfOps.expectChange(normalizePath(dir));
+		await this.app.vault.createFolder(normalizePath(dir));
+	}
+
+	async createBinary(path: string, data: Uint8Array): Promise<void> {
+		const p = normalizePath(path);
+		const i = p.lastIndexOf("/");
+		if (i > 0) await this.ensureFolder(p.slice(0, i));
+		this.selfOps.expectChange(p);
+		await this.app.vault.createBinary(p, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+	}
+
+	async attachmentPath(filename: string, notePath: string): Promise<string> {
+		// "Default location for new attachments" + de-duplicated file name, like a paste in Obsidian
+		return normalizePath(await this.app.fileManager.getAvailablePathForAttachment(filename, notePath));
+	}
+
+	async linkText(path: string, fromPath: string): Promise<string> {
+		const f = this.get(path);
+		return f instanceof TFile ? this.app.metadataCache.fileToLinktext(f, fromPath, true) : path;
+	}
+
+	async resolveLink(linkpath: string, fromPath: string): Promise<string | null> {
+		if (!linkpath.startsWith("./") && !linkpath.startsWith("../")) {
+			// Obsidian's own resolution (shortest path / same folder rules, attachment settings)
+			const f = this.app.metadataCache.getFirstLinkpathDest(linkpath, fromPath);
+			if (f) return f.path;
+		}
+		const files = this.app.vault.getFiles().map((f) => f.path);
+		return resolveLinkAmong(linkpath, fromPath, files);
+	}
+
+	async trash(path: string): Promise<void> {
+		const f = this.get(path);
+		if (!f) return;
+		this.selfOps.expectChange(f.path, true);
+		// always the vault's .trash folder: recoverable, whatever the user's delete setting
+		await this.app.vault.trash(f, false);
+	}
+}

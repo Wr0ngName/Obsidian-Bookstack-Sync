@@ -1,0 +1,75 @@
+#!/bin/sh
+# Run the integration suite against a throw-away BookStack (plain docker, no compose).
+#
+#   sh scripts/integration.sh            # from the repo root, on a Linux docker host
+#
+# Containers/network are suffixed with $CI_JOB_ID so concurrent jobs on a shared
+# shell runner never collide, and are always removed on exit.
+set -eu
+
+ID="${CI_JOB_ID:-local$$}"
+NET="bsync-net-$ID"
+DB="bsync-db-$ID"
+BS="bsync-bs-$ID"
+BOOKSTACK_IMAGE="${BOOKSTACK_IMAGE:-lscr.io/linuxserver/bookstack:v26.09.3-ls302}"
+MARIADB_IMAGE="${MARIADB_IMAGE:-mariadb:11.8}"
+NODE_IMAGE="${NODE_IMAGE:-node:22-bookworm-slim}"
+
+cleanup() {
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		echo "=== BookStack logs (last 80 lines) ==="
+		docker logs --tail 80 "$BS" 2>&1 || true
+	fi
+	docker rm -f "$BS" "$DB" >/dev/null 2>&1 || true
+	docker network rm "$NET" >/dev/null 2>&1 || true
+	exit "$status"
+}
+trap cleanup EXIT INT TERM
+
+docker network create "$NET" >/dev/null
+
+docker run -d --name "$DB" --network "$NET" --network-alias db \
+	--tmpfs /var/lib/mysql \
+	-e MARIADB_ROOT_PASSWORD=rootpw -e MARIADB_DATABASE=bookstack \
+	-e MARIADB_USER=bookstack -e MARIADB_PASSWORD=bookstackpw \
+	"$MARIADB_IMAGE" >/dev/null
+
+docker run -d --name "$BS" --network "$NET" --network-alias bookstack \
+	-e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC \
+	-e APP_URL=http://bookstack \
+	-e APP_KEY=base64:3qjlIoUX4Tw6fUQgZcxMbz6xc+7f3Fs5dXyUeOq3p7c= \
+	-e DB_HOST=db -e DB_PORT=3306 -e DB_USERNAME=bookstack -e DB_PASSWORD=bookstackpw -e DB_DATABASE=bookstack \
+	-e API_REQUESTS_PER_MIN=100000 -e BCRYPT_ROUNDS=4 \
+	"$BOOKSTACK_IMAGE" >/dev/null
+
+echo "Waiting for BookStack..."
+i=0
+until docker exec "$BS" curl -fsS -o /dev/null http://localhost/login 2>/dev/null; do
+	i=$((i + 1))
+	if [ "$i" -gt 90 ]; then
+		echo "BookStack did not become ready in time" >&2
+		exit 1
+	fi
+	sleep 2
+done
+
+docker cp docker/bootstrap-token.php "$BS":/tmp/bootstrap-token.php
+i=0
+until docker exec "$BS" php /app/www/artisan tinker /tmp/bootstrap-token.php 2>/dev/null | grep -q TOKEN_READY; do
+	i=$((i + 1))
+	if [ "$i" -gt 30 ]; then
+		echo "Could not create the API token" >&2
+		exit 1
+	fi
+	sleep 2
+done
+echo "BookStack ready, API token created."
+
+# Run as the invoking user so no root-owned files are left in the checkout.
+docker run --rm --network "$NET" \
+	-u "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
+	-e BOOKSTACK_URL=http://bookstack \
+	-v "$PWD:/app" -w /app \
+	"$NODE_IMAGE" \
+	sh -c "npm ci --no-audit --no-fund && npx vitest run --project integration --reporter=default --reporter=junit --outputFile.junit=junit-integration.xml"
