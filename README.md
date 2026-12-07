@@ -22,11 +22,16 @@ Each **synced top-level folder** is a BookStack **shelf** with the same name:
 - BookStack page **tags** appear on the last line of the note as `Tags: #name #name/value` (spaces become `_`). Inline `#hashtags` in the note are also sent as tags.
 - Names that are invalid as file names (`\ / : * ? " < > |`) are replaced by `_` locally; the BookStack name is kept unchanged. Duplicate names get a ` (2)` suffix locally.
 
-## Installation
+## Installation / update
 
-1. Download `main.js` and `manifest.json` from the latest [release](https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync/-/releases).
-2. Copy them into `<vault>/.obsidian/plugins/bookstack-sync/` and reload Obsidian.
-3. Enable **BookStack Sync with Obsidian** in *Settings → Community plugins*.
+Releases are published on the project's [Releases page](https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync/-/releases):
+stable versions (`X.Y.Z`) and release candidates (`X.Y.Z-rc.N`, test builds — only the latest is kept).
+
+1. Download `bookstack-sync-<version>.zip` from the release.
+2. Close Obsidian (or disable the plugin), extract the zip into `<vault>/.obsidian/plugins/`.
+   It contains a `bookstack-sync/` folder with `main.js` and `manifest.json`; your settings
+   (`data.json`) and sync state (`bookstack-sync.json`) in that folder are kept.
+3. Start Obsidian, enable **BookStack Sync with Obsidian** in *Settings → Community plugins* (first install), and run **Sync now**.
 
 ## Setup
 
@@ -82,11 +87,19 @@ Layout:
 ### Releasing
 
 ```sh
+# release candidate (test build) from any pushed commit
+git tag 2.1.0-rc.1 && git push origin 2.1.0-rc.1
+
+# stable
 npm version 2.1.0     # bumps package.json, manifest.json, versions.json; commits; tags 2.1.0
 git push && git push origin 2.1.0
 ```
 
-The tag pipeline checks version consistency, uploads `main.js`/`manifest.json` to the package registry and creates the GitLab release.
+Each tag pipeline runs the tests, builds, uploads `main.js`, `manifest.json` and the zip to the
+package registry and creates the GitLab release. A release candidate ships its version only in
+the packaged `manifest.json`; the repository manifest changes on stable releases only.
+Cleanup (same policy as philibert): an RC deletes every older RC; a stable release deletes all
+RCs and keeps the last 3 stable releases and packages.
 
 ## Useful docs
 
