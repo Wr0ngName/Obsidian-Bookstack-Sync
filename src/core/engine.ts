@@ -21,7 +21,7 @@
  * without duplicates (unlinked pairs are re-paired by path and content).
  */
 import { ApiTag, BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
-import { hashText, parseNote, renderNote, sameContent } from "./content";
+import { hashText, parseNote, remoteContentHash, renderNote, sameContent } from "./content";
 import { Logger, silentLogger } from "./logger";
 import {
 	basename,
@@ -85,6 +85,8 @@ export interface EngineOptions {
 	deletionGuard: number;
 	/** Persist state (called after mutations). */
 	persist: () => Promise<void>;
+	/** File/folder names to skip entirely (`*`/`?` wildcards), e.g. "*.excalidraw.md". */
+	ignore?: string[];
 	/** A shelf was renamed remotely and its target folder renamed locally. */
 	onTargetRenamed?: (from: string, to: string) => void;
 	logger?: Logger;
@@ -160,6 +162,8 @@ export class SyncEngine {
 	/** Every key listed by the API, in scope or not. */
 	private remoteAll = new Set<string>();
 	private remoteChildren = new Map<string, RemoteNode[]>();
+	/** book id → ids of synced shelves holding it */
+	private bookShelves = new Map<number, number[]>();
 	private textCache = new Map<string, string>();
 	/** Paths excluded from creation this run (pending deletion, skipped conflict, dormant). */
 	private blocked = new Set<string>();
@@ -255,19 +259,55 @@ export class SyncEngine {
 		this.localLower.clear();
 		this.textCache.clear();
 		const unsupported = new Set<string>();
+		const candidates: LocalNode[] = [];
 		for (const t of this.targets) {
 			for (const v of await this.vault.list(t)) {
 				const role = roleOf(v.path, v.kind);
 				if (role === null) continue;
-				// skip anything below a hidden folder
-				if (v.path.split("/").some((s) => s.startsWith("."))) continue;
-				this.local.set(v.path, { ...v, role });
-				this.localLower.set(v.path.toLowerCase(), v.path);
-				if (role === "unsupported-note") unsupported.add(`${v.path}: notes must be inside a book folder (Shelf/Book/Note.md) — not synced`);
-				if (role === "unsupported-folder") unsupported.add(`${v.path}: folders below chapter level are not synced`);
+				// skip anything below a hidden folder, and user-ignored names
+				if (v.path.split("/").some((s) => s.startsWith(".") || this.ignored(s))) continue;
+				candidates.push({ ...v, role });
+			}
+		}
+		// Folders become books/chapters only if they hold notes: attachment folders
+		// (images only) are never turned into BookStack items. Linked folders and the
+		// shelf (target) folders themselves are always kept.
+		const withNotes = new Set<string>();
+		for (const n of candidates) {
+			if (n.role !== "page") continue; // only syncable notes qualify a folder
+			for (let d = dirname(n.path); d !== ""; d = dirname(d)) withNotes.add(d);
+		}
+		for (const n of candidates) {
+			const keep =
+				n.kind === "file" || n.role === "bookshelf" || withNotes.has(n.path) || this.state.getByPath(n.path) !== undefined;
+			if (!keep) continue;
+			this.local.set(n.path, n);
+			this.localLower.set(n.path.toLowerCase(), n.path);
+			if (n.role === "unsupported-note") {
+				unsupported.add(`${n.path}: notes must be at Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md — not synced`);
 			}
 		}
 		this.report.warnings.push(...unsupported);
+	}
+
+	private ignoreRes: RegExp[] | null = null;
+
+	/** Name-level glob match against the ignore list (`*` and `?` wildcards, case-insensitive). */
+	private ignored(name: string): boolean {
+		this.ignoreRes ??= (this.opts.ignore ?? []).map(
+			(g) =>
+				new RegExp(
+					"^" +
+						g
+							.trim()
+							.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+							.replace(/\*/g, ".*")
+							.replace(/\?/g, ".") +
+						"$",
+					"i",
+				),
+		);
+		return this.ignoreRes.some((re) => re.test(name));
 	}
 
 	private async snapshotRemote(): Promise<void> {
@@ -286,23 +326,32 @@ export class SyncEngine {
 		for (const p of pages) this.remoteAll.add(keyOf("page", p.id));
 
 		// Shelves in scope: linked to an entry inside a target, or named like a target.
+		// Linked shelves claim their folder first, so another shelf renamed to the same
+		// name can never take over (and freeze) an already-synced folder.
+		const linkedFolder = (id: number): string | undefined => {
+			const e = this.state.get(keyOf("bookshelf", id));
+			return e && this.inTargets(e.path) ? e.path : undefined;
+		};
 		const byName = new Map<string, number>();
 		const scoped: typeof shelves = [];
-		for (const s of [...shelves].sort((a, b) => a.id - b.id)) {
-			const entry = this.state.get(keyOf("bookshelf", s.id));
-			const linked = entry !== undefined && this.inTargets(entry.path);
+		const ordered = [...shelves].sort(
+			(a, b) => Number(linkedFolder(b.id) !== undefined) - Number(linkedFolder(a.id) !== undefined) || a.id - b.id,
+		);
+		for (const s of ordered) {
+			const linked = linkedFolder(s.id);
 			const named = this.targets.has(sanitizeName(s.name));
-			if (!linked && !named) continue;
-			const local = linked ? entry!.path : sanitizeName(s.name);
-			if (byName.has(local)) {
+			if (linked === undefined && !named) continue;
+			const local = linked ?? sanitizeName(s.name);
+			if (byName.has(local.toLowerCase())) {
 				this.report.warnings.push(
-					`Several BookStack shelves map to folder "${local}" — only shelf #${byName.get(local)} is synced`,
+					`Several BookStack shelves map to folder "${local}" — only shelf #${byName.get(local.toLowerCase())} is synced`,
 				);
 				continue;
 			}
-			byName.set(local, s.id);
+			byName.set(local.toLowerCase(), s.id);
 			scoped.push(s);
 		}
+		const scopedIds = new Set(scoped.map((s) => s.id));
 
 		const bookShelves = new Map<number, number[]>();
 		for (const s of scoped) {
@@ -315,10 +364,16 @@ export class SyncEngine {
 			}
 		}
 
+		this.bookShelves = bookShelves;
 		for (const b of books) {
-			const candidates = bookShelves.get(b.id);
-			if (!candidates || candidates.length === 0) continue;
 			const entry = this.state.get(keyOf("book", b.id));
+			let candidates = bookShelves.get(b.id);
+			if ((!candidates || candidates.length === 0) && entry?.pendingShelf && entry.parent) {
+				// created by us, but adding it to its shelf did not complete: finish it this run
+				const shelfId = Number(entry.parent.slice("bookshelf:".length));
+				if (scopedIds.has(shelfId)) candidates = [shelfId];
+			}
+			if (!candidates || candidates.length === 0) continue;
 			const current = entry?.parent && candidates.map((id) => keyOf("bookshelf", id)).includes(entry.parent) ? entry.parent : undefined;
 			const shelfKey = current ?? keyOf("bookshelf", Math.min(...candidates));
 			if (candidates.length > 1) {
@@ -583,6 +638,11 @@ export class SyncEngine {
 			} else if (r && !l) {
 				await this.localGone(e, r);
 			} else if (r && l) {
+				if (e.type === "book" && e.pendingShelf && e.parent) {
+					await this.api.addBookToShelf(Number(e.parent.slice("bookshelf:".length)), e.id);
+					delete e.pendingShelf;
+					this.state.dirty = true;
+				}
 				const res = await this.reconcileStructure(e, r);
 				if (res === "defer") {
 					this.deferred.push(e);
@@ -652,7 +712,32 @@ export class SyncEngine {
 			if (!this.canPush) this.blocked.add(e.path);
 			return;
 		}
+		if (e.type !== "page") {
+			// Never trash files the sync does not manage (images, deeper notes, ...):
+			// trash only the synced notes and keep the folder with everything else.
+			const raw = await this.vault.list(e.path);
+			const unmanaged = raw.filter((v) => v.kind === "file" && this.state.getByPath(v.path)?.type !== "page");
+			if (unmanaged.length > 0) {
+				const pages = this.state.descendants(e.path).filter((d) => d.type === "page");
+				for (const p of pages) this.planDeletion(p, "local");
+				for (const c of [e, ...this.state.descendants(e.path).filter((d) => d.type !== "page")]) this.state.remove(c);
+				this.blocked.add(e.path);
+				this.report.warnings.push(
+					`${e.path}: deleted in BookStack; its notes were moved to the trash but the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`,
+				);
+				return;
+			}
+		}
 		this.planDeletion(e, "local");
+	}
+
+	/** Linked remote descendants whose local copy now lives outside `e` (moved away locally). */
+	private hasDescendantsMovedOut(e: Entry, r: RemoteNode): boolean {
+		for (const n of this.remoteDescendants(r.key)) {
+			const d = this.state.get(n.key);
+			if (d && this.localFor(d) && !isSameOrUnder(d.path, e.path)) return true;
+		}
+		return false;
 	}
 
 	/** Linked item exists in BookStack but is gone locally. */
@@ -661,16 +746,30 @@ export class SyncEngine {
 			this.forgetTree(e); // pull mirror: re-download
 			return;
 		}
+		if (e.type !== "page" && this.hasDescendantsMovedOut(e, r)) {
+			// Contents were moved elsewhere before the folder was deleted: deleting the remote
+			// container now would delete them too. Their moves are applied first; the
+			// container is deleted on a later run once it no longer holds them.
+			this.report.warnings.push(`${e.path}: deletion postponed until the items moved out of it are synced`);
+			this.blocked.add(e.path);
+			return;
+		}
 		if (this.opts.direction === "both" && this.remoteSubtreeDirty(e, r)) {
 			this.forgetTree(e);
 			this.report.warnings.push(`${e.path}: deleted locally but changed in BookStack — restoring from BookStack`);
 			return;
 		}
-		// Deleting a shelf in BookStack does not delete its books: delete them explicitly.
-		const extra =
-			e.type === "bookshelf"
-				? this.state.all().filter((d) => d.type === "book" && d.parent === keyOf(e.type, e.id))
-				: [];
+		// Deleting a shelf in BookStack does not delete its books: delete them explicitly —
+		// but only books currently on this shelf (live membership) that are gone locally too.
+		const extra: Entry[] = [];
+		if (e.type === "bookshelf") {
+			for (const n of this.remoteChildren.get(r.key) ?? []) {
+				const b = this.state.get(n.key);
+				if (!b || this.localFor(b)) continue;
+				if ((this.bookShelves.get(n.id) ?? []).length > 1) continue; // also on another synced shelf
+				extra.push(b);
+			}
+		}
 		this.planDeletion(e, "remote", extra);
 	}
 
@@ -714,7 +813,7 @@ export class SyncEngine {
 			}
 			if (e.type === "bookshelf" && pullName && sanitizeName(r.name) !== e.path) {
 				const newTop = sanitizeName(r.name);
-				if (!this.takenLower(newTop.toLowerCase())) {
+				if (newTop.toLowerCase() === e.path.toLowerCase() || !this.takenLower(newTop.toLowerCase())) {
 					const old = e.path;
 					await this.renameOnDisk(old, newTop);
 					this.targets.delete(old);
@@ -775,7 +874,10 @@ export class SyncEngine {
 
 	private async retryDeferred(e: Entry): Promise<void> {
 		const r = this.remote.get(keyOf(e.type, e.id));
-		if (!r || !this.localFor(e)) return;
+		if (!r || !this.localFor(e)) {
+			this.report.warnings.push(`${e.path}: pending move could not be applied (item changed during sync), will retry`);
+			return;
+		}
 		if ((await this.reconcileStructure(e, r)) === "defer") {
 			this.report.warnings.push(`${e.path}: move could not be applied yet (parent not synced), will retry`);
 			return;
@@ -811,13 +913,20 @@ export class SyncEngine {
 		localHash ??= hashText(localText);
 
 		if (localChanged && !remoteChanged) {
-			if (this.canPush) await this.pushContent(e, localText);
+			if (this.canPush) await this.pushContent(e);
 			return;
 		}
 
 		const rc = await this.api.getPageContent(e.id);
+		const rcHash = remoteContentHash(rc.markdown, rc.tags);
 		if (sameContent(localText, rc.markdown, rc.tags)) {
-			this.setBaseline(e, localHash, l.mtime, rc.rev);
+			this.setBaseline(e, localHash, l.mtime, rc.rev, rcHash);
+			return;
+		}
+		if (localChanged && e.rhash !== undefined && rcHash === e.rhash) {
+			// Only the revision moved (rename/move in BookStack): the text there is what we
+			// last synced, so this is a plain local edit — not a conflict.
+			if (this.canPush) await this.pushContent(e);
 			return;
 		}
 		if (!localChanged) {
@@ -831,41 +940,71 @@ export class SyncEngine {
 			localText,
 			remoteText: renderNote(rc.markdown, rc.tags),
 		});
-		if (choice === "local") await this.pushContent(e, localText);
-		else if (choice === "remote") await this.pullContent(e, rc, localHash);
-		else this.report.conflicts++;
+		await this.applyChoice(e, choice, rc, localHash, l.mtime);
 	}
 
-	private setBaseline(e: Entry, hash: string, mtime: number, rev: string): void {
+	/**
+	 * Apply a conflict decision without ever writing against the sync direction: in a
+	 * one-way mode, choosing the side that cannot be written just keeps both as they
+	 * are and acknowledges the other side's change.
+	 */
+	private async applyChoice(e: Entry, choice: Resolution, rc: PageContent, localHash: string, mtime: number): Promise<void> {
+		if (choice === "local" && this.canPush) await this.pushContent(e);
+		else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
+		else if (choice === "skip") {
+			this.report.conflicts++;
+		} else {
+			this.setBaseline(e, localHash, mtime, rc.rev, remoteContentHash(rc.markdown, rc.tags));
+			this.report.warnings.push(`${e.path}: kept both versions as they are (${this.opts.direction} only)`);
+		}
+	}
+
+	private setBaseline(e: Entry, hash: string, mtime: number | undefined, rev: string, rhash?: string): void {
 		e.hash = hash;
 		e.mtime = mtime;
 		e.rev = rev;
+		e.rhash = rhash;
 		this.state.dirty = true;
 	}
 
-	private async pushContent(e: Entry, text: string): Promise<void> {
+	/**
+	 * mtime to record for a file whose content should hash to `expectedHash`. Stat first,
+	 * read second: if the user saved in between, the hash differs and no mtime is recorded,
+	 * which forces a full comparison next run (an edit is never hidden behind a stale mtime).
+	 */
+	private async verifiedMtime(path: string, expectedHash: string): Promise<number | undefined> {
+		const st = await this.vault.stat(path);
+		const text = await this.vault.read(path);
+		return st && hashText(text) === expectedHash ? st.mtime : undefined;
+	}
+
+	private async pushContent(e: Entry): Promise<void> {
+		// Read fresh (stat before read): the baseline must describe exactly what was sent.
+		const st = await this.vault.stat(e.path);
+		const text = await this.vault.read(e.path);
+		this.textCache.set(e.path, text);
 		const note = parseNote(text);
 		const res = await this.api.updatePage(e.id, { markdown: note.body, tags: note.tags });
-		const st = await this.vault.stat(e.path);
-		this.setBaseline(e, hashText(text), st?.mtime ?? 0, pageRev(res));
+		this.setBaseline(e, hashText(text), st?.mtime, pageRev(res), remoteContentHash(note.body, note.tags));
 		this.report.pushed++;
 		this.log.info(`pushed ${e.path}`);
 	}
 
-	private async pullContent(e: Entry, rc: PageContent, expectedLocalHash: string): Promise<void> {
+	private async pullContent(e: Entry, rc: PageContent, expectedLocalHash: string): Promise<boolean> {
 		// Re-read right before writing: never clobber an edit made during this run.
 		const current = await this.vault.read(e.path);
 		if (hashText(current) !== expectedLocalHash) {
 			this.report.warnings.push(`${e.path}: changed while syncing, will retry next run`);
-			return;
+			return false;
 		}
 		const text = renderNote(rc.markdown, rc.tags);
 		await this.vault.write(e.path, text);
 		this.textCache.set(e.path, text);
-		const st = await this.vault.stat(e.path);
-		this.setBaseline(e, hashText(text), st?.mtime ?? 0, rc.rev);
+		const hash = hashText(text);
+		this.setBaseline(e, hash, await this.verifiedMtime(e.path, hash), rc.rev, remoteContentHash(rc.markdown, rc.tags));
 		this.report.pulled++;
 		this.log.info(`pulled ${e.path}`);
+		return true;
 	}
 
 	// ============================================================= deletions
@@ -879,7 +1018,9 @@ export class SyncEngine {
 			count: 1 + this.state.descendants(d.entry.path).length + d.extraRemote.length,
 		}));
 		const total = plan.reduce((s, p) => s + p.count, 0);
-		if (total > this.opts.deletionGuard) {
+		// A whole shelf going away (e.g. a synced folder missing or renamed while Obsidian
+		// was closed) always needs confirmation, whatever the threshold.
+		if (total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
 			const ok = await this.opts.confirmDeletions(plan, total);
 			if (!ok) {
 				this.report.skippedDeletions += total;
@@ -889,8 +1030,17 @@ export class SyncEngine {
 		}
 		for (const d of this.deletions) {
 			const e = d.entry;
+			const allExtras = d.extraRemote;
 			await this.guarded(e.path, async () => {
 				if (d.side === "remote") {
+					if (d.extraRemote.length > 0) {
+						const elsewhere = await this.booksOnOtherShelves(e.id);
+						const keep = d.extraRemote.filter((b) => elsewhere.has(b.id));
+						for (const b of keep) {
+							this.report.warnings.push(`${b.path}: book kept in BookStack, it is also on another shelf`);
+						}
+						d.extraRemote = d.extraRemote.filter((b) => !elsewhere.has(b.id));
+					}
 					for (const b of d.extraRemote) await this.deleteRemote(b);
 					await this.deleteRemote(e);
 					// the snapshot must not resurrect what we just deleted
@@ -901,11 +1051,21 @@ export class SyncEngine {
 					this.untrackLocalTree(e.path);
 					this.report.deletedLocal++;
 				}
-				for (const b of d.extraRemote) this.forgetTree(b);
+				for (const b of allExtras) this.forgetTree(b); // kept books are unlinked, not deleted
 				this.forgetTree(e);
 				this.log.info(`deleted ${d.side} ${e.type} ${e.path}`);
 			});
 		}
+	}
+
+	/** Ids of books found on any shelf other than `shelfId` (all shelves, synced or not). */
+	private async booksOnOtherShelves(shelfId: number): Promise<Set<number>> {
+		const out = new Set<number>();
+		for (const s of await this.api.listShelves()) {
+			if (s.id === shelfId) continue;
+			for (const b of (await this.api.getShelf(s.id)).books ?? []) out.add(b.id);
+		}
+		return out;
 	}
 
 	private async deleteRemote(e: Entry): Promise<void> {
@@ -957,10 +1117,11 @@ export class SyncEngine {
 			const rc = await this.api.getPageContent(r.id);
 			const text = renderNote(rc.markdown, rc.tags);
 			await this.vault.create(target, text);
-			const st = await this.vault.stat(target);
-			this.trackLocal(target, "file", st?.mtime ?? 0);
+			const hash = hashText(text);
+			const mtime = await this.verifiedMtime(target, hash);
+			this.trackLocal(target, "file", mtime ?? 0);
 			this.textCache.set(target, text);
-			this.link(r, target, { rev: rc.rev, hash: hashText(text), mtime: st?.mtime ?? 0, name: rc.name });
+			this.link(r, target, { rev: rc.rev, hash, mtime, name: rc.name, rhash: remoteContentHash(rc.markdown, rc.tags) });
 		} else {
 			await this.vault.mkdir(target);
 			this.trackLocal(target, "folder", 0);
@@ -982,7 +1143,13 @@ export class SyncEngine {
 		const text = await this.readText(l.path);
 		const rc = await this.api.getPageContent(r.id);
 		if (sameContent(text, rc.markdown, rc.tags)) {
-			this.link(r, l.path, { rev: rc.rev, hash: hashText(text), mtime: l.mtime, name: rc.name });
+			this.link(r, l.path, {
+				rev: rc.rev,
+				hash: hashText(text),
+				mtime: l.mtime,
+				name: rc.name,
+				rhash: remoteContentHash(rc.markdown, rc.tags),
+			});
 			this.blocked.delete(l.path);
 			this.report.linked++;
 			return;
@@ -998,16 +1165,17 @@ export class SyncEngine {
 			this.report.conflicts++;
 			return;
 		}
-		const e = this.link(r, l.path, { rev: rc.rev, hash: "first-sync", mtime: -1, name: rc.name });
+		// Baseline that makes both sides look changed: if applying the choice is interrupted,
+		// the next run asks again instead of silently picking a side.
+		const e = this.link(r, l.path, { rev: "first-sync", hash: "first-sync", mtime: undefined, name: rc.name });
 		this.blocked.delete(l.path);
-		if (choice === "local") await this.pushContent(e, text);
-		else await this.pullContent(e, rc, hashText(text));
+		await this.applyChoice(e, choice, rc, hashText(text), l.mtime);
 	}
 
 	private link(
 		r: RemoteNode,
 		path: string,
-		page?: { rev: string; hash: string; mtime: number; name: string },
+		page?: { rev: string; hash: string; mtime: number | undefined; name: string; rhash?: string },
 	): Entry {
 		return this.state.add({
 			type: r.type,
@@ -1019,6 +1187,7 @@ export class SyncEngine {
 			rev: page?.rev,
 			hash: page?.hash,
 			mtime: page?.mtime,
+			rhash: page?.rhash,
 		});
 	}
 
@@ -1049,14 +1218,14 @@ export class SyncEngine {
 			this.linkNew("bookshelf", s.id, s.name, n.path, undefined);
 		} else if (type === "book") {
 			const b = await this.api.createBook(name);
-			try {
-				await this.api.addBookToShelf(parent!.id, b.id);
-			} catch (err) {
-				// roll back so we never leave an unshelved (out of scope) duplicate behind
-				await this.api.deleteBook(b.id).catch(() => undefined);
-				throw err;
-			}
-			this.linkNew("book", b.id, b.name, n.path, keyOf("bookshelf", parent!.id));
+			// Link (and persist) BEFORE shelving: if shelving fails or we crash, the next run
+			// finishes it instead of creating another, invisible, unshelved copy.
+			const e = this.linkNew("book", b.id, b.name, n.path, keyOf("bookshelf", parent!.id));
+			e.pendingShelf = true;
+			await this.checkpoint(true);
+			await this.api.addBookToShelf(parent!.id, b.id);
+			delete e.pendingShelf;
+			this.state.dirty = true;
 		} else if (type === "chapter") {
 			if (parent!.type !== "book") return;
 			const c = await this.api.createChapter(parent!.id, name);
@@ -1070,6 +1239,7 @@ export class SyncEngine {
 			e.rev = pageRev(p);
 			e.hash = hashText(text);
 			e.mtime = n.mtime;
+			e.rhash = remoteContentHash(note.body, note.tags);
 		}
 		this.report.createdRemote++;
 		this.log.info(`created remote ${type} for ${n.path}`);

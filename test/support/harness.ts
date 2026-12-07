@@ -53,10 +53,11 @@ export interface Ctx {
 	saved: string | null;
 	targets: string[];
 	conflicts: Conflict[];
-	resolution: Resolution | ((c: Conflict) => Resolution);
+	resolution: Resolution | ((c: Conflict) => Resolution | Promise<Resolution>);
 	deletionPrompts: { plan: PlannedDeletion[]; total: number }[];
 	confirm: boolean;
 	guard: number;
+	ignore: string[];
 	renamedTargets: [string, string][];
 	/** Record a vault rename, like the plugin's 'rename' event handler does. */
 	hint(from: string, to: string): void;
@@ -78,6 +79,7 @@ export async function makeCtx(targets: string[]): Promise<Ctx> {
 		deletionPrompts: [],
 		confirm: true,
 		guard: 50,
+		ignore: ["*.excalidraw.md"],
 		renamedTargets: [],
 		hint(from, to) {
 			pendingHints.push({ from, to });
@@ -97,9 +99,10 @@ export async function makeCtx(targets: string[]): Promise<Ctx> {
 				targets: ctx.targets,
 				direction,
 				deletionGuard: ctx.guard,
+				ignore: ctx.ignore,
 				resolveConflict: async (c) => {
 					ctx.conflicts.push(c);
-					return typeof ctx.resolution === "function" ? ctx.resolution(c) : ctx.resolution;
+					return typeof ctx.resolution === "function" ? await ctx.resolution(c) : ctx.resolution;
 				},
 				confirmDeletions: async (plan, total) => {
 					ctx.deletionPrompts.push({ plan, total });

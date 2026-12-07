@@ -189,6 +189,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			targets: s.syncTargets,
 			direction,
 			deletionGuard: s.deletionGuard,
+			ignore: s.ignorePatterns,
 			logger: this.logger,
 			persist: () => this.saveStateNow(),
 			resolveConflict: async (c) => {

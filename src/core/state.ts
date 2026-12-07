@@ -32,6 +32,10 @@ export interface Entry {
 	hash?: string;
 	/** Pages: local mtime at last sync (fast path to skip reading unchanged files). */
 	mtime?: number;
+	/** Pages: hash of the remote content (markdown + tags) at last sync. */
+	rhash?: string;
+	/** Books: created by us, not yet confirmed on their shelf (`parent`). Retried every run. */
+	pendingShelf?: boolean;
 	/** Set on entries migrated from v1 until their first reconciliation (epoch ms of v1 lastSynced). */
 	legacySyncedAt?: number;
 }

@@ -22,6 +22,8 @@ export interface BookStackSyncSettings {
 	debounceSec: number;
 	/** Ask for confirmation when one sync would delete more items than this. */
 	deletionGuard: number;
+	/** File/folder names never synced (`*`/`?` wildcards). */
+	ignorePatterns: string[];
 }
 
 export const DEFAULT_SETTINGS: BookStackSyncSettings = {
@@ -37,6 +39,7 @@ export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	pullIntervalSec: 120,
 	debounceSec: 5,
 	deletionGuard: 10,
+	ignorePatterns: ["*.excalidraw.md"],
 };
 
 export const LIMITS = {
@@ -85,6 +88,16 @@ export function normalizeSettings(raw: unknown): BookStackSyncSettings {
 		pullIntervalSec: clampInt(r.pullIntervalSec, LIMITS.pullIntervalSec.min, LIMITS.pullIntervalSec.max, d.pullIntervalSec),
 		debounceSec: clampInt(r.debounceSec, LIMITS.debounceSec.min, LIMITS.debounceSec.max, d.debounceSec),
 		deletionGuard: clampInt(r.deletionGuard, LIMITS.deletionGuard.min, LIMITS.deletionGuard.max, d.deletionGuard),
+		ignorePatterns: Array.isArray(r.ignorePatterns)
+			? Array.from(
+					new Set(
+						r.ignorePatterns
+							.filter((x): x is string => typeof x === "string")
+							.map((x) => x.trim())
+							.filter((x) => x !== "" && !x.includes("/")),
+					),
+				)
+			: [...d.ignorePatterns],
 	};
 }
 

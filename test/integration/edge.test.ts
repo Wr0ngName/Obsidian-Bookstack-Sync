@@ -52,10 +52,11 @@ describe("unsupported layouts", () => {
 		await ctx.vault.put("Shelf/Book/Ok.md", "ok");
 		const r = await ctx.sync();
 		expect(r.errors).toEqual([]);
-		expect(r.warnings.join("\n")).toMatch(/Loose note\.md: notes must be inside a book/);
-		expect(r.warnings.join("\n")).toMatch(/Too deep: folders below chapter level/);
+		expect(r.warnings.join("\n")).toMatch(/Loose note\.md: notes must be at Shelf\/Book/);
+		expect(r.warnings.join("\n")).toMatch(/Too deep\/Note\.md: notes must be at Shelf\/Book/);
 		expect((await ctx.api.listPages()).map((p) => p.name)).toEqual(["Ok"]);
-		expect((await ctx.api.listChapters()).map((c) => c.name)).toEqual(["Chapter"]);
+		// "Chapter" only holds an unsupported note: not a chapter
+		expect(await ctx.api.listChapters()).toEqual([]);
 	});
 });
 

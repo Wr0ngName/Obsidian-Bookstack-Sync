@@ -167,6 +167,18 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 		// -------------------------------------------------------- advanced
 		new Setting(containerEl).setName("Advanced").setHeading();
 
+		new Setting(containerEl)
+			.setName("Ignored files and folders")
+			.setDesc(
+				"Comma-separated names never synced (wildcards * and ?), e.g. *.excalidraw.md, Templates. Folders without notes (attachment folders) are always ignored.",
+			)
+			.addText((t) =>
+				t.setValue(s.ignorePatterns.join(", ")).onChange(async (v) => {
+					s.ignorePatterns = v.split(",").map((x) => x.trim()).filter(Boolean);
+					await this.plugin.saveSettings();
+				}),
+			);
+
 		new Setting(containerEl).setName("Log level").addDropdown((d) =>
 			d
 				.addOptions({ error: "Errors", warn: "Warnings", info: "Info", debug: "Debug" })
