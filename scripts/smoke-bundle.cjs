@@ -30,7 +30,7 @@ Module._load = function (request, ...rest) {
 	app.workspace.fireLayoutReady();
 	await plugin.syncNow(); // direction none → must return without network
 	const ids = plugin.commands.map((c) => c.id).sort().join(",");
-	if (ids !== "batch-sync-notes,show-last-report") throw new Error(`unexpected commands: ${ids}`);
+	if (ids !== "batch-sync-notes,bookstack-permissions,show-last-report") throw new Error(`unexpected commands: ${ids}`);
 	if (plugin.settings.syncDirection !== "none") throw new Error("v1 settings not normalised");
 	plugin.onunload();
 	console.log("bundle smoke test OK");

@@ -998,7 +998,9 @@ export class SyncEngine {
 			let rec = kept.get(path);
 			if (!rec) {
 				try {
-					rec = await this.ensureAsset(e, previous.find((a) => a.path === path), path, ref.token);
+					rec =
+						previous.find((a) => a.path === path) ?? (await this.movedAsset(previous, kept, path)) ?? undefined;
+					rec = await this.ensureAsset(e, rec, path, ref.token);
 				} catch (err) {
 					if (err instanceof BookStackError && err.fatal) throw err;
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
@@ -1012,6 +1014,8 @@ export class SyncEngine {
 		}
 		for (const old of previous) {
 			if (isMarker(old) || kept.has(old.path) || old.id === 0) continue;
+			// reused by a moved file
+			if (Array.from(kept.values()).some((k) => k.kind === old.kind && k.id === old.id)) continue;
 			// never delete files we did not upload, or that another synced page still uses
 			if (!old.owned || this.assetUsedElsewhere(e, old)) continue;
 			try {
@@ -1129,6 +1133,28 @@ export class SyncEngine {
 			hash: hashBytes(data),
 			owned: false,
 		};
+	}
+
+	/**
+	 * A file moved/renamed in the vault: an earlier record whose file is gone and whose
+	 * content matches keeps its BookStack image/attachment (same id and URL, no re-upload).
+	 */
+	private async movedAsset(previous: AssetRecord[], kept: Map<string, AssetRecord>, path: string): Promise<AssetRecord | null> {
+		const kind = assetKind(path);
+		const taken = new Set(Array.from(kept.values()).map((k) => `${k.kind}:${k.id}`));
+		const candidates: AssetRecord[] = [];
+		for (const a of previous) {
+			if (isMarker(a) || a.id === 0 || a.kind !== kind || a.path === path || taken.has(`${a.kind}:${a.id}`)) continue;
+			if (await this.vault.stat(a.path)) continue; // the old file still exists: not a move
+			candidates.push(a);
+		}
+		if (candidates.length === 0) return null;
+		const hash = hashBytes(await this.vault.readBinary(path));
+		const match = candidates.find((a) => a.hash === hash);
+		if (!match) return null;
+		const st = await this.vault.stat(path);
+		this.log.info(`${match.path} moved to ${path}: keeping its BookStack ${match.kind}`);
+		return { ...match, path, mtime: st?.mtime };
 	}
 
 	private async ensureAsset(e: Entry, rec: AssetRecord | undefined, path: string, token: string): Promise<AssetRecord> {

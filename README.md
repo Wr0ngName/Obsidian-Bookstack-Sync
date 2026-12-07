@@ -41,6 +41,13 @@ stable versions (`X.Y.Z`) and release candidates (`X.Y.Z-rc.N`, test builds — 
 4. Pick the **mode**: *Manual* (status bar click / “Sync now” command) or *Live* (after edits, plus a periodic check of BookStack).
 5. Toggle the **shelves** (top-level folders) to sync. Nothing outside them is ever touched.
 
+## BookStack permissions from Obsidian
+
+Right-click a synced note or folder → **BookStack permissions…** (or the command *BookStack permissions of the current note*). The dialog loads the item's current permissions from BookStack: whether "everyone else" inherits from the parent, and view/create/edit/delete per role. **Save** applies them in BookStack immediately; nothing is written into your notes.
+
+- Works for pages, chapters, books and shelves. The API token's user needs permission to manage permissions on the item; adding a role that is not listed yet also needs the *Manage roles* permission (an admin token covers both).
+- Syncing never changes permissions: edits, renames and moves keep them; new pages and chapters inherit from their book. Note that BookStack books do not inherit from their shelf — set a new book's permissions with the dialog (or BookStack's *Copy permissions to books*).
+
 ## Behaviour
 
 - **Change detection** compares each side to what was seen at the last sync (content hash, page revision, name, parent), never clocks across machines.
