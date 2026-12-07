@@ -1,0 +1,354 @@
+import { normalizePath, Notice, Plugin, TAbstractFile, TFolder } from "obsidian";
+import { BookStackClient, BookStackError, validateBaseUrl } from "./core/bookstack-api";
+import { Resolution, runSync, SyncReport } from "./core/engine";
+import { ConsoleLogger } from "./core/logger";
+import { SyncScheduler } from "./core/scheduler";
+import { loadState, StateStore } from "./core/state";
+import { ObsidianVault, obsidianTransport, SelfOps } from "./obsidian/adapters";
+import { ConfirmDeletionModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
+import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
+import { BookStackSyncSettings, isInTargets, normalizeSettings } from "./settings";
+
+const STATE_FILE = "bookstack-sync.json";
+
+export default class BookStackSyncPlugin extends Plugin {
+	override settings!: BookStackSyncSettings;
+	syncState = new StateStore();
+	private readonly logger = new ConsoleLogger();
+	private readonly selfOps = new SelfOps();
+	private scheduler!: SyncScheduler;
+	private statusEl!: HTMLElement;
+	private intervalId: number | null = null;
+	private layoutReady = false;
+	private interactiveRequested = false;
+	private lastReport: SyncReport | null = null;
+	private lastErrorShown = "";
+	private saveChain: Promise<void> = Promise.resolve();
+	private stateSaveTimer: number | null = null;
+
+	// ================================================================ lifecycle
+
+	override async onload(): Promise<void> {
+		await this.loadSettings();
+		await this.loadStateFile();
+
+		this.scheduler = new SyncScheduler(
+			() => this.syncOnce(),
+			(e) => this.handleError(e),
+		);
+
+		this.statusEl = this.addStatusBarItem();
+		this.statusEl.addClass("mod-clickable");
+		this.statusEl.setAttribute("aria-label", "BookStack sync — click to sync now");
+		this.registerDomEvent(this.statusEl, "click", () => void this.syncNow());
+		this.setStatus("idle");
+
+		this.addCommand({ id: "batch-sync-notes", name: "Sync now", callback: () => void this.syncNow() });
+		this.addCommand({ id: "show-last-report", name: "Show last sync report", callback: () => this.showReport() });
+
+		this.addSettingTab(new BookStackSyncSettingTab(this.app, this));
+
+		this.registerEvent(this.app.vault.on("rename", (f, oldPath) => this.onRename(f, oldPath)));
+		this.registerEvent(this.app.vault.on("modify", (f) => this.onLocalChange(f.path)));
+		this.registerEvent(this.app.vault.on("create", (f) => this.onLocalChange(f.path)));
+		this.registerEvent(this.app.vault.on("delete", (f) => this.onLocalChange(f.path)));
+
+		// The vault index is only complete once the layout is ready: syncing earlier
+		// would see a partial vault and could treat missing notes as deleted.
+		this.app.workspace.onLayoutReady(() => void this.afterLayoutReady());
+	}
+
+	override onunload(): void {
+		this.scheduler?.dispose();
+		this.clearInterval();
+		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
+		void this.saveStateNow();
+	}
+
+	private async afterLayoutReady(): Promise<void> {
+		this.layoutReady = true;
+		if (!this.settings.hasRunBefore) {
+			const choice = await new FirstRunModal(this.app).openAndWait();
+			if (choice !== null) {
+				this.settings.syncDirection = choice;
+				this.settings.hasRunBefore = true;
+				await this.saveSettings();
+				if (this.settings.syncTargets.length === 0 && choice !== "none") {
+					new Notice("BookStack Sync: now select the shelves to sync in the plugin settings.", 10000);
+				}
+			}
+		}
+		this.applySchedule();
+		if (this.isLive()) this.scheduler.request(3000);
+	}
+
+	// ================================================================ settings
+
+	async loadSettings(): Promise<void> {
+		this.settings = normalizeSettings(await this.loadData());
+		this.logger.level = this.settings.logLevel;
+	}
+
+	async saveSettings(): Promise<void> {
+		this.settings = normalizeSettings(this.settings);
+		this.logger.level = this.settings.logLevel;
+		await this.saveData(this.settings);
+		this.applySchedule();
+	}
+
+	makeClient(): BookStackClient {
+		return new BookStackClient({
+			baseUrl: this.settings.baseUrl,
+			tokenId: this.settings.apiTokenId,
+			tokenSecret: this.settings.apiTokenSecret,
+			transport: obsidianTransport,
+			logger: this.logger,
+		});
+	}
+
+	private isLive(): boolean {
+		return this.settings.syncMode === "live" && this.settings.syncDirection !== "none";
+	}
+
+	private applySchedule(): void {
+		this.clearInterval();
+		if (!this.layoutReady || !this.isLive()) return;
+		this.intervalId = window.setInterval(() => this.scheduler.request(0), this.settings.pullIntervalSec * 1000);
+	}
+
+	private clearInterval(): void {
+		if (this.intervalId !== null) {
+			window.clearInterval(this.intervalId);
+			this.intervalId = null;
+		}
+	}
+
+	// ================================================================== events
+
+	private onLocalChange(path: string): void {
+		if (!this.layoutReady || !this.isLive()) return;
+		if (!isInTargets(path, this.settings.syncTargets)) return;
+		if (this.selfOps.isOwnChange(path)) return; // our own write
+		this.scheduler.request(this.settings.debounceSec * 1000);
+	}
+
+	private onRename(file: TAbstractFile, oldPath: string): void {
+		if (this.selfOps.isOwnRename(oldPath, file.path)) return;
+		const targets = this.settings.syncTargets;
+		// A synced top-level folder was renamed: follow it (the engine renames the shelf).
+		if (file instanceof TFolder && !oldPath.includes("/") && !file.path.includes("/") && targets.includes(oldPath)) {
+			this.settings.syncTargets = targets.map((t) => (t === oldPath ? file.path : t));
+			void this.saveSettings();
+		}
+		if (isInTargets(oldPath, targets) || isInTargets(file.path, this.settings.syncTargets)) {
+			this.syncState.addHint(oldPath, file.path);
+			this.scheduleStateSave();
+			this.onLocalChange(file.path);
+		}
+	}
+
+	// ==================================================================== sync
+
+	/** User-initiated sync: may open dialogs (conflicts, deletion confirmation). */
+	async syncNow(): Promise<void> {
+		this.interactiveRequested = true;
+		await this.scheduler.runNow();
+	}
+
+	private async syncOnce(): Promise<void> {
+		const interactive = this.interactiveRequested;
+		this.interactiveRequested = false;
+		const s = this.settings;
+		if (!this.layoutReady) return;
+
+		const problem =
+			s.syncDirection === "none"
+				? "sync direction is set to Disabled"
+				: (validateBaseUrl(s.baseUrl) ??
+					(!s.apiTokenId || !s.apiTokenSecret
+						? "API token is not configured"
+						: s.syncTargets.length === 0
+							? "no shelves selected"
+							: null));
+		if (problem) {
+			this.setStatus("off", problem);
+			if (interactive) new Notice(`BookStack Sync: ${problem} (see plugin settings).`);
+			return;
+		}
+
+		const direction = s.syncDirection as Exclude<typeof s.syncDirection, "none">;
+		this.setStatus("syncing");
+		let deferredConflicts = 0;
+		let deferredDeletions = 0;
+		let applyAll: Resolution | null = null;
+
+		const report = await runSync({
+			api: this.makeClient(),
+			vault: new ObsidianVault(this.app, this.selfOps),
+			state: this.syncState,
+			targets: s.syncTargets,
+			direction,
+			deletionGuard: s.deletionGuard,
+			logger: this.logger,
+			persist: () => this.saveStateNow(),
+			resolveConflict: async (c) => {
+				if (s.conflictPolicy !== "ask") return s.conflictPolicy;
+				if (!interactive) {
+					deferredConflicts++;
+					return "skip";
+				}
+				if (applyAll) return applyAll;
+				const ans = await new ConflictModal(this.app, c, 1).openAndWait();
+				if (ans.applyToAll) applyAll = ans.resolution;
+				return ans.resolution;
+			},
+			confirmDeletions: async (plan, total) => {
+				if (!interactive) {
+					deferredDeletions = total;
+					return false;
+				}
+				return new ConfirmDeletionModal(this.app, plan, total).openAndWait();
+			},
+			onTargetRenamed: (from, to) => {
+				this.settings.syncTargets = this.settings.syncTargets.map((t) => (t === from ? to : t));
+				void this.saveSettings();
+			},
+		});
+		this.lastReport = report;
+		this.lastErrorShown = "";
+
+		for (const w of report.warnings) this.logger.warn(w);
+		for (const e of report.errors) this.logger.error(`${e.path}: ${e.message}`);
+
+		const parts: string[] = [];
+		if (report.pushed + report.createdRemote) parts.push(`↑ ${report.pushed + report.createdRemote}`);
+		if (report.pulled + report.createdLocal) parts.push(`↓ ${report.pulled + report.createdLocal}`);
+		if (report.renamedOrMoved) parts.push(`${report.renamedOrMoved} moved/renamed`);
+		if (report.deletedLocal + report.deletedRemote) parts.push(`${report.deletedLocal + report.deletedRemote} deleted`);
+		if (report.conflicts) parts.push(`${report.conflicts} conflict(s) skipped`);
+		if (report.errors.length) parts.push(`${report.errors.length} error(s)`);
+
+		if (deferredConflicts > 0) {
+			new Notice(`BookStack Sync: ${deferredConflicts} conflict(s) need your decision — run "Sync now".`, 10000);
+		}
+		if (deferredDeletions > 0) {
+			new Notice(
+				`BookStack Sync: ${deferredDeletions} deletion(s) exceed the safety threshold and were NOT applied — run "Sync now" to review them.`,
+				15000,
+			);
+		}
+		if (interactive || parts.length > 0) {
+			const msg = parts.length ? parts.join(", ") : "everything up to date";
+			new Notice(`BookStack Sync: ${msg}${report.errors.length ? ' — "Show last sync report" for details' : ""}`);
+		}
+		this.setStatus(report.errors.length ? "warn" : "ok", parts.join(", "));
+	}
+
+	private handleError(e: unknown): void {
+		const msg = e instanceof BookStackError || e instanceof Error ? e.message : String(e);
+		this.logger.error(`sync aborted: ${msg}`, e);
+		this.setStatus("error", msg);
+		// Background runs repeat every interval: do not spam the same notice.
+		if (msg !== this.lastErrorShown) {
+			new Notice(`BookStack Sync failed: ${msg}`, 10000);
+			this.lastErrorShown = msg;
+		}
+	}
+
+	private setStatus(kind: "idle" | "syncing" | "ok" | "warn" | "error" | "off", detail = ""): void {
+		if (!this.statusEl) return;
+		const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+		const text = {
+			idle: "BookStack",
+			syncing: "BookStack ⟳",
+			ok: `BookStack ✓ ${time}`,
+			warn: `BookStack ⚠ ${time}`,
+			error: "BookStack ✗",
+			off: "BookStack ⏸",
+		}[kind];
+		this.statusEl.setText(text);
+		this.statusEl.setAttribute("aria-label", detail ? `BookStack sync: ${detail}` : "BookStack sync — click to sync now");
+	}
+
+	private showReport(): void {
+		const r = this.lastReport;
+		if (!r) {
+			new Notice("BookStack Sync: no sync has run yet.");
+			return;
+		}
+		new ReportModal(this.app, "Last BookStack sync", [
+			{
+				label: "Summary",
+				items: [
+					`pushed ${r.pushed}, pulled ${r.pulled}, created remotely ${r.createdRemote}, created locally ${r.createdLocal}`,
+					`renamed/moved ${r.renamedOrMoved}, deleted remotely ${r.deletedRemote}, deleted locally ${r.deletedLocal}`,
+					`linked ${r.linked}, conflicts skipped ${r.conflicts}, deletions awaiting confirmation ${r.skippedDeletions}`,
+				],
+			},
+			{ label: "Errors", items: r.errors.map((e) => `${e.path}: ${e.message}`) },
+			{ label: "Warnings", items: r.warnings },
+		]).open();
+	}
+
+	// =================================================================== state
+
+	private statePath(): string {
+		return normalizePath(`${this.manifest.dir}/${STATE_FILE}`);
+	}
+
+	private async loadStateFile(): Promise<void> {
+		const a = this.app.vault.adapter;
+		const p = this.statePath();
+		const tmp = `${p}.tmp`;
+		let raw: string | null = null;
+		if (await a.exists(p)) raw = await a.read(p);
+		else if (await a.exists(tmp)) raw = await a.read(tmp); // crash between write and rename
+		const res = loadState(raw);
+		if (res.corrupt && raw !== null) {
+			const backup = normalizePath(`${this.manifest.dir}/bookstack-sync.corrupt-${Date.now()}.json`);
+			await a.write(backup, raw);
+			new Notice(`BookStack Sync: state file was unreadable; backed up to ${backup}. Items will be re-paired by path.`, 15000);
+		}
+		if (res.migratedFrom === 1 && raw !== null) {
+			const backup = normalizePath(`${this.manifest.dir}/bookstack-sync.v1-backup.json`);
+			if (!(await a.exists(backup))) await a.write(backup, raw);
+			this.logger.info(`migrated v1 sync database (${res.state.size} links kept); backup at ${backup}`);
+		}
+		this.syncState = res.state;
+	}
+
+	/** Atomic-ish save: write a temp file, then swap. Saves are serialised. */
+	saveStateNow(): Promise<void> {
+		const json = JSON.stringify(this.syncState.toJSON(), null, 1);
+		this.saveChain = this.saveChain
+			.catch(() => undefined)
+			.then(async () => {
+				const a = this.app.vault.adapter;
+				const p = this.statePath();
+				const tmp = `${p}.tmp`;
+				await a.write(tmp, json);
+				if (await a.exists(p)) await a.remove(p);
+				await a.rename(tmp, p);
+			})
+			.catch((e) => this.logger.error("could not save sync state", e));
+		return this.saveChain;
+	}
+
+	private scheduleStateSave(): void {
+		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
+		this.stateSaveTimer = window.setTimeout(() => {
+			this.stateSaveTimer = null;
+			void this.saveStateNow();
+		}, 1000);
+	}
+
+	async resetState(): Promise<void> {
+		if (this.scheduler.busy) {
+			new Notice("BookStack Sync: a sync is running, try again when it has finished.");
+			return;
+		}
+		this.syncState = new StateStore();
+		await this.saveStateNow();
+		new Notice("BookStack Sync: sync state reset. The next sync re-pairs items by path.");
+	}
+}

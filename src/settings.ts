@@ -1,0 +1,94 @@
+/** Plugin settings (pure module: no Obsidian imports, unit-tested). */
+import type { LogLevel } from "./core/logger";
+
+export type SyncMode = "live" | "manual";
+export type SyncDirection = "none" | "pull" | "push" | "both";
+export type ConflictPolicy = "ask" | "local" | "remote" | "skip";
+
+export interface BookStackSyncSettings {
+	baseUrl: string;
+	apiTokenId: string;
+	apiTokenSecret: string;
+	syncMode: SyncMode;
+	syncDirection: SyncDirection;
+	hasRunBefore: boolean;
+	logLevel: LogLevel;
+	/** Top-level vault folders mirrored as BookStack shelves. */
+	syncTargets: string[];
+	conflictPolicy: ConflictPolicy;
+	/** Live mode: full sync interval (catches remote changes). */
+	pullIntervalSec: number;
+	/** Live mode: delay after the last local edit before syncing. */
+	debounceSec: number;
+	/** Ask for confirmation when one sync would delete more items than this. */
+	deletionGuard: number;
+}
+
+export const DEFAULT_SETTINGS: BookStackSyncSettings = {
+	baseUrl: "",
+	apiTokenId: "",
+	apiTokenSecret: "",
+	syncMode: "manual",
+	syncDirection: "none",
+	hasRunBefore: false,
+	logLevel: "info",
+	syncTargets: [],
+	conflictPolicy: "ask",
+	pullIntervalSec: 120,
+	debounceSec: 5,
+	deletionGuard: 10,
+};
+
+export const LIMITS = {
+	pullIntervalSec: { min: 15, max: 86400 },
+	debounceSec: { min: 1, max: 600 },
+	deletionGuard: { min: 0, max: 100000 },
+};
+
+function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
+	return typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
+}
+
+function clampInt(v: unknown, min: number, max: number, fallback: number): number {
+	const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+	if (!Number.isFinite(n)) return fallback;
+	return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/** Validate/repair settings loaded from disk (including v1 data). */
+export function normalizeSettings(raw: unknown): BookStackSyncSettings {
+	const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+	const d = DEFAULT_SETTINGS;
+	let direction = r.syncDirection;
+	// v1 first-run modal stored "nothing" for "None" — which v1 then treated as push-capable.
+	if (direction === "nothing") direction = "none";
+	const targets = Array.isArray(r.syncTargets)
+		? Array.from(
+				new Set(
+					r.syncTargets
+						.filter((t): t is string => typeof t === "string")
+						.map((t) => t.replace(/^\/+|\/+$/g, "").trim())
+						.filter((t) => t !== "" && !t.includes("/")),
+				),
+			)
+		: [];
+	return {
+		baseUrl: typeof r.baseUrl === "string" ? r.baseUrl.trim() : d.baseUrl,
+		apiTokenId: typeof r.apiTokenId === "string" ? r.apiTokenId.trim() : d.apiTokenId,
+		apiTokenSecret: typeof r.apiTokenSecret === "string" ? r.apiTokenSecret.trim() : d.apiTokenSecret,
+		syncMode: oneOf(r.syncMode, ["live", "manual"] as const, d.syncMode),
+		syncDirection: oneOf(direction, ["none", "pull", "push", "both"] as const, d.syncDirection),
+		hasRunBefore: r.hasRunBefore === true,
+		logLevel: oneOf(r.logLevel, ["error", "warn", "info", "debug"] as const, d.logLevel),
+		syncTargets: targets,
+		conflictPolicy: oneOf(r.conflictPolicy, ["ask", "local", "remote", "skip"] as const, d.conflictPolicy),
+		pullIntervalSec: clampInt(r.pullIntervalSec, LIMITS.pullIntervalSec.min, LIMITS.pullIntervalSec.max, d.pullIntervalSec),
+		debounceSec: clampInt(r.debounceSec, LIMITS.debounceSec.min, LIMITS.debounceSec.max, d.debounceSec),
+		deletionGuard: clampInt(r.deletionGuard, LIMITS.deletionGuard.min, LIMITS.deletionGuard.max, d.deletionGuard),
+	};
+}
+
+export function isInTargets(path: string, targets: string[]): boolean {
+	const top = path.replace(/^\/+/, "").split("/")[0];
+	return top !== "" && targets.includes(top);
+}

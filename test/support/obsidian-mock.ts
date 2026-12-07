@@ -1,0 +1,387 @@
+/**
+ * In-memory stand-in for the parts of the Obsidian API used by the plugin.
+ * Aliased as "obsidian" by vitest. Behaviour mirrors Obsidian where it matters:
+ * - vault events fire synchronously after each operation
+ * - renaming a folder fires 'rename' for the folder AND every descendant
+ * - create/createFolder fail when the target exists or the parent is missing
+ */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+(globalThis as any).window ??= globalThis;
+
+export const notices: string[] = [];
+export const openedModals: any[] = [];
+
+export function normalizePath(p: string): string {
+	const n = p.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\/+|\/+$/g, "");
+	return n === "" ? "/" : n;
+}
+
+export async function requestUrl(req: { url: string; method?: string; headers?: Record<string, string>; body?: string }) {
+	const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body });
+	const headers: Record<string, string> = {};
+	res.headers.forEach((v, k) => (headers[k] = v));
+	const text = await res.text();
+	return { status: res.status, headers, text, json: undefined, arrayBuffer: new ArrayBuffer(0) };
+}
+
+export class Notice {
+	constructor(message: string) {
+		notices.push(message);
+	}
+	hide() {}
+}
+
+// ------------------------------------------------------------------ DOM stub
+export function el(): any {
+	const node: any = {
+		style: {},
+		children: [] as any[],
+		text: "",
+		createEl: (_tag: string, o?: { text?: string }) => {
+			const c = el();
+			c.text = o?.text ?? "";
+			node.children.push(c);
+			return c;
+		},
+		createDiv: () => node.createEl("div"),
+		empty: () => (node.children = []),
+		setText: (t: string) => (node.text = t),
+		addClass: () => undefined,
+		setAttribute: () => undefined,
+		addEventListener: () => undefined,
+	};
+	return node;
+}
+
+// ------------------------------------------------------------------- files
+export abstract class TAbstractFile {
+	vault!: Vault;
+	path = "";
+	name = "";
+	get parent(): TFolder | null {
+		if (this.path === "/") return null;
+		const i = this.path.lastIndexOf("/");
+		return this.vault.getAbstractFileByPath(i === -1 ? "/" : this.path.slice(0, i)) as TFolder | null;
+	}
+}
+export class TFile extends TAbstractFile {
+	stat = { ctime: 0, mtime: 0, size: 0 };
+	content = "";
+	get basename() {
+		return this.name.replace(/\.[^.]+$/, "");
+	}
+	get extension() {
+		const m = /\.([^.]+)$/.exec(this.name);
+		return m ? m[1] : "";
+	}
+}
+export class TFolder extends TAbstractFile {
+	get children(): TAbstractFile[] {
+		return this.vault.childrenOf(this.path);
+	}
+	isRoot() {
+		return this.path === "/";
+	}
+}
+
+type Handler = (...args: any[]) => void;
+
+let clock = Date.now();
+const tick = () => (clock = Math.max(clock + 1, Date.now()));
+
+export class Vault {
+	private items = new Map<string, TAbstractFile>();
+	private handlers = new Map<string, Set<Handler>>();
+	adapter: DataAdapter;
+
+	constructor() {
+		const root = new TFolder();
+		root.vault = this;
+		root.path = "/";
+		root.name = "";
+		this.items.set("/", root);
+		this.adapter = new DataAdapter();
+	}
+
+	on(name: string, cb: Handler) {
+		if (!this.handlers.has(name)) this.handlers.set(name, new Set());
+		this.handlers.get(name)!.add(cb);
+		return { name, cb };
+	}
+	offref(ref: { name: string; cb: Handler }) {
+		this.handlers.get(ref.name)?.delete(ref.cb);
+	}
+	trigger(name: string, ...args: any[]) {
+		for (const cb of this.handlers.get(name) ?? []) cb(...args);
+	}
+
+	childrenOf(path: string): TAbstractFile[] {
+		const prefix = path === "/" ? "" : path + "/";
+		return Array.from(this.items.values()).filter(
+			(f) => f.path !== "/" && f.path.startsWith(prefix) && !f.path.slice(prefix.length).includes("/"),
+		);
+	}
+	getRoot(): TFolder {
+		return this.items.get("/") as TFolder;
+	}
+	getAbstractFileByPath(p: string): TAbstractFile | null {
+		return this.items.get(normalizePath(p)) ?? null;
+	}
+	getAllLoadedFiles(): TAbstractFile[] {
+		return Array.from(this.items.values());
+	}
+
+	private parentOk(path: string) {
+		const i = path.lastIndexOf("/");
+		const parent = i === -1 ? "/" : path.slice(0, i);
+		if (!(this.items.get(parent) instanceof TFolder)) throw new Error(`Parent folder missing for ${path}`);
+	}
+	private exists(path: string) {
+		const lower = path.toLowerCase();
+		for (const k of this.items.keys()) if (k.toLowerCase() === lower) return true;
+		return false;
+	}
+
+	async create(path: string, content: string): Promise<TFile> {
+		path = normalizePath(path);
+		if (this.exists(path)) throw new Error("File already exists.");
+		this.parentOk(path);
+		const f = new TFile();
+		f.vault = this;
+		f.path = path;
+		f.name = path.split("/").pop()!;
+		f.content = content;
+		f.stat = { ctime: tick(), mtime: clock, size: content.length };
+		this.items.set(path, f);
+		this.trigger("create", f);
+		return f;
+	}
+	async createFolder(path: string): Promise<TFolder> {
+		path = normalizePath(path);
+		if (this.exists(path)) throw new Error("Folder already exists.");
+		this.parentOk(path);
+		const f = new TFolder();
+		f.vault = this;
+		f.path = path;
+		f.name = path.split("/").pop()!;
+		this.items.set(path, f);
+		this.trigger("create", f);
+		return f;
+	}
+	async read(f: TFile): Promise<string> {
+		if (this.items.get(f.path) !== f) throw new Error(`File gone: ${f.path}`);
+		return f.content;
+	}
+	cachedRead(f: TFile) {
+		return this.read(f);
+	}
+	async modify(f: TFile, content: string): Promise<void> {
+		if (this.items.get(f.path) !== f) throw new Error(`File gone: ${f.path}`);
+		f.content = content;
+		f.stat = { ...f.stat, mtime: tick(), size: content.length };
+		this.trigger("modify", f);
+	}
+	async rename(f: TAbstractFile, newPath: string): Promise<void> {
+		newPath = normalizePath(newPath);
+		const old = f.path;
+		if (old.toLowerCase() !== newPath.toLowerCase() && this.exists(newPath)) throw new Error("Destination file already exists!");
+		this.parentOk(newPath);
+		const moved = Array.from(this.items.values()).filter((x) => x.path === old || x.path.startsWith(old + "/"));
+		for (const x of moved) this.items.delete(x.path);
+		const events: [TAbstractFile, string][] = [];
+		for (const x of moved) {
+			const prev = x.path;
+			x.path = newPath + x.path.slice(old.length);
+			x.name = x.path.split("/").pop()!;
+			this.items.set(x.path, x);
+			events.push([x, prev]);
+		}
+		for (const [x, prev] of events) this.trigger("rename", x, prev);
+	}
+	async trash(f: TAbstractFile, _system: boolean): Promise<void> {
+		const gone = Array.from(this.items.values()).filter((x) => x.path === f.path || x.path.startsWith(f.path + "/"));
+		for (const x of gone) this.items.delete(x.path);
+		for (const x of gone.reverse()) this.trigger("delete", x);
+	}
+	async delete(f: TAbstractFile) {
+		return this.trash(f, false);
+	}
+
+	// ---- test helpers: act like the user
+	async userWrite(path: string, content: string) {
+		const existing = this.getAbstractFileByPath(path);
+		if (existing instanceof TFile) return this.modify(existing, content);
+		const parts = normalizePath(path).split("/");
+		for (let i = 1; i < parts.length; i++) {
+			const dir = parts.slice(0, i).join("/");
+			if (!this.getAbstractFileByPath(dir)) await this.createFolder(dir);
+		}
+		return this.create(path, content);
+	}
+	text(path: string): string | undefined {
+		const f = this.getAbstractFileByPath(path);
+		return f instanceof TFile ? f.content : undefined;
+	}
+	paths(): string[] {
+		return Array.from(this.items.keys())
+			.filter((p) => p !== "/")
+			.sort();
+	}
+}
+
+export class DataAdapter {
+	files = new Map<string, string>();
+	async exists(p: string) {
+		return this.files.has(normalizePath(p));
+	}
+	async read(p: string) {
+		const v = this.files.get(normalizePath(p));
+		if (v === undefined) throw new Error(`ENOENT ${p}`);
+		return v;
+	}
+	async write(p: string, d: string) {
+		this.files.set(normalizePath(p), d);
+	}
+	async remove(p: string) {
+		this.files.delete(normalizePath(p));
+	}
+	async rename(a: string, b: string) {
+		if (this.files.has(normalizePath(b))) throw new Error("Destination exists");
+		const v = await this.read(a);
+		this.files.delete(normalizePath(a));
+		this.files.set(normalizePath(b), v);
+	}
+}
+
+export class FileManager {
+	constructor(private vault: Vault) {}
+	renameFile(f: TAbstractFile, newPath: string) {
+		return this.vault.rename(f, newPath);
+	}
+}
+
+export class Workspace {
+	private ready: (() => void)[] = [];
+	layoutReady = false;
+	onLayoutReady(cb: () => void) {
+		if (this.layoutReady) cb();
+		else this.ready.push(cb);
+	}
+	fireLayoutReady() {
+		this.layoutReady = true;
+		for (const cb of this.ready.splice(0)) cb();
+	}
+	getActiveFile() {
+		return null;
+	}
+}
+
+export class App {
+	vault = new Vault();
+	workspace = new Workspace();
+	fileManager = new FileManager(this.vault);
+}
+
+// --------------------------------------------------------------- components
+export class Component {
+	private cleanups: (() => void)[] = [];
+	register(cb: () => void) {
+		this.cleanups.push(cb);
+	}
+	registerEvent(ref: { name: string; cb: Handler }) {
+		const vault = (this as any).app?.vault as Vault | undefined;
+		this.cleanups.push(() => vault?.offref(ref));
+	}
+	registerDomEvent(_el: any, _type: string, _cb: any) {}
+	registerInterval(id: number) {
+		this.cleanups.push(() => clearInterval(id));
+		return id;
+	}
+	unloadComponent() {
+		for (const c of this.cleanups.splice(0)) c();
+	}
+}
+
+export class Plugin extends Component {
+	settings?: unknown;
+	commands: { id: string; name: string; callback: () => void }[] = [];
+	statusBar: any[] = [];
+	data: unknown = null;
+	constructor(
+		public app: App,
+		public manifest: { id: string; dir: string; version: string },
+	) {
+		super();
+	}
+	addCommand(c: { id: string; name: string; callback: () => void }) {
+		this.commands.push(c);
+		return c;
+	}
+	addStatusBarItem() {
+		const e = el();
+		this.statusBar.push(e);
+		return e;
+	}
+	addSettingTab(_t: unknown) {}
+	async loadData() {
+		return this.data;
+	}
+	async saveData(d: unknown) {
+		this.data = JSON.parse(JSON.stringify(d));
+	}
+	onload(): void | Promise<void> {}
+	onunload(): void {}
+}
+
+export class Modal {
+	contentEl = el();
+	isOpen = false;
+	constructor(public app: App) {}
+	open() {
+		this.isOpen = true;
+		openedModals.push(this);
+		this.onOpen();
+	}
+	close() {
+		if (!this.isOpen) return;
+		this.isOpen = false;
+		this.onClose();
+	}
+	onOpen(): void {}
+	onClose(): void {}
+}
+
+export class PluginSettingTab {
+	containerEl = el();
+	constructor(
+		public app: App,
+		public plugin: unknown,
+	) {}
+	display(): void {}
+}
+
+function chain(): any {
+	const handler: ProxyHandler<any> = {
+		get: (_t, prop) => {
+			if (prop === "inputEl") return { type: "text" };
+			return (...args: any[]) => {
+				const cb = args[0];
+				if (typeof cb === "function" && /^add/.test(String(prop))) cb(chain());
+				return proxy;
+			};
+		},
+	};
+	const proxy: any = new Proxy({}, handler);
+	return proxy;
+}
+
+export class Setting {
+	constructor(_el: unknown) {
+		return chain();
+	}
+}
+
+export function debounce<T extends (...a: any[]) => void>(fn: T) {
+	return fn;
+}
