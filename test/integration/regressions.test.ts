@@ -178,10 +178,10 @@ describe("review findings", () => {
 	it("#9c an interrupted first-sync decision is asked again, not reversed", async () => {
 		ctx.saved = null; // forget links: everything is paired again
 		await ctx.vault.put("Shelf/Book A/Intro.md", "local differs\n");
-		ctx.resolution = () => {
+		ctx.resolution = async () => {
 			// the user keeps typing while the dialog is open → the download must bail
-			void ctx.vault.put("Shelf/Book A/Intro.md", "typed during dialog\n");
-			return "remote";
+			await ctx.vault.put("Shelf/Book A/Intro.md", "typed during dialog\n");
+			return "remote" as const;
 		};
 		await ctx.sync();
 		const remoteBefore = (await ctx.api.getPageContent(seed.p1.id)).markdown;
