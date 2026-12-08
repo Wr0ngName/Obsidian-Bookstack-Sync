@@ -331,8 +331,11 @@ export default class BookStackSyncPlugin extends Plugin {
 			new Notice(`BookStack Sync: ${deferredConflicts} conflict(s) need your decision — run "Sync now".`, 10000);
 		}
 		if (deferredDeletions > 0) {
+			const why = s.confirmNextDeletions
+				? "need your confirmation because the sync folder was changed"
+				: "exceed the safety threshold";
 			new Notice(
-				`BookStack Sync: ${deferredDeletions} deletion(s) exceed the safety threshold and were NOT applied — run "Sync now" to review them.`,
+				`BookStack Sync: ${deferredDeletions} deletion(s) ${why} and were NOT applied — run "Sync now" to review them.`,
 				15000,
 			);
 		}

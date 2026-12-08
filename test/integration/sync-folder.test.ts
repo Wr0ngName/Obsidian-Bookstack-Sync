@@ -178,6 +178,30 @@ describe("embeds are pinned to the file they were synced with", () => {
 	});
 });
 
+describe("embedded files inside folders the sync itself renames", () => {
+	it("follow a book rename pulled from BookStack without any warning or re-upload", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		await ctx.vault.put("BookStack/Shelf/Book/_img/radar.png", PNG1);
+		await ctx.vault.put("BookStack/Shelf/Book/Radar.md", "![[radar.png]]\n");
+		await ctx.sync();
+		const page = (await ctx.api.listPages())[0];
+		const [img] = await gallery(ctx, page.id);
+		const book = (await ctx.api.listBooks())[0];
+		await ctx.api.renameBook(book.id, "Book Renamed");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.warnings).toEqual([]);
+		const entry = ctx.state().all().find((e) => e.type === "page")!;
+		expect(entry.path).toBe("Shelf/Book Renamed/Radar.md");
+		expect(entry.assets![0].path).toBe("Shelf/Book Renamed/_img/radar.png");
+		expect(changes(await ctx.sync())).toBe(0);
+		// and an edit afterwards still uses the same BookStack image
+		await ctx.vault.put("BookStack/Shelf/Book Renamed/Radar.md", "![[radar.png]]\n\nmore\n");
+		await ctx.sync();
+		expect((await gallery(ctx, page.id)).map((i) => i.id)).toEqual([img.id]);
+	});
+});
+
 describe("links to downloaded files in folders with special characters", () => {
 	it("uses an encoded markdown link when the path would break a [[wikilink]], and round-trips", async () => {
 		const ctx = await newCtx(["Shelf"], { root: "Notes #2" });
@@ -296,4 +320,112 @@ describe("moving a dedicated vault into a sub-folder of another vault", () => {
 			await rm(bDir, { recursive: true, force: true }).catch(() => undefined);
 		});
 	}
+});
+
+describe("second review regressions", () => {
+	it("links to downloaded files whose name contains parentheses round-trip", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		const shelf = await ctx.api.createShelf("Shelf");
+		const book = await ctx.api.createBook("C# Guide");
+		await ctx.api.setShelfBooks(shelf.id, [book.id]);
+		const page = await ctx.api.createPage({ book_id: book.id }, "Shots", "x", []);
+		const img = await ctx.api.uploadImage(page.id, "Screenshot (1).png", new Uint8Array(PNG1));
+		await ctx.api.updatePage(page.id, { markdown: `![s](${img.url})` });
+		await ctx.sync();
+		const note = await ctx.vault.read("BookStack/Shelf/C# Guide/Shots.md");
+		expect(note).toBe("![Screenshot (1).png](_attachments/Screenshot%20%281%29.png)\n");
+		await ctx.vault.put("BookStack/Shelf/C# Guide/Shots.md", note + "\nmore\n");
+		await ctx.sync();
+		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(`![Screenshot (1).png](${img.url})\n\nmore`);
+		expect((await gallery(ctx, page.id)).map((i) => i.id)).toEqual([img.id]);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("after a picture is renamed, a NEW file with the old name is uploaded, not mapped to the renamed one", async () => {
+		const ctx = await newCtx(["Shelf"]);
+		await ctx.vault.put("Shelf/Book/a.png", PNG1);
+		await ctx.vault.put("Shelf/Book/N.md", "![[a.png]]\n");
+		await ctx.sync();
+		const page = (await ctx.api.listPages())[0];
+		const [orig] = await gallery(ctx, page.id);
+		// rename a.png → b.png in Obsidian (the plugin records it), Obsidian rewrites the link
+		await ctx.vault.rename("Shelf/Book/a.png", "Shelf/Book/b.png");
+		const st = ctx.state();
+		st.relocateAssets("Shelf/Book/a.png", "Shelf/Book/b.png");
+		ctx.saved = JSON.stringify(st.toJSON());
+		// then a new, different a.png is embedded too
+		await ctx.vault.put("Shelf/Book/a.png", PNG2);
+		await ctx.vault.put("Shelf/Book/N.md", "![[b.png]]\n\n![[a.png]]\n");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		const imgs = await gallery(ctx, page.id);
+		expect(imgs).toHaveLength(2);
+		const md = (await ctx.api.getPageContent(page.id)).markdown;
+		const urlOf = (name: string) => md.split(`![${name}](`)[1].split(")")[0];
+		expect(urlOf("b.png")).toBe(orig.url); // renamed file keeps its BookStack image
+		const newA = imgs.find((i) => i.url === urlOf("a.png"))!;
+		expect(newA.id).not.toBe(orig.id);
+		expect(Buffer.from(await ctx.api.downloadImage(newA.id)).equals(PNG2)).toBe(true);
+		expect(Buffer.from(await ctx.api.downloadImage(orig.id)).equals(PNG1)).toBe(true);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("a file whose upload failed is retried after it moves (it is never kept as 'missing')", async () => {
+		const ctx = await newCtx(["Shelf"]);
+		await ctx.vault.put("Shelf/Book/pics/x.png", "not an image");
+		await ctx.vault.put("Shelf/Book/N.md", "![[x.png]]\n");
+		const r1 = await ctx.sync();
+		expect(r1.warnings.join("\n")).toMatch(/could not upload/);
+		// moved outside Obsidian and fixed
+		await ctx.vault.rm("Shelf/Book/pics");
+		await ctx.vault.put("archive/x.png", PNG1);
+		await ctx.vault.put("Shelf/Book/N.md", "![[x.png]]\n\nretry\n");
+		const r2 = await ctx.sync();
+		expect(r2.warnings.join("\n")).not.toMatch(/missing/);
+		const page = (await ctx.api.listPages())[0];
+		expect(await gallery(ctx, page.id)).toHaveLength(1);
+		expect((await ctx.api.getPageContent(page.id)).markdown).toMatch(/^!\[x\.png\]\(http/);
+	});
+
+	it("a case-only rename interrupted between its two steps is completed by the next run (no deletion)", async () => {
+		const ctx = await newCtx(["Shelf"]);
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		await ctx.api.updatePage(seed.p1.id, { name: "INTRO" });
+		const rename = ctx.vault.rename.bind(ctx.vault);
+		let fail = true;
+		ctx.vault.rename = async (from: string, to: string) => {
+			if (fail && from.includes(".bsync-tmp-")) {
+				fail = false;
+				throw Object.assign(new Error("simulated stop between the two steps"), { fatal: true });
+			}
+			return rename(from, to);
+		};
+		await expect(ctx.sync()).rejects.toThrow(/simulated stop/);
+		expect((await ctx.vault.tree()).some((p) => p.includes(".bsync-tmp-"))).toBe(true);
+
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.deletedRemote + r.deletedLocal + r.createdRemote + r.createdLocal).toBe(0);
+		expect(await ctx.vault.tree()).toContain("Shelf/Book A/INTRO.md");
+		expect((await ctx.vault.tree()).some((p) => p.includes(".bsync-tmp-"))).toBe(false);
+		expect((await ctx.api.listPages()).map((p) => p.id).sort()).toEqual([seed.p1.id, seed.p2.id].sort());
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("re-downloading an image reuses an identical file instead of creating 'name 1.png'", async () => {
+		const ctx = await newCtx(["Shelf"]);
+		const { book } = await seedRemote(ctx.api, "Shelf");
+		const page = await ctx.api.createPage({ book_id: book.id }, "Pic", "x", []);
+		const img = await ctx.api.uploadImage(page.id, "shot.png", new Uint8Array(PNG1));
+		await ctx.api.updatePage(page.id, { markdown: `![s](${img.url})` });
+		await ctx.sync();
+		// links lost (e.g. a run stopped before saving them) and the note gone: pulled again
+		ctx.saved = null;
+		await ctx.vault.rm("Shelf/Book A/Pic.md");
+		await ctx.sync();
+		const files = (await ctx.vault.tree()).filter((p) => p.startsWith("_attachments/"));
+		expect(files).toEqual(["_attachments/", "_attachments/shot.png"]);
+		expect(await ctx.vault.read("Shelf/Book A/Pic.md")).toBe("![[_attachments/shot.png]]\n");
+	});
 });

@@ -37,6 +37,8 @@ export interface Entry {
 	rhash?: string;
 	/** Pages: files embedded/linked by the note and uploaded to BookStack. */
 	assets?: AssetRecord[];
+	/** A case-only rename in progress (via a temporary name): finished by the next run if interrupted. */
+	pendingRename?: { tmp: string; to: string };
 	/** Books: created by us, not yet confirmed on their shelf (`parent`). Retried every run. */
 	pendingShelf?: boolean;
 	/** Set on entries migrated from v1 until their first reconciliation (epoch ms of v1 lastSynced). */
@@ -163,6 +165,13 @@ export class StateStore {
 				if (a.path === "") continue;
 				const p = rebase(a.path, from, to);
 				if (p !== null) {
+					const oldName = a.path.split("/").pop() ?? "";
+					const newName = p.split("/").pop() ?? "";
+					if (oldName !== newName && oldName !== "") {
+						// Obsidian rewrites links to a renamed file: so does the record (pull mapping)
+						a.token = a.token.split(oldName).join(newName);
+						if (a.link !== undefined) a.link = a.link.split(oldName).join(newName);
+					}
 					a.path = p;
 					delete a.missing;
 					this.dirty = true;
