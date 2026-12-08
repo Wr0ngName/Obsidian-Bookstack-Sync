@@ -9,6 +9,7 @@ import { ObsidianVault, obsidianTransport, SelfOps } from "./obsidian/adapters";
 import { ConfirmDeletionModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
 import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
+import { normalizeRoot, RootedVault, rootAfterRename, toEnginePath } from "./core/rooted-vault";
 import { BookStackSyncSettings, isInTargets, normalizeSettings } from "./settings";
 
 const STATE_FILE = "bookstack-sync.json";
@@ -27,6 +28,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	private lastErrorShown = "";
 	private saveChain: Promise<void> = Promise.resolve();
 	private stateSaveTimer: number | null = null;
+	/** Sync-folder moves just applied (their per-file events must not become rename hints). */
+	private recentRootMoves: { from: string; to: string; until: number }[] = [];
 
 	// ================================================================ lifecycle
 
@@ -52,7 +55,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			name: "BookStack permissions of the current note",
 			checkCallback: (checking) => {
 				const f = this.app.workspace.getActiveFile();
-				if (!f || !this.syncState.getByPath(f.path)) return false;
+				if (!f || !this.syncState.getByPath(this.rel(f.path))) return false;
 				if (!checking) void this.openPermissions(f.path);
 				return true;
 			},
@@ -60,7 +63,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		// right-click on a synced note or folder
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile) => {
-				if (!this.syncState.getByPath(file.path)) return;
+				if (!this.syncState.getByPath(this.rel(file.path))) return;
 				menu.addItem((item) =>
 					item
 						.setTitle("BookStack permissions…")
@@ -149,26 +152,80 @@ export default class BookStackSyncPlugin extends Plugin {
 
 	// ================================================================== events
 
+	/** Vault path → path relative to the sync folder ("/…" when outside it). */
+	rel(vaultPath: string): string {
+		return toEnginePath(this.settings.syncRoot, vaultPath);
+	}
+
+	private isFolder(vaultPath: string): boolean {
+		return this.app.vault.getAbstractFileByPath(vaultPath) instanceof TFolder;
+	}
+
 	private onLocalChange(path: string): void {
 		if (!this.layoutReady || !this.isLive()) return;
-		if (!isInTargets(path, this.settings.syncTargets)) return;
+		if (!isInTargets(this.rel(path), this.settings.syncTargets)) return;
 		if (this.selfOps.isOwnChange(path)) return; // our own write
 		this.scheduler.request(this.settings.debounceSec * 1000);
 	}
 
 	private onRename(file: TAbstractFile, oldPath: string): void {
 		if (this.selfOps.isOwnRename(oldPath, file.path)) return;
+		// The sync folder itself (or a folder containing it) moved: follow it. Paths inside it
+		// are relative, so nothing else changes — and its per-file events are not renames.
+		const movedRoot = rootAfterRename(this.settings.syncRoot, oldPath, file.path, (p) => this.isFolder(p));
+		if (movedRoot !== null) {
+			if (movedRoot !== this.settings.syncRoot) {
+				this.recentRootMoves.push({ from: this.settings.syncRoot, to: movedRoot, until: Date.now() + 60000 });
+				this.settings.syncRoot = movedRoot;
+				void this.saveSettings();
+				new Notice(`BookStack Sync: sync folder is now "${movedRoot}".`);
+			}
+			return;
+		}
+		// The remaining per-file events of a sync-folder move that was already applied: the item
+		// keeps its place relative to the sync folder, so it is not a rename at all.
+		this.recentRootMoves = this.recentRootMoves.filter((m) => m.until > Date.now());
+		if (
+			this.recentRootMoves.some((m) => {
+				const before = toEnginePath(m.from, oldPath);
+				return !before.startsWith("/") && before === toEnginePath(this.settings.syncRoot, file.path);
+			})
+		) {
+			return;
+		}
+		const oldRel = this.rel(oldPath);
+		const newRel = this.rel(file.path);
 		const targets = this.settings.syncTargets;
-		// A synced top-level folder was renamed: follow it (the engine renames the shelf).
-		if (file instanceof TFolder && !oldPath.includes("/") && !file.path.includes("/") && targets.includes(oldPath)) {
-			this.settings.syncTargets = targets.map((t) => (t === oldPath ? file.path : t));
+		const topLevel = (p: string) => p !== "" && !p.startsWith("/") && !p.includes("/");
+		// A synced shelf folder was renamed: follow it (the engine renames the shelf).
+		if (file instanceof TFolder && topLevel(oldRel) && topLevel(newRel) && targets.includes(oldRel)) {
+			this.settings.syncTargets = targets.map((t) => (t === oldRel ? newRel : t));
 			void this.saveSettings();
 		}
-		if (isInTargets(oldPath, targets) || isInTargets(file.path, this.settings.syncTargets)) {
-			this.syncState.addHint(oldPath, file.path);
+		if (isInTargets(oldRel, targets) || isInTargets(newRel, this.settings.syncTargets)) {
+			this.syncState.addHint(oldRel, newRel);
 			this.scheduleStateSave();
 			this.onLocalChange(file.path);
 		}
+	}
+
+	/** Validate and set the sync folder (from the settings tab). Returns an error message or null. */
+	async setSyncRoot(input: string): Promise<string | null> {
+		const norm = normalizeRoot(input);
+		if (norm === null) return `"${input}" is not a valid folder path (no "..", no hidden folders).`;
+		let root = norm;
+		if (root !== "") {
+			const match = this.app.vault
+				.getAllLoadedFiles()
+				.find((f) => f instanceof TFolder && f.path.toLowerCase() === root.toLowerCase());
+			if (!match) return `Folder "${root}" does not exist in this vault.`;
+			root = match.path; // exact casing
+		}
+		if (root === this.settings.syncRoot) return null;
+		if (this.scheduler.busy) return "A sync is running; try again when it has finished.";
+		this.settings.syncRoot = root;
+		await this.saveSettings();
+		return null;
 	}
 
 	// ==================================================================== sync
@@ -193,7 +250,10 @@ export default class BookStackSyncPlugin extends Plugin {
 						? "API token is not configured"
 						: s.syncTargets.length === 0
 							? "no shelves selected"
-							: null));
+							: s.syncRoot !== "" && !this.isFolder(s.syncRoot)
+								? // never sync against a missing folder: every note would look deleted
+									`sync folder "${s.syncRoot}" not found — nothing was synced`
+								: null));
 		if (problem) {
 			this.setStatus("off", problem);
 			if (interactive) new Notice(`BookStack Sync: ${problem} (see plugin settings).`);
@@ -208,7 +268,7 @@ export default class BookStackSyncPlugin extends Plugin {
 
 		const report = await runSync({
 			api: this.makeClient(),
-			vault: new ObsidianVault(this.app, this.selfOps),
+			vault: new RootedVault(new ObsidianVault(this.app, this.selfOps), s.syncRoot),
 			state: this.syncState,
 			targets: s.syncTargets,
 			direction,
@@ -321,7 +381,7 @@ export default class BookStackSyncPlugin extends Plugin {
 
 	/** Open the permissions dialog for a synced note/folder. Returns the dialog (null if not possible). */
 	async openPermissions(path: string): Promise<PermissionsModal | null> {
-		const entry = this.syncState.getByPath(path);
+		const entry = this.syncState.getByPath(this.rel(path));
 		if (!entry) {
 			new Notice("BookStack: this item is not synced with BookStack yet — run Sync now first.");
 			return null;

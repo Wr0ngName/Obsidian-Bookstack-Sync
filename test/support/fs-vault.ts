@@ -78,11 +78,8 @@ export class FsVault implements VaultAdapter {
 			if (!(await this.stat(p))) return p;
 		}
 	}
-	async linkText(path: string, _fromPath: string): Promise<string> {
-		const name = path.split("/").pop()!;
-		const files = (await this.tree()).filter((f) => !f.endsWith("/"));
-		const same = files.filter((f) => f.split("/").pop()!.toLowerCase() === name.toLowerCase());
-		return same.length <= 1 ? name : path;
+	async fullLinkPath(path: string): Promise<string> {
+		return path;
 	}
 	async resolveLink(linkpath: string, fromPath: string): Promise<string | null> {
 		const files = (await this.tree()).filter((f) => !f.endsWith("/"));

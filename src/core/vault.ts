@@ -8,8 +8,8 @@ export interface VaultEntry {
 }
 
 export interface VaultAdapter {
-	/** All entries under the top-level folder `root`, including `root` itself. Empty if it does not exist. */
-	list(root: string): Promise<VaultEntry[]>;
+	/** All entries under folder `top` (recursively), including `top` itself. Empty if it does not exist. */
+	list(top: string): Promise<VaultEntry[]>;
 	stat(path: string): Promise<VaultEntry | null>;
 	read(path: string): Promise<string>;
 	/** Overwrite an existing file. */
@@ -27,8 +27,8 @@ export interface VaultAdapter {
 	createBinary(path: string, data: Uint8Array): Promise<void>;
 	/** Free path for a new attachment of note `notePath`, honouring the vault's attachment settings. */
 	attachmentPath(filename: string, notePath: string): Promise<string>;
-	/** Shortest link text that resolves to `path` from note `fromPath`. */
-	linkText(path: string, fromPath: string): Promise<string>;
+	/** Unambiguous link text for `path`: its full vault path (used for files downloaded from BookStack). */
+	fullLinkPath(path: string): Promise<string>;
 	/** Resolve a link target written in note `fromPath` the way Obsidian does; null if unresolved. */
 	resolveLink(linkpath: string, fromPath: string): Promise<string | null>;
 }
@@ -49,9 +49,12 @@ export function resolveLinkAmong(linkpath: string, fromPath: string, files: stri
 	const lower = new Map(files.map((f) => [f.toLowerCase(), f]));
 	const tryPath = (p: string): string | null => (set.has(p) ? p : (lower.get(p.toLowerCase()) ?? null));
 	if (linkpath.startsWith("./") || linkpath.startsWith("../")) return tryPath(norm(`${dir}/${linkpath}`));
+	// a bare file name prefers the note's own folder; a path prefers the vault-absolute match
+	const bare = !norm(linkpath).includes("/");
+	const rel = tryPath(norm(`${dir}/${linkpath}`));
+	if (bare && rel) return rel;
 	const exact = tryPath(norm(linkpath));
 	if (exact) return exact;
-	const rel = tryPath(norm(`${dir}/${linkpath}`));
 	if (rel) return rel;
 	const suffix = "/" + norm(linkpath).toLowerCase();
 	const matches = files.filter((f) => ("/" + f.toLowerCase()).endsWith(suffix));

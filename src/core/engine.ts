@@ -969,12 +969,20 @@ export class SyncEngine {
 		for (const a of e.assets ?? []) {
 			if (isMarker(a)) continue;
 			const st = await this.vault.stat(a.path);
-			if (!st || st.mtime !== a.mtime) return true;
+			if (!st) return true;
+			if (st.mtime === a.mtime) continue;
+			// touched/copied but identical (e.g. the vault was copied elsewhere): not a change
+			if (a.id !== 0 && hashBytes(await this.vault.readBinary(a.path)) === a.hash) {
+				a.mtime = st.mtime;
+				this.state.dirty = true;
+				continue;
+			}
+			return true;
 		}
 		if (text !== undefined) {
 			const known = new Set((e.assets ?? []).map((a) => a.path));
 			for (const ref of findAssetRefs(parseNote(text).body)) {
-				const p = await this.vault.resolveLink(ref.linkpath, e.path);
+				const p = await this.resolveRef(e, ref);
 				if (p && !known.has(p)) return true;
 			}
 		}
@@ -993,20 +1001,20 @@ export class SyncEngine {
 		const replacements = new Map<string, string>();
 		for (const ref of refs) {
 			if (replacements.has(ref.token)) continue;
-			const path = await this.vault.resolveLink(ref.linkpath, e.path);
+			const path = await this.resolveRef(e, ref);
 			if (!path) continue;
 			let rec = kept.get(path);
 			if (!rec) {
 				try {
 					rec =
 						previous.find((a) => a.path === path) ?? (await this.movedAsset(previous, kept, path)) ?? undefined;
-					rec = await this.ensureAsset(e, rec, path, ref.token);
+					rec = await this.ensureAsset(e, rec, path, ref.token, ref.linkpath);
 				} catch (err) {
 					if (err instanceof BookStackError && err.fatal) throw err;
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
 					const st = await this.vault.stat(path);
 					// remember the failure so it is retried only when the file changes
-					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, mtime: st?.mtime, hash: "failed" };
+					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, link: ref.linkpath, mtime: st?.mtime, hash: "failed" };
 				}
 				kept.set(path, rec);
 			}
@@ -1057,7 +1065,7 @@ export class SyncEngine {
 			known.add(ref.url);
 			const shared = await this.sharedAsset(ref.url);
 			if (shared) {
-				records.push({ ...shared, token: await this.localToken(shared.kind, shared.path, notePath) });
+				records.push({ ...shared, ...(await this.localToken(shared.kind, shared.path)) });
 				continue;
 			}
 			try {
@@ -1086,9 +1094,23 @@ export class SyncEngine {
 		return undefined;
 	}
 
-	private async localToken(kind: "image" | "file", path: string, notePath: string): Promise<string> {
-		const link = await this.vault.linkText(path, notePath);
-		return kind === "image" ? `![[${link}]]` : `[[${link}]]`;
+	/**
+	 * The file an embed refers to. Once synced, an embed stays pinned to the file recorded for
+	 * it while that file exists, so a same-named file added elsewhere in the vault can never
+	 * take its place (and get uploaded instead). Otherwise resolve like Obsidian does.
+	 */
+	private async resolveRef(e: Entry, ref: { token: string; linkpath: string }): Promise<string | null> {
+		const pinned = (e.assets ?? []).find(
+			(a) => !isMarker(a) && (a.token === ref.token || (a.link !== undefined && a.link === ref.linkpath)),
+		);
+		if (pinned && (await this.vault.stat(pinned.path))?.kind === "file") return pinned.path;
+		return this.vault.resolveLink(ref.linkpath, e.path);
+	}
+
+	/** Links written for downloaded files use the full vault path: unambiguous from the start. */
+	private async localToken(kind: "image" | "file", path: string): Promise<{ token: string; link: string }> {
+		const link = await this.vault.fullLinkPath(path);
+		return { token: kind === "image" ? `![[${link}]]` : `[[${link}]]`, link };
 	}
 
 	private async download(pageId: number, notePath: string, ref: RemoteAssetRef, limit: number): Promise<AssetRecord> {
@@ -1117,8 +1139,7 @@ export class SyncEngine {
 			);
 			return this.marker(ref);
 		}
-		const dot = name.lastIndexOf(".");
-		const safe = dot > 0 ? sanitizeName(name.slice(0, dot)) + name.slice(dot).replace(/[\\/*"<>:|?]/g, "_") : sanitizeName(name);
+		const safe = wikilinkSafeFileName(name);
 		const path = await this.vault.attachmentPath(safe, notePath);
 		await this.vault.createBinary(path, data);
 		const st = await this.vault.stat(path);
@@ -1128,7 +1149,7 @@ export class SyncEngine {
 			kind: ref.kind,
 			id,
 			url: ref.url,
-			token: await this.localToken(ref.kind, path, notePath),
+			...(await this.localToken(ref.kind, path)),
 			mtime: st?.mtime,
 			hash: hashBytes(data),
 			owned: false,
@@ -1157,12 +1178,18 @@ export class SyncEngine {
 		return { ...match, path, mtime: st?.mtime };
 	}
 
-	private async ensureAsset(e: Entry, rec: AssetRecord | undefined, path: string, token: string): Promise<AssetRecord> {
+	private async ensureAsset(
+		e: Entry,
+		rec: AssetRecord | undefined,
+		path: string,
+		token: string,
+		link: string,
+	): Promise<AssetRecord> {
 		const st = await this.vault.stat(path);
-		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return rec;
+		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return { ...rec, link: rec.link ?? link };
 		const data = await this.vault.readBinary(path);
 		const hash = hashBytes(data);
-		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime };
+		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime, link: rec.link ?? link };
 		const kind = assetKind(path);
 		const name = path.split("/").pop() ?? path;
 		let res: { id: number; url: string } | undefined;
@@ -1175,7 +1202,17 @@ export class SyncEngine {
 		}
 		res ??= kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
 		this.log.info(`uploaded ${kind} ${path} for ${e.path}`);
-		return { path, kind, id: res.id, url: res.url, token: rec?.token ?? token, mtime: st?.mtime, hash, owned: rec ? rec.owned : true };
+		return {
+			path,
+			kind,
+			id: res.id,
+			url: res.url,
+			token: rec?.token ?? token,
+			link: rec?.link ?? link,
+			mtime: st?.mtime,
+			hash,
+			owned: rec ? rec.owned : true,
+		};
 	}
 
 	/**
@@ -1499,6 +1536,17 @@ export class SyncEngine {
 	private linkNew(type: ItemType, id: number, name: string, path: string, parent: string | undefined): Entry {
 		return this.state.add({ type, id, path, syncedPath: path, name, parent });
 	}
+}
+
+/**
+ * File name for a downloaded file that is safe both on disk and inside a [[wikilink]]
+ * (`#`, `^`, `[`, `]`, `|` have special meaning in links).
+ */
+export function wikilinkSafeFileName(name: string): string {
+	const dot = name.lastIndexOf(".");
+	const stem = dot > 0 ? name.slice(0, dot) : name;
+	const ext = dot > 0 ? name.slice(dot).replace(/[^A-Za-z0-9.]/g, "") : "";
+	return sanitizeName(stem.replace(/[#^[\]|]/g, "_")) + ext;
 }
 
 export async function runSync(opts: EngineOptions): Promise<SyncReport> {

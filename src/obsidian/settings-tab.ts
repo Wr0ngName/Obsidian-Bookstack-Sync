@@ -135,17 +135,41 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 		);
 
 		// --------------------------------------------------------- targets
+		const rootLabel = s.syncRoot === "" ? "the vault root" : `"${s.syncRoot}"`;
 		new Setting(containerEl)
 			.setName("Synced shelves")
 			.setDesc(
-				"Top-level vault folders mirrored as BookStack shelves (same name). Layout: Shelf/Book/Note.md and Shelf/Book/Chapter/Note.md.",
+				`Folders in ${rootLabel} mirrored as BookStack shelves (same name). Layout: Shelf/Book/Note.md and Shelf/Book/Chapter/Note.md.`,
 			)
 			.setHeading();
 
-		const local = this.app.vault
-			.getRoot()
-			.children.filter((c): c is TFolder => c instanceof TFolder && !c.name.startsWith("."))
-			.map((f) => f.name);
+		new Setting(containerEl)
+			.setName("Sync folder")
+			.setDesc(
+				"Vault folder that contains your shelves (empty = vault root). Nothing outside it is ever synced, renamed or deleted. Renaming or moving this folder in Obsidian updates this setting automatically.",
+			)
+			.addText((t) => {
+				t.setPlaceholder("(vault root)").setValue(s.syncRoot);
+				// apply on Enter / leaving the field, never on each keystroke
+				t.inputEl.addEventListener("change", async () => {
+					const err = await this.plugin.setSyncRoot(t.inputEl.value);
+					if (err) {
+						new Notice(`BookStack Sync: ${err}`, 8000);
+						t.setValue(this.plugin.settings.syncRoot);
+					} else {
+						this.display();
+					}
+				});
+			});
+
+		const rootFolder = s.syncRoot === "" ? this.app.vault.getRoot() : this.app.vault.getAbstractFileByPath(s.syncRoot);
+		const local =
+			rootFolder instanceof TFolder
+				? rootFolder.children.filter((c): c is TFolder => c instanceof TFolder && !c.name.startsWith(".")).map((f) => f.name)
+				: [];
+		if (!(rootFolder instanceof TFolder)) {
+			containerEl.createEl("p", { text: `Sync folder "${s.syncRoot}" does not exist — syncing is paused.`, cls: "mod-warning" });
+		}
 		const names = Array.from(new Set([...local, ...(this.remoteShelves ?? []), ...s.syncTargets])).sort((a, b) =>
 			a.localeCompare(b),
 		);

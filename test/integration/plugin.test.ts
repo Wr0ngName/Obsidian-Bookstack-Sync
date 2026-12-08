@@ -213,7 +213,7 @@ describe("plugin end-to-end", () => {
 		await api.updatePage(page.id, { markdown: `![shot](${img.url})` });
 		await start(settings());
 		await within(plugin.syncNow());
-		expect(app.vault.text("Shelf/Book A/Pictured.md")).toBe("![[shot.png]]\n");
+		expect(app.vault.text("Shelf/Book A/Pictured.md")).toBe("![[_attachments/shot.png]]\n");
 		const f = app.vault.getAbstractFileByPath("_attachments/shot.png") as TFile;
 		expect(f).toBeTruthy();
 		expect(Buffer.from(f.bytes!).equals(png)).toBe(true);

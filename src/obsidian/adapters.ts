@@ -194,9 +194,8 @@ export class ObsidianVault implements VaultAdapter {
 		return normalizePath(await this.app.fileManager.getAvailablePathForAttachment(filename, notePath));
 	}
 
-	async linkText(path: string, fromPath: string): Promise<string> {
-		const f = this.get(path);
-		return f instanceof TFile ? this.app.metadataCache.fileToLinktext(f, fromPath, true) : path;
+	async fullLinkPath(path: string): Promise<string> {
+		return normalizePath(path);
 	}
 
 	async resolveLink(linkpath: string, fromPath: string): Promise<string | null> {

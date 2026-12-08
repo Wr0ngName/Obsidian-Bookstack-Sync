@@ -1,0 +1,210 @@
+/**
+ * Sync folder: the shelves live in a vault sub-folder; nothing outside it is touched.
+ */
+import { cp, mkdtemp, readFile, rm } from "fs/promises";
+import { tmpdir } from "os";
+import * as nodePath from "path";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { changes, Ctx, makeClient, makeCtx, seedRemote, waitForBookStack, wipeBookStack } from "../support/harness";
+
+const PNG1 = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+	"base64",
+);
+const PNG2 = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGP4z8DwnwEIGBgAJ/oD/a2lzZ8AAAAASUVORK5CYII=",
+	"base64",
+);
+
+const ctxs: Ctx[] = [];
+async function newCtx(targets: string[], opts: { root?: string; dir?: string } = {}) {
+	const c = await makeCtx(targets, opts);
+	ctxs.push(c);
+	return c;
+}
+
+beforeAll(async () => {
+	await waitForBookStack();
+});
+beforeEach(async () => {
+	await wipeBookStack(makeClient());
+});
+afterEach(async () => {
+	for (const c of ctxs.splice(0)) await c.cleanup();
+});
+
+async function snapshot(ctx: Ctx, paths: string[]) {
+	const out: Record<string, string> = {};
+	for (const p of paths) out[p] = (await readFile(nodePath.join(ctx.vault.root, ...p.split("/")))).toString("base64");
+	return out;
+}
+
+async function gallery(ctx: Ctx, pageId: number) {
+	return (await ctx.api.request<{ data: { id: number; url: string }[] }>("GET", `image-gallery?filter[uploaded_to]=${pageId}`)).data;
+}
+
+describe("sync folder", () => {
+	it("pulls and pushes inside the sync folder only, never touching same-named folders outside it", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "Notes/BookStack" });
+		await seedRemote(ctx.api, "Shelf");
+		// unrelated content: a vault-root "Shelf" with the same layout, notes elsewhere
+		await ctx.vault.put("Shelf/Book A/Intro.md", "my private note, not the BookStack one");
+		await ctx.vault.put("Shelf/Book A/Extra.md", "never push me");
+		await ctx.vault.put("Notes/Diary.md", "dear diary");
+		const outside = ["Shelf/Book A/Intro.md", "Shelf/Book A/Extra.md", "Notes/Diary.md"];
+		const before = await snapshot(ctx, outside);
+
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.warnings).toEqual([]);
+		expect(await ctx.vault.read("Notes/BookStack/Shelf/Book A/Intro.md")).toBe(
+			"# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n",
+		);
+		expect(await snapshot(ctx, outside)).toEqual(before);
+		expect((await ctx.api.listPages()).map((p) => p.name).sort()).toEqual(["Details", "Intro"]);
+
+		await ctx.vault.put("Notes/BookStack/Shelf/Book A/New.md", "pushed from the sync folder");
+		const r2 = await ctx.sync();
+		expect(r2.createdRemote).toBe(1);
+		expect((await ctx.api.listPages()).map((p) => p.name).sort()).toEqual(["Details", "Intro", "New"]);
+		expect(await snapshot(ctx, outside)).toEqual(before);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("a note moved out of the sync folder is left alone (not deleted anywhere); moved back it resumes", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		await ctx.vault.rename("BookStack/Shelf/Book A/Intro.md", "Elsewhere.md");
+		ctx.hint("Shelf/Book A/Intro.md", "/Elsewhere.md"); // what the plugin records for a move out
+		let r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.deletedRemote + r.deletedLocal + r.createdLocal).toBe(0);
+		expect((await ctx.api.getPage(seed.p1.id)).name).toBe("Intro");
+		expect(await ctx.vault.exists("Elsewhere.md")).toBe(true);
+
+		await ctx.vault.rename("Elsewhere.md", "BookStack/Shelf/Book A/Intro.md");
+		ctx.hint("/Elsewhere.md", "Shelf/Book A/Intro.md");
+		r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(changes(r)).toBe(0);
+		expect(ctx.state().getByPath("Shelf/Book A/Intro.md")?.id).toBe(seed.p1.id);
+	});
+
+	it("downloads into an attachment folder outside the sync folder, with full-path links, stably", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		ctx.vault.attachmentFolder = "_attachments"; // vault-level, outside the sync folder
+		const { book } = await seedRemote(ctx.api, "Shelf");
+		const page = await ctx.api.createPage({ book_id: book.id }, "Pictured", "x", []);
+		const img = await ctx.api.uploadImage(page.id, "plan #2 [v1].png", new Uint8Array(PNG1));
+		await ctx.api.updatePage(page.id, { markdown: `Plan:\n\n![plan](${img.url})` });
+
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.downloaded).toBe(1);
+		expect(await ctx.vault.read("BookStack/Shelf/Book A/Pictured.md")).toBe("Plan:\n\n![[_attachments/plan _2 _v1_.png]]\n");
+		expect(Buffer.from(await ctx.vault.readBinary("_attachments/plan _2 _v1_.png")).equals(PNG1)).toBe(true);
+		expect(changes(await ctx.sync())).toBe(0);
+
+		// edited outside the sync folder → replaced in place in BookStack
+		await ctx.vault.put("_attachments/plan _2 _v1_.png", PNG2);
+		const r2 = await ctx.sync();
+		expect(r2.errors).toEqual([]);
+		expect(Buffer.from(await ctx.api.downloadImage(img.id)).equals(PNG2)).toBe(true);
+		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(`Plan:\n\n![plan _2 _v1_.png](${img.url})`);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+});
+
+describe("embeds are pinned to the file they were synced with", () => {
+	it("a same-named file added elsewhere (even one Obsidian would now prefer) is never uploaded instead", async () => {
+		const ctx = await newCtx(["Shelf"]);
+		await ctx.vault.put("Shelf/Book/pics/radar.png", PNG1);
+		await ctx.vault.put("Shelf/Book/Radar.md", "![[radar.png]]\n");
+		await ctx.sync();
+		const page = (await ctx.api.listPages())[0];
+		const [img] = await gallery(ctx, page.id);
+
+		// decoy in the note's own folder: plain resolution would now pick it
+		await ctx.vault.put("Shelf/Book/radar.png", PNG2);
+		await ctx.vault.put("Shelf/Book/Radar.md", "![[radar.png]]\n\nedited text\n");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.pushed).toBe(1);
+		const after = await gallery(ctx, page.id);
+		expect(after.map((i) => i.id)).toEqual([img.id]);
+		expect(Buffer.from(await ctx.api.downloadImage(img.id)).equals(PNG1)).toBe(true);
+		expect(changes(await ctx.sync())).toBe(0);
+
+		// the pinned file is edited → that one (not the decoy) replaces the BookStack image
+		await ctx.vault.put("Shelf/Book/pics/radar.png", Buffer.concat([PNG1, Buffer.from([0])]));
+		await ctx.sync();
+		expect((await ctx.api.downloadImage(img.id)).length).toBe(PNG1.length + 1);
+
+		// the pinned file is deleted → the link now really means the other file
+		await ctx.vault.rm("Shelf/Book/pics/radar.png");
+		await ctx.sync();
+		const imgs = await gallery(ctx, page.id);
+		expect(imgs).toHaveLength(1);
+		expect(Buffer.from(await ctx.api.downloadImage(imgs[0].id)).equals(PNG2)).toBe(true);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+});
+
+describe("moving a dedicated vault into a sub-folder of another vault", () => {
+	for (const preserveTimestamps of [true, false]) {
+		it(`re-links everything with no transfer at all (${preserveTimestamps ? "moved" : "copied, new timestamps"})`, async () => {
+			// --- the dedicated vault, synced at its root (like today)
+			const a = await newCtx(["Shelf"]);
+			const seed = await seedRemote(a.api, "Shelf");
+			await a.vault.put("mmwave_radar.png", PNG1); // root image, uploaded
+			await a.vault.put("Shelf/Book A/Radar.md", "Wiring:\n\n![[mmwave_radar.png]]\n");
+			const withImg = await a.api.createPage({ book_id: seed.book.id }, "From BookStack", "x", []);
+			const remoteImg = await a.api.uploadImage(withImg.id, "shot.png", new Uint8Array(PNG2));
+			await a.api.updatePage(withImg.id, { markdown: `![shot](${remoteImg.url})` });
+			let r = await a.sync();
+			expect(r.errors).toEqual([]);
+			expect(changes(await a.sync())).toBe(0);
+			const pagesBefore = JSON.stringify(await a.api.listPages());
+			const radarPage = (await a.api.listPages()).find((p) => p.name === "Radar")!;
+			const galleryBefore = await gallery(a, radarPage.id);
+			expect(galleryBefore).toHaveLength(1);
+
+			// --- the main vault, with unrelated content and traps
+			const bDir = await mkdtemp(nodePath.join(tmpdir(), "bsync-main-"));
+			const b = await newCtx(["Shelf"], { root: "BookStack", dir: bDir });
+			await b.vault.put("Shelf/Book A/Intro.md", "main vault's own note with a shelf-like path");
+			await b.vault.put("mmwave_radar.png", Buffer.from("a different picture, same name, vault root"));
+			await b.vault.put("Journal/today.md", "unrelated");
+			const outside = ["Shelf/Book A/Intro.md", "mmwave_radar.png", "Journal/today.md"];
+			const outsideBefore = await snapshot(b, outside);
+
+			// move the dedicated vault's content (not its .trash/.obsidian) into BookStack/
+			await cp(a.vault.root, nodePath.join(bDir, "BookStack"), {
+				recursive: true,
+				preserveTimestamps,
+				filter: (src) => !nodePath.basename(src).startsWith("."),
+			});
+			b.saved = a.saved; // the plugin folder (settings + sync database) was copied over
+
+			r = await b.sync();
+			expect(r.errors).toEqual([]);
+			expect(r.warnings).toEqual([]);
+			expect(changes(r)).toBe(0);
+			expect(r.conflicts).toBe(0);
+			expect(JSON.stringify(await b.api.listPages())).toBe(pagesBefore);
+			expect((await gallery(b, radarPage.id)).map((i) => i.id)).toEqual(galleryBefore.map((i) => i.id));
+			expect(await snapshot(b, outside)).toEqual(outsideBefore);
+			expect(changes(await b.sync())).toBe(0);
+
+			// and it keeps working: an edit inside the sync folder is pushed with the right picture
+			await b.vault.put("BookStack/Shelf/Book A/Radar.md", "Wiring (edited):\n\n![[mmwave_radar.png]]\n");
+			r = await b.sync();
+			expect(r.pushed).toBe(1);
+			expect((await gallery(b, radarPage.id)).map((i) => i.id)).toEqual(galleryBefore.map((i) => i.id));
+			expect(Buffer.from(await b.api.downloadImage(galleryBefore[0].id)).equals(PNG1)).toBe(true);
+			expect(await snapshot(b, outside)).toEqual(outsideBefore);
+			await rm(bDir, { recursive: true, force: true }).catch(() => undefined);
+		});
+	}
+});

@@ -31,6 +31,8 @@ export interface AssetRecord {
 	url: string;
 	/** Local syntax used when converting remote → local. */
 	token: string;
+	/** Link target as written in the note (pins the embed to `path`). */
+	link?: string;
 	mtime?: number;
 	hash: string;
 	/**

@@ -4,6 +4,7 @@ import * as nodePath from "path";
 import { BookStackClient } from "../../src/core/bookstack-api";
 import { Conflict, Direction, PlannedDeletion, Resolution, runSync, SyncReport } from "../../src/core/engine";
 import { createFetchTransport } from "../../src/core/http";
+import { RootedVault } from "../../src/core/rooted-vault";
 import { loadState, StateStore } from "../../src/core/state";
 import { FsVault } from "./fs-vault";
 
@@ -59,6 +60,8 @@ export interface Ctx {
 	guard: number;
 	ignore: string[];
 	maxDownloadBytes?: number;
+	/** Sync folder ("" = vault root). Test code uses real vault paths via `vault`. */
+	root: string;
 	renamedTargets: [string, string][];
 	/** Record a vault rename, like the plugin's 'rename' event handler does. */
 	hint(from: string, to: string): void;
@@ -67,8 +70,8 @@ export interface Ctx {
 	cleanup(): Promise<void>;
 }
 
-export async function makeCtx(targets: string[]): Promise<Ctx> {
-	const dir = await mkdtemp(nodePath.join(tmpdir(), "bsync-vault-"));
+export async function makeCtx(targets: string[], opts: { root?: string; dir?: string } = {}): Promise<Ctx> {
+	const dir = opts.dir ?? (await mkdtemp(nodePath.join(tmpdir(), "bsync-vault-")));
 	const pendingHints: { from: string; to: string }[] = [];
 	const ctx: Ctx = {
 		api: makeClient(),
@@ -81,6 +84,7 @@ export async function makeCtx(targets: string[]): Promise<Ctx> {
 		confirm: true,
 		guard: 50,
 		ignore: ["*.excalidraw.md"],
+		root: opts.root ?? "",
 		renamedTargets: [],
 		hint(from, to) {
 			pendingHints.push({ from, to });
@@ -95,7 +99,7 @@ export async function makeCtx(targets: string[]): Promise<Ctx> {
 			for (const h of pendingHints.splice(0)) state.addHint(h.from, h.to);
 			const report = await runSync({
 				api: ctx.api,
-				vault: ctx.vault,
+				vault: new RootedVault(ctx.vault, ctx.root),
 				state,
 				targets: ctx.targets,
 				direction,

@@ -49,7 +49,7 @@ describe("downloading BookStack images and attachments", () => {
 		expect(r.errors).toEqual([]);
 		expect(r.downloaded).toBe(2);
 		expect(await ctx.vault.read("Shelf/Book/Radar.md")).toBe(
-			"Intro\n\n![[wiring diagram.png]]\n\nSee [[datasheet.pdf]] and [a site](https://example.com/x.pdf).\n",
+			"Intro\n\n![[_attachments/wiring diagram.png]]\n\nSee [[_attachments/datasheet.pdf]] and [a site](https://example.com/x.pdf).\n",
 		);
 		expect(Buffer.from(await ctx.vault.readBinary("_attachments/wiring diagram.png")).equals(PNG1)).toBe(true);
 		expect(await ctx.vault.read("_attachments/datasheet.pdf")).toBe("%PDF-1.4 fake");
@@ -88,7 +88,7 @@ describe("downloading BookStack images and attachments", () => {
 		expect(r.errors).toEqual([]);
 		const files = (await ctx.vault.tree()).filter((p) => p.startsWith("_attachments/") && p.endsWith(".png"));
 		expect(files).toEqual(["_attachments/wiring diagram.png"]);
-		expect(await ctx.vault.read("Shelf/Book/B.md")).toBe("Reuse: ![[wiring diagram.png]]\n");
+		expect(await ctx.vault.read("Shelf/Book/B.md")).toBe("Reuse: ![[_attachments/wiring diagram.png]]\n");
 		expect(b.id).toBeGreaterThan(0);
 		expect(changes(await ctx.sync())).toBe(0);
 	});
@@ -124,7 +124,7 @@ describe("downloading BookStack images and attachments", () => {
 		const r = await ctx.sync();
 		expect(r.errors).toEqual([]);
 		expect(r.downloaded).toBe(1);
-		expect(await ctx.vault.read("Shelf/Book/Visual.md")).toMatch(/!\[\[photo\.png\]\]/);
+		expect(await ctx.vault.read("Shelf/Book/Visual.md")).toMatch(/!\[\[_attachments\/photo\.png\]\]/);
 		expect(changes(await ctx.sync())).toBe(0);
 	});
 });
