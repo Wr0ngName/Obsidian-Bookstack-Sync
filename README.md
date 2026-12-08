@@ -50,6 +50,7 @@ stable versions (`X.Y.Z`) and release candidates (`X.Y.Z-rc.N`, test builds — 
 - Paths are tracked relative to this folder, so renaming or moving it (or a folder containing it) in Obsidian is followed automatically, without any re-sync.
 - If the folder is missing (renamed outside Obsidian, not created yet), syncing pauses with a message instead of treating every note as deleted.
 - Images and attachments may live anywhere in the vault, inside or outside the sync folder.
+- **Moving a note or folder out** of the synced shelves (out of the sync folder, or into a shelf folder that is not selected) removes it from BookStack, like deleting it — the local copy you moved is kept as is. Same safety rules as deletions; if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page. Deselecting a shelf or changing the sync folder setting never deletes anything.
 
 **Moving a dedicated BookStack vault into another vault** (no re-upload, no duplicates):
 

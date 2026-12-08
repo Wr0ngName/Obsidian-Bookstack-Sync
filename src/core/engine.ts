@@ -677,7 +677,14 @@ export class SyncEngine {
 
 	private async reconcileEntry(e: Entry): Promise<void> {
 		if (!this.state.get(keyOf(e.type, e.id))) return; // removed while processing a parent
-		if (!this.inTargets(e.path)) return; // outside synced folders: left untouched
+		if (!this.inTargets(e.path)) {
+			// Moved out of the synced shelves (the move was reported, so the last synced path is
+			// still inside them): it leaves BookStack too, exactly like a local deletion. The local
+			// copy, wherever it went, is never touched. A deselected shelf or a changed sync folder
+			// leave paths as they were, so those never get here.
+			if (this.inTargets(e.syncedPath) && !this.isBlocked(e.path)) await this.movedOut(e);
+			return;
+		}
 		if (this.isBlocked(e.path)) return;
 
 		const key = keyOf(e.type, e.id);
@@ -714,6 +721,17 @@ export class SyncEngine {
 				if (e.type === "page") await this.reconcileContent(e, r);
 			}
 		});
+	}
+
+	private async movedOut(e: Entry): Promise<void> {
+		const key = keyOf(e.type, e.id);
+		const r = this.remote.get(key);
+		if (!r) {
+			// already gone in BookStack (or no longer in a synced shelf there): just unlink
+			if (!this.remoteAll.has(key)) this.forgetTree(e);
+			return;
+		}
+		await this.guarded(e.path, () => this.localGone(e, r, "moved out of the synced folders"));
 	}
 
 	private forgetTree(e: Entry): void {
@@ -803,8 +821,8 @@ export class SyncEngine {
 		return false;
 	}
 
-	/** Linked item exists in BookStack but is gone locally. */
-	private async localGone(e: Entry, r: RemoteNode): Promise<void> {
+	/** Linked item exists in BookStack but is gone locally (deleted, or moved out of the synced folders). */
+	private async localGone(e: Entry, r: RemoteNode, how = "deleted locally"): Promise<void> {
 		if (!this.canPush) {
 			this.forgetTree(e); // pull mirror: re-download
 			return;
@@ -819,7 +837,7 @@ export class SyncEngine {
 		}
 		if (this.opts.direction === "both" && this.remoteSubtreeDirty(e, r)) {
 			this.forgetTree(e);
-			this.report.warnings.push(`${e.path}: deleted locally but changed in BookStack — restoring from BookStack`);
+			this.report.warnings.push(`${e.path}: ${how} but changed in BookStack — restoring it from BookStack`);
 			return;
 		}
 		// Deleting a shelf in BookStack does not delete its books: delete them explicitly —

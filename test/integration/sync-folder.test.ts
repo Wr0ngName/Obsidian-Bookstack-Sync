@@ -73,7 +73,7 @@ describe("sync folder", () => {
 		expect(changes(await ctx.sync())).toBe(0);
 	});
 
-	it("a note moved out of the sync folder is left alone (not deleted anywhere); moved back it resumes", async () => {
+	it("a note moved out of the sync folder leaves BookStack (local copy untouched); moved back it is a new page", async () => {
 		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
 		const seed = await seedRemote(ctx.api, "Shelf");
 		await ctx.sync();
@@ -81,16 +81,85 @@ describe("sync folder", () => {
 		ctx.hint("Shelf/Book A/Intro.md", "/Elsewhere.md"); // what the plugin records for a move out
 		let r = await ctx.sync();
 		expect(r.errors).toEqual([]);
-		expect(r.deletedRemote + r.deletedLocal + r.createdLocal).toBe(0);
-		expect((await ctx.api.getPage(seed.p1.id)).name).toBe("Intro");
-		expect(await ctx.vault.exists("Elsewhere.md")).toBe(true);
+		expect(r.deletedRemote).toBe(1);
+		expect(r.deletedLocal + r.createdLocal + r.createdRemote).toBe(0);
+		expect((await ctx.api.listPages()).map((p) => p.id)).toEqual([seed.p2.id]);
+		expect(await ctx.vault.read("Elsewhere.md")).toBe("# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n");
+		expect(ctx.state().get(`page:${seed.p1.id}`)).toBeUndefined();
+		expect(changes(await ctx.sync())).toBe(0);
 
 		await ctx.vault.rename("Elsewhere.md", "BookStack/Shelf/Book A/Intro.md");
 		ctx.hint("/Elsewhere.md", "Shelf/Book A/Intro.md");
 		r = await ctx.sync();
 		expect(r.errors).toEqual([]);
-		expect(changes(r)).toBe(0);
-		expect(ctx.state().getByPath("Shelf/Book A/Intro.md")?.id).toBe(seed.p1.id);
+		expect(r.createdRemote).toBe(1);
+		expect((await ctx.api.listPages()).map((p) => p.name).sort()).toEqual(["Details", "Intro"]);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("moving out to an unselected shelf folder inside the sync folder also leaves BookStack", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		await ctx.vault.mkdir("BookStack/Private/Book A");
+		await ctx.vault.rename("BookStack/Shelf/Book A/Intro.md", "BookStack/Private/Book A/Intro.md");
+		ctx.hint("Shelf/Book A/Intro.md", "Private/Book A/Intro.md");
+		const r = await ctx.sync();
+		expect(r.deletedRemote).toBe(1);
+		expect((await ctx.api.listPages()).map((p) => p.id)).toEqual([seed.p2.id]);
+		expect(await ctx.vault.exists("BookStack/Private/Book A/Intro.md")).toBe(true);
+	});
+
+	it("a note moved out but edited in BookStack meanwhile is restored, not deleted", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		await ctx.api.updatePage(seed.p1.id, { markdown: "edited in BookStack meanwhile" });
+		await ctx.vault.rename("BookStack/Shelf/Book A/Intro.md", "Elsewhere.md");
+		ctx.hint("Shelf/Book A/Intro.md", "/Elsewhere.md");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.deletedRemote).toBe(0);
+		expect(r.warnings.join("\n")).toMatch(/moved out of the synced folders but changed in BookStack — restoring it/);
+		expect(await ctx.vault.read("BookStack/Shelf/Book A/Intro.md")).toBe(
+			"edited in BookStack meanwhile\n\nTags: #topic/getting_started\n",
+		);
+		expect(await ctx.vault.read("Elsewhere.md")).toMatch(/Hello/); // the moved copy is untouched
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("moving many items out (or a whole shelf) needs confirmation; pull-only mode never deletes", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		ctx.guard = 1;
+		ctx.confirm = false;
+		await ctx.vault.rename("BookStack/Shelf/Book A", "Archive Book A");
+		ctx.hint("Shelf/Book A", "/Archive Book A");
+		let r = await ctx.sync();
+		expect(ctx.deletionPrompts).toHaveLength(1);
+		expect(ctx.deletionPrompts[0].total).toBe(4);
+		expect(r.deletedRemote).toBe(0);
+		expect((await ctx.api.listPages()).length).toBe(2);
+
+		r = await ctx.sync("pull");
+		expect(r.deletedRemote).toBe(0);
+		expect(await ctx.vault.exists("BookStack/Shelf/Book A/Intro.md")).toBe(true); // mirrored back
+		expect(await ctx.vault.exists("Archive Book A/Intro.md")).toBe(true);
+		expect((await ctx.api.listBooks()).map((b) => b.id)).toEqual([seed.book.id]);
+	});
+
+	it("deselecting a shelf still never deletes (only an actual move out does)", async () => {
+		// (changing the sync folder setting is guarded by the plugin: see plugin-sync-folder tests)
+		const ctx = await newCtx(["Shelf", "Second"], { root: "BookStack" });
+		await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		const before = JSON.stringify(await ctx.api.listPages());
+		ctx.targets = ["Second"];
+		expect(changes(await ctx.sync())).toBe(0);
+		ctx.targets = ["Shelf", "Second"];
+		expect(changes(await ctx.sync())).toBe(0);
+		expect(JSON.stringify(await ctx.api.listPages())).toBe(before);
 	});
 
 	it("downloads into an attachment folder outside the sync folder, with full-path links, stably", async () => {

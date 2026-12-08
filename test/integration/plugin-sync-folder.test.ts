@@ -128,7 +128,7 @@ describe("sync folder in the plugin", () => {
 		});
 	}
 
-	it("a note moved within the sync folder is a move; out of it, it is left alone", async () => {
+	it("a note moved within the sync folder is a move; out of it, it leaves BookStack", async () => {
 		await setUp();
 		await app.fileManager.renameFile(
 			app.vault.getAbstractFileByPath("BookStack/Shelf/Book A/Intro.md")!,
@@ -140,8 +140,8 @@ describe("sync folder in the plugin", () => {
 
 		await app.fileManager.renameFile(app.vault.getAbstractFileByPath("BookStack/Shelf/Book A/Chapter 1/Intro.md")!, "Intro.md");
 		await within(plugin.syncNow());
-		expect((await api.listPages()).find((p) => p.id === intro.id)).toBeTruthy(); // not deleted
-		expect(app.vault.text("Intro.md")).toMatch(/Hello/);
+		expect((await api.listPages()).find((p) => p.id === intro.id)).toBeUndefined(); // removed from BookStack
+		expect(app.vault.text("Intro.md")).toMatch(/Hello/); // local copy untouched
 	});
 
 	it("renaming a shelf folder inside the sync folder renames the shelf", async () => {
@@ -221,17 +221,20 @@ describe("sync folder in the plugin", () => {
 		expect(app.vault.text("BookStack/Shelf/Book A/Intro.md")).toMatch(/Hello/);
 	});
 
-	it("regression: a synced chapter dragged OUT of the sync folder is not deleted in BookStack", async () => {
+	it("a synced chapter dragged OUT of the sync folder leaves BookStack; nothing else changes", async () => {
 		await setUp();
-		const before = await remoteSnapshot();
 		// out to the vault-root "Shelf/Book A/" — same relative path as inside
 		await app.fileManager.renameFile(
 			app.vault.getAbstractFileByPath("BookStack/Shelf/Book A/Chapter 1")!,
 			"Shelf/Book A/Chapter 1",
 		);
 		await within(plugin.syncNow());
-		expect(await remoteSnapshot()).toBe(before);
-		expect(app.vault.text("Shelf/Book A/Chapter 1/Details.md")).toMatch(/Chapter page body/);
+		expect(await api.listChapters()).toEqual([]);
+		expect((await api.listPages()).map((p) => p.name)).toEqual(["Intro"]);
+		expect((await api.listBooks()).map((b) => b.name)).toEqual(["Book A"]);
+		expect(app.vault.text("Shelf/Book A/Chapter 1/Details.md")).toMatch(/Chapter page body/); // local copy kept
+		expect(app.vault.text("Shelf/Book A/Intro.md")).toBe("unrelated note with a shelf-like path");
+		expect(app.vault.text("BookStack/Shelf/Book A/Intro.md")).toMatch(/Hello/);
 	});
 
 	it("an embedded picture moved in Obsidian stays tied to its file, even with a same-named decoy", async () => {
