@@ -19,6 +19,9 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 ### Added
 - Images embedded in notes are uploaded to the page's BookStack image gallery and shown inline; other linked files become page attachments. Links are converted back when pulling, so notes stay unchanged.
 - Images and linked attachments of BookStack pages are downloaded into the vault's attachment folder when pulling and linked as `![[…]]`/`[[…]]` (size limit setting, shared images downloaded once, never deleted from BookStack).
+- **Sync folder** setting: the shelves can live in a vault sub-folder (e.g. `BookStack/`); nothing outside it is touched. Renames/moves of that folder are followed; syncing pauses if it is missing. A dedicated vault can be moved into a sub-folder of another vault without any re-upload.
+- Embedded images/attachments stay tied to the file they were synced with: a same-named file added elsewhere is never uploaded instead.
+- Files downloaded from BookStack are linked by full vault path, with link-safe file names.
 - BookStack permissions dialog for synced notes and folders (right-click → *BookStack permissions…*, or command): inheritance, “everyone else” and per-role view/create/edit/delete, applied immediately.
 - A picture or attachment moved/renamed in the vault keeps its BookStack image/attachment (matched by content) instead of being uploaded again.
 - Folders without notes (attachment folders) are never turned into books/chapters; “Ignored files and folders” setting (default `*.excalidraw.md`).

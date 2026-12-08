@@ -95,6 +95,8 @@ export interface EngineOptions {
 	targets: string[];
 	direction: Direction;
 	resolveConflict: (c: Conflict) => Promise<Resolution>;
+	/** Every deletion needs confirmation this run (e.g. first sync after the sync folder changed). */
+	confirmAllDeletions?: boolean;
 	/** Called when the run would delete more than `deletionGuard` items. */
 	confirmDeletions: (plan: PlannedDeletion[], total: number) => Promise<boolean>;
 	deletionGuard: number;
@@ -145,6 +147,11 @@ function emptyReport(): SyncReport {
 		warnings: [],
 		errors: [],
 	};
+}
+
+/** Errors that must stop the run: auth/network/config API errors, sync folder gone, … */
+function isFatal(e: unknown): boolean {
+	return (e as { fatal?: boolean } | null)?.fatal === true;
 }
 
 export function roleOf(path: string, kind: "file" | "folder"): Role | null {
@@ -253,7 +260,8 @@ export class SyncEngine {
 		try {
 			await fn();
 		} catch (e) {
-			if (e instanceof BookStackError && e.fatal) throw e;
+			// fatal = continuing is pointless or unsafe (auth/network errors, sync folder gone…)
+			if (isFatal(e)) throw e;
 			const message = e instanceof Error ? e.message : String(e);
 			if (e instanceof BookStackError && e.kind === "not_found") {
 				this.report.warnings.push(`${path}: remote item vanished during sync, will retry next run`);
@@ -969,7 +977,11 @@ export class SyncEngine {
 		for (const a of e.assets ?? []) {
 			if (isMarker(a)) continue;
 			const st = await this.vault.stat(a.path);
-			if (!st) return true;
+			if (!st) {
+				if (a.missing) continue; // already handled: BookStack keeps its copy
+				return true;
+			}
+			if (a.missing) return true; // the file is back
 			if (st.mtime === a.mtime) continue;
 			// touched/copied but identical (e.g. the vault was copied elsewhere): not a change
 			if (a.id !== 0 && hashBytes(await this.vault.readBinary(a.path)) === a.hash) {
@@ -982,7 +994,8 @@ export class SyncEngine {
 		if (text !== undefined) {
 			const known = new Set((e.assets ?? []).map((a) => a.path));
 			for (const ref of findAssetRefs(parseNote(text).body)) {
-				const p = await this.resolveRef(e, ref);
+				if (this.pinnedRecord(e, ref)) continue; // already tied to a recorded file
+				const p = await this.vault.resolveLink(ref.linkpath, e.path);
 				if (p && !known.has(p)) return true;
 			}
 		}
@@ -1001,7 +1014,26 @@ export class SyncEngine {
 		const replacements = new Map<string, string>();
 		for (const ref of refs) {
 			if (replacements.has(ref.token)) continue;
-			const path = await this.resolveRef(e, ref);
+			const pinned = this.pinnedRecord(e, ref);
+			let path: string | null;
+			if (pinned && (await this.vault.stat(pinned.path))?.kind === "file") {
+				path = pinned.path;
+			} else {
+				path = await this.vault.resolveLink(ref.linkpath, e.path);
+				// The synced file is gone. Only follow the link to another file if it has the very
+				// same content (the file was moved); never upload a different file in its place.
+				const same = path !== null && pinned !== undefined && hashBytes(await this.vault.readBinary(path)) === pinned.hash;
+				if (pinned && !same) {
+					if (!pinned.missing) {
+						this.report.warnings.push(
+							`${e.path}: embedded file ${pinned.path} is missing — BookStack keeps its copy; re-link the embed to use another file`,
+						);
+					}
+					kept.set(pinned.path, { ...pinned, missing: true });
+					if (pinned.id !== 0) replacements.set(ref.token, remoteToken(pinned.kind, ref.label, pinned.url));
+					continue;
+				}
+			}
 			if (!path) continue;
 			let rec = kept.get(path);
 			if (!rec) {
@@ -1009,8 +1041,9 @@ export class SyncEngine {
 					rec =
 						previous.find((a) => a.path === path) ?? (await this.movedAsset(previous, kept, path)) ?? undefined;
 					rec = await this.ensureAsset(e, rec, path, ref.token, ref.linkpath);
+					delete rec.missing;
 				} catch (err) {
-					if (err instanceof BookStackError && err.fatal) throw err;
+					if (isFatal(err)) throw err;
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
 					const st = await this.vault.stat(path);
 					// remember the failure so it is retried only when the file changes
@@ -1030,7 +1063,7 @@ export class SyncEngine {
 				if (old.kind === "image") await this.api.deleteImage(old.id);
 				else await this.api.deleteAttachment(old.id);
 			} catch (err) {
-				if (err instanceof BookStackError && err.fatal) throw err;
+				if (isFatal(err)) throw err;
 			}
 		}
 		const all = [...kept.values(), ...previous.filter(isMarker)];
@@ -1073,7 +1106,7 @@ export class SyncEngine {
 				records.push(rec);
 				if (!isMarker(rec)) this.report.downloaded++;
 			} catch (err) {
-				if (err instanceof BookStackError && err.fatal) throw err;
+				if (isFatal(err)) throw err;
 				this.report.warnings.push(`${notePath}: could not download ${ref.url}: ${(err as Error).message}`);
 				records.push(this.marker(ref));
 			}
@@ -1095,21 +1128,27 @@ export class SyncEngine {
 	}
 
 	/**
-	 * The file an embed refers to. Once synced, an embed stays pinned to the file recorded for
-	 * it while that file exists, so a same-named file added elsewhere in the vault can never
-	 * take its place (and get uploaded instead). Otherwise resolve like Obsidian does.
+	 * The record an embed was synced with. While its file exists the embed stays pinned to it,
+	 * so a same-named file added elsewhere in the vault can never take its place.
 	 */
-	private async resolveRef(e: Entry, ref: { token: string; linkpath: string }): Promise<string | null> {
-		const pinned = (e.assets ?? []).find(
+	private pinnedRecord(e: Entry, ref: { token: string; linkpath: string }): AssetRecord | undefined {
+		return (e.assets ?? []).find(
 			(a) => !isMarker(a) && (a.token === ref.token || (a.link !== undefined && a.link === ref.linkpath)),
 		);
-		if (pinned && (await this.vault.stat(pinned.path))?.kind === "file") return pinned.path;
-		return this.vault.resolveLink(ref.linkpath, e.path);
 	}
 
-	/** Links written for downloaded files use the full vault path: unambiguous from the start. */
+	/**
+	 * Links written for downloaded files use the full vault path: unambiguous from the start.
+	 * A path containing characters that break [[wikilinks]] (e.g. a book named "C# Guide")
+	 * is written as a percent-encoded markdown link instead.
+	 */
 	private async localToken(kind: "image" | "file", path: string): Promise<{ token: string; link: string }> {
 		const link = await this.vault.fullLinkPath(path);
+		if (/[#^[\]|]/.test(link)) {
+			const encoded = link.split("/").map(encodeURIComponent).join("/");
+			const label = (link.split("/").pop() ?? link).replace(/[[\]]/g, "");
+			return { token: kind === "image" ? `![${label}](${encoded})` : `[${label}](${encoded})`, link };
+		}
 		return { token: kind === "image" ? `![[${link}]]` : `[[${link}]]`, link };
 	}
 
@@ -1294,7 +1333,7 @@ export class SyncEngine {
 		const total = plan.reduce((s, p) => s + p.count, 0);
 		// A whole shelf going away (e.g. a synced folder missing or renamed while Obsidian
 		// was closed) always needs confirmation, whatever the threshold.
-		if (total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
+		if (this.opts.confirmAllDeletions || total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
 			const ok = await this.opts.confirmDeletions(plan, total);
 			if (!ok) {
 				this.report.skippedDeletions += total;

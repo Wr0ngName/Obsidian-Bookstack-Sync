@@ -5,7 +5,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import BookStackSyncPlugin from "../../src/main";
 import { BOOKSTACK_URL, makeClient, seedRemote, TOKEN_ID, TOKEN_SECRET, waitForBookStack, wipeBookStack } from "../support/harness";
-import { App, Menu, notices, TFile } from "../support/obsidian-mock";
+import { App, Menu, notices, openedModals, TFile } from "../support/obsidian-mock";
 
 const MANIFEST = { id: "bookstack-sync", dir: ".obsidian/plugins/bookstack-sync", version: "test" };
 const api = makeClient();
@@ -38,6 +38,14 @@ async function start(data: unknown): Promise<void> {
 
 function within<T>(p: Promise<T>, ms = 30000): Promise<T> {
 	return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`timed out after ${ms}ms`)), ms))]);
+}
+
+async function until(cond: () => boolean | Promise<boolean>, ms = 30000): Promise<void> {
+	const start = Date.now();
+	while (!(await cond())) {
+		if (Date.now() - start > ms) throw new Error("condition not met in time");
+		await new Promise((r) => setTimeout(r, 100));
+	}
 }
 
 const remoteSnapshot = async () => JSON.stringify([await api.listShelves(), await api.listBooks(), await api.listChapters(), await api.listPages()]);
@@ -155,6 +163,90 @@ describe("sync folder in the plugin", () => {
 		expect(notices.join("\n")).toMatch(/sync folder "Gone" not found/);
 		expect(await remoteSnapshot()).toBe(before);
 		expect(app.vault.text("BookStack/Shelf/Book A/Intro.md")).toMatch(/Hello/);
+	});
+
+	it("after the sync folder is changed by hand, no deletion happens without confirmation", async () => {
+		await setUp();
+		const before = await remoteSnapshot();
+		// another folder with a same-named shelf but different content
+		await app.vault.userWrite("Other/Shelf/Book A/Something.md", "x");
+		expect(await plugin.setSyncRoot("Other")).toBeNull();
+		expect(plugin.settings.confirmNextDeletions).toBe(true);
+
+		// background run: deletions are not applied
+		await within((plugin as unknown as { scheduler: { runNow(): Promise<void> } }).scheduler.runNow());
+		expect((await api.listPages()).map((p) => p.name).sort()).toEqual(
+			JSON.parse(before)[3].map((p: { name: string }) => p.name).concat(["Something"]).sort(),
+		);
+		expect(plugin.settings.confirmNextDeletions).toBe(true);
+
+		// manual run: asked, declined → still nothing deleted
+		openedModals.length = 0;
+		const run = plugin.syncNow();
+		await until(() => openedModals.length > 0);
+		expect(openedModals[0].constructor.name).toBe("ConfirmDeletionModal");
+		(openedModals[0] as { close(): void }).close(); // declined
+		await within(run);
+		expect((await api.listPages()).some((p) => p.name === "Intro")).toBe(true);
+		expect(plugin.settings.confirmNextDeletions).toBe(true);
+
+		// back to the right folder. The page "Something" uploaded from "Other" is now missing
+		// locally: its deletion is asked for (still every deletion) — accept it.
+		expect(await plugin.setSyncRoot("BookStack")).toBeNull();
+		openedModals.length = 0;
+		const back = plugin.syncNow();
+		await until(() => openedModals.length > 0);
+		(openedModals[0] as { settle(v: boolean): void }).settle(true);
+		await within(back);
+		expect((await api.listPages()).some((p) => p.name === "Something")).toBe(false);
+		expect((await api.listPages()).some((p) => p.name === "Intro")).toBe(true);
+		expect(plugin.settings.confirmNextDeletions).toBe(false);
+	});
+
+	it("regression: a private note dragged INTO the sync folder never takes over a synced page", async () => {
+		await setUp();
+		const intro = (await api.listPages()).find((p) => p.name === "Intro")!;
+		// vault-root "Shelf/Book A/Intro.md" (private) → inside, at a path that would collide
+		// with the synced page's relative path once its "outside" marker is lost
+		await app.fileManager.renameFile(
+			app.vault.getAbstractFileByPath("Shelf/Book A/Intro.md")!,
+			"BookStack/Shelf/Book A/Chapter 1/Intro.md",
+		);
+		await within(plugin.syncNow());
+		const introAfter = await api.getPageContent(intro.id);
+		expect(introAfter.markdown).toBe("# Hello\n\nSome **text**."); // untouched
+		expect((await api.getPage(intro.id)).chapter_id ?? null).toBeNull(); // not moved
+		const created = (await api.listPages()).filter((p) => p.name === "Intro");
+		expect(created).toHaveLength(2); // the dragged note became its own new page
+		expect(app.vault.text("BookStack/Shelf/Book A/Intro.md")).toMatch(/Hello/);
+	});
+
+	it("regression: a synced chapter dragged OUT of the sync folder is not deleted in BookStack", async () => {
+		await setUp();
+		const before = await remoteSnapshot();
+		// out to the vault-root "Shelf/Book A/" — same relative path as inside
+		await app.fileManager.renameFile(
+			app.vault.getAbstractFileByPath("BookStack/Shelf/Book A/Chapter 1")!,
+			"Shelf/Book A/Chapter 1",
+		);
+		await within(plugin.syncNow());
+		expect(await remoteSnapshot()).toBe(before);
+		expect(app.vault.text("Shelf/Book A/Chapter 1/Details.md")).toMatch(/Chapter page body/);
+	});
+
+	it("an embedded picture moved in Obsidian stays tied to its file, even with a same-named decoy", async () => {
+		await setUp();
+		await app.vault.userWrite("BookStack/pics/radar.png", "PNG-ORIGINAL");
+		const note = app.vault.getAbstractFileByPath("BookStack/Shelf/Book A/Intro.md") as TFile;
+		await app.vault.modify(note, "![[radar.png]]\n");
+		await within(plugin.syncNow());
+		const entry = plugin.syncState.getByPath("Shelf/Book A/Intro.md")!;
+		expect(entry.assets?.[0].path).toBe("pics/radar.png");
+		// decoy at the vault root, then the real picture is moved outside the sync folder
+		await app.vault.userWrite("radar.png", "DECOY");
+		await app.vault.createFolder("Archive");
+		await app.fileManager.renameFile(app.vault.getAbstractFileByPath("BookStack/pics/radar.png")!, "Archive/radar.png");
+		expect(plugin.syncState.getByPath("Shelf/Book A/Intro.md")!.assets![0].path).toBe("/Archive/radar.png");
 	});
 
 	it("validates the sync folder setting", async () => {

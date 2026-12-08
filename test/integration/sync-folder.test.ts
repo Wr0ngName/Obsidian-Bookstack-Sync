@@ -20,6 +20,8 @@ const ctxs: Ctx[] = [];
 async function newCtx(targets: string[], opts: { root?: string; dir?: string } = {}) {
 	const c = await makeCtx(targets, opts);
 	ctxs.push(c);
+	// the plugin only syncs into an existing sync folder (and the engine enforces it)
+	if (opts.root) await c.vault.mkdir(opts.root);
 	return c;
 }
 
@@ -141,12 +143,99 @@ describe("embeds are pinned to the file they were synced with", () => {
 		await ctx.sync();
 		expect((await ctx.api.downloadImage(img.id)).length).toBe(PNG1.length + 1);
 
-		// the pinned file is deleted → the link now really means the other file
+		// the pinned file disappears (outside Obsidian) → the different same-named file is NOT
+		// uploaded in its place: BookStack keeps its copy, the user is told once
 		await ctx.vault.rm("Shelf/Book/pics/radar.png");
-		await ctx.sync();
+		await ctx.vault.put("Shelf/Book/Radar.md", "![[radar.png]]\n\nedited again\n");
+		const r3 = await ctx.sync();
+		expect(r3.errors).toEqual([]);
+		expect(r3.warnings.join("\n")).toMatch(/pics\/radar\.png is missing — BookStack keeps its copy/);
 		const imgs = await gallery(ctx, page.id);
-		expect(imgs).toHaveLength(1);
-		expect(Buffer.from(await ctx.api.downloadImage(imgs[0].id)).equals(PNG2)).toBe(true);
+		expect(imgs.map((i) => i.id)).toEqual([img.id]);
+		expect((await ctx.api.downloadImage(img.id)).length).toBe(PNG1.length + 1);
+		expect((await ctx.api.getPageContent(page.id)).markdown).toContain(`(${img.url})`);
+		const r4 = await ctx.sync();
+		expect(changes(r4)).toBe(0);
+		expect(r4.warnings).toEqual([]);
+	});
+
+	it("a pinned file moved outside Obsidian is still followed when its content is identical", async () => {
+		const ctx = await newCtx(["Shelf"]);
+		await ctx.vault.put("Shelf/Book/pics/radar.png", PNG1);
+		await ctx.vault.put("Shelf/Book/Radar.md", "![[radar.png]]\n");
+		await ctx.sync();
+		const page = (await ctx.api.listPages())[0];
+		const [img] = await gallery(ctx, page.id);
+		await ctx.vault.put("archive/radar.png", PNG1);
+		await ctx.vault.rm("Shelf/Book/pics");
+		await ctx.vault.put("Shelf/Book/Radar.md", "![[radar.png]]\n\nedited\n");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.warnings).toEqual([]);
+		expect((await gallery(ctx, page.id)).map((i) => i.id)).toEqual([img.id]);
+		expect(ctx.state().all().find((e) => e.type === "page")!.assets![0].path).toBe("archive/radar.png");
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+});
+
+describe("links to downloaded files in folders with special characters", () => {
+	it("uses an encoded markdown link when the path would break a [[wikilink]], and round-trips", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "Notes #2" });
+		ctx.vault.attachmentFolder = "./_attachments"; // next to the note: path contains "C# Guide"
+		const shelf = await ctx.api.createShelf("Shelf");
+		const book = await ctx.api.createBook("C# Guide");
+		await ctx.api.setShelfBooks(shelf.id, [book.id]);
+		const page = await ctx.api.createPage({ book_id: book.id }, "Basics", "x", []);
+		const img = await ctx.api.uploadImage(page.id, "diagram.png", new Uint8Array(PNG1));
+		await ctx.api.updatePage(page.id, { markdown: `See:\n\n![d](${img.url})` });
+
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.downloaded).toBe(1);
+		const note = await ctx.vault.read("Notes #2/Shelf/C# Guide/Basics.md");
+		expect(note).toBe("See:\n\n![diagram.png](Notes%20%232/Shelf/C%23%20Guide/_attachments/diagram.png)\n");
+		expect(Buffer.from(await ctx.vault.readBinary("Notes #2/Shelf/C# Guide/_attachments/diagram.png")).equals(PNG1)).toBe(true);
+		expect(changes(await ctx.sync())).toBe(0);
+
+		// editing the note keeps the BookStack image (no literal link text ends up in BookStack)
+		await ctx.vault.put("Notes #2/Shelf/C# Guide/Basics.md", note.replace("See:", "See this:"));
+		const r2 = await ctx.sync();
+		expect(r2.pushed).toBe(1);
+		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(`See this:\n\n![diagram.png](${img.url})`);
+		expect((await gallery(ctx, page.id)).map((i) => i.id)).toEqual([img.id]);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+});
+
+describe("sync folder moved while a sync is running", () => {
+	it("stops the run instead of recreating the old folder; the next run is clean", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.vault.mkdir("BookStack");
+		await ctx.sync();
+		// someone adds a book in BookStack; while the next sync runs, the user moves the folder
+		const book2 = await ctx.api.createBook("Book Two");
+		await ctx.api.addBookToShelf(seed.shelf.id, book2.id);
+		await ctx.api.createPage({ book_id: book2.id }, "New page", "hi", []);
+		const getShelf = ctx.api.getShelf.bind(ctx.api);
+		let moved = false;
+		ctx.api.getShelf = async (id: number) => {
+			const res = await getShelf(id);
+			if (!moved) {
+				moved = true;
+				await ctx.vault.rename("BookStack", "Moved");
+			}
+			return res;
+		};
+		await expect(ctx.sync()).rejects.toThrow(/sync folder "BookStack" was moved or removed during the sync/);
+		expect(await ctx.vault.exists("BookStack")).toBe(false); // not recreated
+
+		ctx.root = "Moved";
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.deletedRemote + r.deletedLocal).toBe(0);
+		expect(await ctx.vault.exists("Moved/Shelf/Book Two/New page.md")).toBe(true);
+		expect((await ctx.api.listBooks()).map((b) => b.name).sort()).toEqual(["Book A", "Book Two"]);
 		expect(changes(await ctx.sync())).toBe(0);
 	});
 });

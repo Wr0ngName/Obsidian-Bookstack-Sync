@@ -29,6 +29,8 @@ export interface BookStackSyncSettings {
 	maxDownloadMB: number;
 	/** Vault folder whose subfolders are the shelves ("" = vault root). */
 	syncRoot: string;
+	/** Set when the sync folder was changed by hand: the next sync confirms every deletion. */
+	confirmNextDeletions: boolean;
 }
 
 export const DEFAULT_SETTINGS: BookStackSyncSettings = {
@@ -47,6 +49,7 @@ export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	ignorePatterns: ["*.excalidraw.md"],
 	maxDownloadMB: 20,
 	syncRoot: "",
+	confirmNextDeletions: false,
 };
 
 export const LIMITS = {
@@ -108,6 +111,7 @@ export function normalizeSettings(raw: unknown): BookStackSyncSettings {
 			: [...d.ignorePatterns],
 		maxDownloadMB: clampInt(r.maxDownloadMB, LIMITS.maxDownloadMB.min, LIMITS.maxDownloadMB.max, d.maxDownloadMB),
 		syncRoot: (typeof r.syncRoot === "string" ? normalizeRoot(r.syncRoot) : null) ?? d.syncRoot,
+		confirmNextDeletions: r.confirmNextDeletions === true,
 	};
 }
 

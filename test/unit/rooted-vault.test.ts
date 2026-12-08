@@ -74,7 +74,8 @@ describe("rootAfterRename", () => {
 		const after = folders("Z", "Z/B");
 		expect(rootAfterRename("A/B", "A", "Z", after)).toBe("Z/B");
 		expect(rootAfterRename("A/B", "A/B/Shelf/x.md", "Z/B/Shelf/x.md", after)).toBe("Z/B");
-		expect(rootAfterRename("A/B", "A/other.md", "Z/other.md", after)).toBe("Z/B"); // sibling event of the same ancestor move
+		// a sibling's event alone is not evidence (it could be an unrelated move)
+		expect(rootAfterRename("A/B", "A/other.md", "Z/other.md", after)).toBeNull();
 	});
 
 	it("recognises every per-file event of moving the folder into / out of other folders", () => {

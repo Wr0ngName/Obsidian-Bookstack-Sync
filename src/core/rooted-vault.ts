@@ -59,11 +59,14 @@ export function rootAfterRename(
 	isFolder: (vaultPath: string) => boolean,
 ): string | null {
 	if (root === "" || oldPath === newPath || isFolder(root)) return null;
+	// Only the sync folder's own event, its ancestors' own events, or events of items INSIDE it
+	// can describe its move — never an unrelated item that merely shares an ancestor.
+	const insideRoot = oldPath === root || oldPath.startsWith(root + "/");
 	const segs = root.split("/");
 	// P = the sync folder itself, then each ancestor
 	for (let n = segs.length; n >= 1; n--) {
 		const p = segs.slice(0, n).join("/");
-		if (oldPath !== p && !oldPath.startsWith(p + "/")) continue;
+		if (oldPath !== p && !(insideRoot && oldPath.startsWith(p + "/"))) continue;
 		const rest = oldPath.slice(p.length); // "" or "/…"
 		if (rest !== "" && !newPath.endsWith(rest)) continue;
 		const q = newPath.slice(0, newPath.length - rest.length);
@@ -72,6 +75,15 @@ export function rootAfterRename(
 		if (isFolder(candidate)) return candidate;
 	}
 	return null;
+}
+
+/** Thrown when the sync folder disappears during a run: the run must stop, not recreate it. */
+export class SyncFolderMissingError extends Error {
+	readonly fatal = true;
+	constructor(root: string) {
+		super(`the sync folder "${root}" was moved or removed during the sync — sync stopped, run it again`);
+		this.name = "SyncFolderMissingError";
+	}
 }
 
 /** VaultAdapter view of the sync folder over a whole-vault adapter. */
@@ -95,28 +107,41 @@ export class RootedVault implements VaultAdapter {
 		const s = await this.inner.stat(this.v(path));
 		return s ? { ...s, path } : null;
 	}
+	/** Before any change inside the sync folder: it must still be where we think it is. */
+	private async guard(...paths: string[]): Promise<void> {
+		if (this.root === "" || paths.every((p) => p.startsWith("/"))) return;
+		const st = await this.inner.stat(this.root);
+		if (!st || st.kind !== "folder") throw new SyncFolderMissingError(this.root);
+	}
+
 	read(path: string): Promise<string> {
 		return this.inner.read(this.v(path));
 	}
-	write(path: string, content: string): Promise<void> {
+	async write(path: string, content: string): Promise<void> {
+		await this.guard(path);
 		return this.inner.write(this.v(path), content);
 	}
-	create(path: string, content: string): Promise<void> {
+	async create(path: string, content: string): Promise<void> {
+		await this.guard(path);
 		return this.inner.create(this.v(path), content);
 	}
-	mkdir(path: string): Promise<void> {
+	async mkdir(path: string): Promise<void> {
+		await this.guard(path);
 		return this.inner.mkdir(this.v(path));
 	}
-	rename(from: string, to: string): Promise<void> {
+	async rename(from: string, to: string): Promise<void> {
+		await this.guard(from, to);
 		return this.inner.rename(this.v(from), this.v(to));
 	}
-	trash(path: string): Promise<void> {
+	async trash(path: string): Promise<void> {
+		await this.guard(path);
 		return this.inner.trash(this.v(path));
 	}
 	readBinary(path: string): Promise<Uint8Array> {
 		return this.inner.readBinary(this.v(path));
 	}
-	createBinary(path: string, data: Uint8Array): Promise<void> {
+	async createBinary(path: string, data: Uint8Array): Promise<void> {
+		await this.guard(path);
 		return this.inner.createBinary(this.v(path), data);
 	}
 	async attachmentPath(filename: string, notePath: string): Promise<string> {

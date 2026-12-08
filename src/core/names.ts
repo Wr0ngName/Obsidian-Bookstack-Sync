@@ -24,6 +24,16 @@ export function normalizePath(p: string): string {
 		.replace(/^\/+|\/+$/g, "");
 }
 
+/**
+ * Like normalizePath, but keeps ONE leading "/": engine paths use it to mark files outside
+ * the sync folder, and losing it would make an outside path look like an inside one.
+ */
+export function normalizeEnginePath(p: string): string {
+	const outside = /^[\/]/.test(p);
+	const inner = normalizePath(p);
+	return outside && inner !== "" ? "/" + inner : inner;
+}
+
 export function dirname(p: string): string {
 	const i = p.lastIndexOf("/");
 	return i === -1 ? "" : p.slice(0, i);

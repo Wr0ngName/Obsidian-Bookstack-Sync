@@ -195,6 +195,9 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		const oldRel = this.rel(oldPath);
 		const newRel = this.rel(file.path);
+		// embedded files follow moves made in Obsidian (inside or outside the sync folder)
+		this.syncState.relocateAssets(oldRel, newRel);
+		if (this.syncState.dirty) this.scheduleStateSave();
 		const targets = this.settings.syncTargets;
 		const topLevel = (p: string) => p !== "" && !p.startsWith("/") && !p.includes("/");
 		// A synced shelf folder was renamed: follow it (the engine renames the shelf).
@@ -224,6 +227,9 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (root === this.settings.syncRoot) return null;
 		if (this.scheduler.busy) return "A sync is running; try again when it has finished.";
 		this.settings.syncRoot = root;
+		// Links are relative to the sync folder: if this points at different content, linked notes
+		// would look deleted. The next sync therefore confirms every deletion, whatever the threshold.
+		if (this.syncState.size > 0) this.settings.confirmNextDeletions = true;
 		await this.saveSettings();
 		return null;
 	}
@@ -273,6 +279,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			targets: s.syncTargets,
 			direction,
 			deletionGuard: s.deletionGuard,
+			confirmAllDeletions: s.confirmNextDeletions,
 			ignore: s.ignorePatterns,
 			maxDownloadBytes: s.maxDownloadMB * 1024 * 1024,
 			logger: this.logger,
@@ -302,6 +309,11 @@ export default class BookStackSyncPlugin extends Plugin {
 		});
 		this.lastReport = report;
 		this.lastErrorShown = "";
+		// a complete run with nothing left to confirm ends the "sync folder changed" caution
+		if (s.confirmNextDeletions && report.skippedDeletions === 0 && report.errors.length === 0) {
+			this.settings.confirmNextDeletions = false;
+			await this.saveSettings();
+		}
 
 		for (const w of report.warnings) this.logger.warn(w);
 		for (const e of report.errors) this.logger.error(`${e.path}: ${e.message}`);

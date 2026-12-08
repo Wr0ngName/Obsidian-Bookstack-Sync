@@ -69,12 +69,17 @@ export class FsVault implements VaultAdapter {
 		await fs.mkdir(nodePath.dirname(this.abs(p)), { recursive: true });
 		await fs.writeFile(this.abs(p), data, { flag: "wx" });
 	}
-	async attachmentPath(filename: string, _notePath: string): Promise<string> {
+	async attachmentPath(filename: string, notePath: string): Promise<string> {
 		const dot = filename.lastIndexOf(".");
 		const stem = dot > 0 ? filename.slice(0, dot) : filename;
 		const ext = dot > 0 ? filename.slice(dot) : "";
+		// "./sub" = Obsidian's "In subfolder under current folder"
+		const noteDir = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
+		const folder = this.attachmentFolder.startsWith("./")
+			? [noteDir, this.attachmentFolder.slice(2)].filter(Boolean).join("/")
+			: this.attachmentFolder;
 		for (let i = 0; ; i++) {
-			const p = `${this.attachmentFolder}/${i === 0 ? stem : `${stem} ${i}`}${ext}`;
+			const p = `${folder}/${i === 0 ? stem : `${stem} ${i}`}${ext}`;
 			if (!(await this.stat(p))) return p;
 		}
 	}

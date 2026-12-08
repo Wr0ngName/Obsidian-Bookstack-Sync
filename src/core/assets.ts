@@ -33,6 +33,8 @@ export interface AssetRecord {
 	token: string;
 	/** Link target as written in the note (pins the embed to `path`). */
 	link?: string;
+	/** The file is gone and nothing identical replaced it: BookStack keeps its copy. */
+	missing?: boolean;
 	mtime?: number;
 	hash: string;
 	/**
@@ -133,12 +135,18 @@ export function findAssetRefs(body: string): AssetRef[] {
 				let target = m[2];
 				if (target.startsWith("<")) target = target.slice(1, -1);
 				if (isExternal(target)) continue;
-				try {
-					linkpath = decodeURI(target);
-				} catch {
-					linkpath = target;
-				}
-				linkpath = linkpath.split("#")[0];
+				// strip a real #anchor first, then decode each segment (%23 is a literal "#")
+				linkpath = target
+					.split("#")[0]
+					.split("/")
+					.map((seg) => {
+						try {
+							return decodeURIComponent(seg);
+						} catch {
+							return seg;
+						}
+					})
+					.join("/");
 				label = m[1] || (linkpath.split("/").pop() ?? linkpath);
 			}
 			if (!linkpath || !isAssetTarget(linkpath)) continue;
