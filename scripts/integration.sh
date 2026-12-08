@@ -64,7 +64,10 @@ until docker exec "$BS" php /app/www/artisan tinker /tmp/bootstrap-token.php 2>/
 	fi
 	sleep 2
 done
-echo "BookStack ready, API token created."
+# non-admin users (Editor, read-only Viewer, restricted roles) for the permission tests
+docker cp docker/bootstrap-roles.php "$BS":/tmp/bootstrap-roles.php
+docker exec "$BS" php /app/www/artisan tinker /tmp/bootstrap-roles.php | grep -q ROLES_READY
+echo "BookStack ready, API tokens created."
 
 # Run as the invoking user so no root-owned files are left in the checkout.
 docker run --rm --network "$NET" \

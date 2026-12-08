@@ -278,7 +278,7 @@ describe("plugin end-to-end", () => {
 		expect(notices.at(-1)).toMatch(/API token is not configured/);
 		await start(settings({ apiTokenSecret: "wrong" }));
 		await within(plugin.syncNow());
-		expect(notices.at(-1)).toMatch(/Authentication\/permission error/);
+		expect(notices.at(-1)).toMatch(/BookStack rejected the API token \(HTTP 401\)/);
 		await within(plugin.syncNow()); // still not blocked after a failure
 	});
 });

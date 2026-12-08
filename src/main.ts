@@ -1,4 +1,4 @@
-import { Menu, normalizePath, Notice, Plugin, TAbstractFile, TFolder } from "obsidian";
+import { Menu, normalizePath, Notice, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import { ApiRole, BookStackClient, BookStackError, validateBaseUrl } from "./core/bookstack-api";
 import { PermissionsForm } from "./core/permissions";
 import { Resolution, runSync, SyncReport } from "./core/engine";
@@ -10,6 +10,7 @@ import { ConfirmDeletionModal, ConflictModal, FirstRunModal, ReportModal } from 
 import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
 import { normalizeRoot, RootedVault, rootAfterRename, toEnginePath } from "./core/rooted-vault";
+import { NoteStatus, noteStatus } from "./core/note-status";
 import { BookStackSyncSettings, isInTargets, normalizeSettings } from "./settings";
 
 const STATE_FILE = "bookstack-sync.json";
@@ -26,6 +27,9 @@ export default class BookStackSyncPlugin extends Plugin {
 	private interactiveRequested = false;
 	private lastReport: SyncReport | null = null;
 	private lastErrorShown = "";
+	/** problems already notified by a background sync (to notify only new ones) */
+	private lastProblemSig = "";
+	private noteStatusEl!: HTMLElement;
 	private saveChain: Promise<void> = Promise.resolve();
 	private stateSaveTimer: number | null = null;
 	/** Sync-folder moves just applied (their per-file events must not become rename hints). */
@@ -42,6 +46,12 @@ export default class BookStackSyncPlugin extends Plugin {
 			(e) => this.handleError(e),
 		);
 
+		this.noteStatusEl = this.addStatusBarItem();
+		this.registerDomEvent(this.noteStatusEl, "click", () => {
+			const st = this.currentNoteStatus();
+			if (st) new Notice(`BookStack Sync: ${st.detail}`, 10000);
+		});
+		this.registerEvent(this.app.workspace.on("file-open", () => this.updateNoteStatus()));
 		this.statusEl = this.addStatusBarItem();
 		this.statusEl.addClass("mod-clickable");
 		this.statusEl.setAttribute("aria-label", "BookStack sync — click to sync now");
@@ -77,7 +87,12 @@ export default class BookStackSyncPlugin extends Plugin {
 
 		this.registerEvent(this.app.vault.on("rename", (f, oldPath) => this.onRename(f, oldPath)));
 		this.registerEvent(this.app.vault.on("modify", (f) => this.onLocalChange(f.path)));
-		this.registerEvent(this.app.vault.on("create", (f) => this.onLocalChange(f.path)));
+		this.registerEvent(
+			this.app.vault.on("create", (f) => {
+				this.onLocalChange(f.path);
+				this.warnIfUnsyncable(f.path);
+			}),
+		);
 		this.registerEvent(this.app.vault.on("delete", (f) => this.onLocalChange(f.path)));
 
 		// The vault index is only complete once the layout is ready: syncing earlier
@@ -210,6 +225,57 @@ export default class BookStackSyncPlugin extends Plugin {
 			this.scheduleStateSave();
 			this.onLocalChange(file.path);
 		}
+		if (file instanceof TFile) this.warnIfUnsyncable(file.path);
+		this.updateNoteStatus();
+	}
+
+	/** Where the note at `vaultPath` stands with BookStack (null: not BookStack's business). */
+	noteStatusFor(vaultPath: string): NoteStatus | null {
+		const rel = this.rel(vaultPath);
+		const name = rel.split("/").pop() ?? "";
+		const ignored = this.settings.ignorePatterns.some((g) =>
+			new RegExp(
+				"^" +
+					g
+						.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+						.replace(/\*/g, ".*")
+						.replace(/\?/g, ".") +
+					"$",
+				"i",
+			).test(name),
+		);
+		return noteStatus({
+			rel,
+			hasSyncFolder: this.settings.syncRoot !== "",
+			targets: this.settings.syncTargets,
+			linked: this.syncState.getByPath(rel) !== undefined,
+			refusals: this.syncState.refusalsFor(rel),
+			notSynced: (this.lastReport?.notSynced ?? []).filter((n) => n.path === rel).map((n) => n.reason),
+			ignored,
+		});
+	}
+
+	private currentNoteStatus(): NoteStatus | null {
+		const f = this.app.workspace.getActiveFile();
+		return f ? this.noteStatusFor(f.path) : null;
+	}
+
+	/** Status bar: where the active note stands with BookStack. */
+	updateNoteStatus(): void {
+		if (!this.noteStatusEl) return;
+		const st = this.settings.syncDirection === "none" ? null : this.currentNoteStatus();
+		this.noteStatusEl.setText(st ? (st.kind === "synced" || st.kind === "pending" ? st.text : `⚠ ${st.text}`) : "");
+		this.noteStatusEl.setAttribute("aria-label", st ? st.detail : "");
+	}
+
+	/** Tell the user right away when a note lands where it can never be synced. */
+	private warnIfUnsyncable(vaultPath: string): void {
+		// (the sync itself only ever creates notes where they can sync, so no self-check needed)
+		if (!this.layoutReady || this.settings.syncDirection === "none" || this.settings.syncDirection === "pull") return;
+		const st = this.noteStatusFor(vaultPath);
+		if (st?.kind === "unsyncable") {
+			new Notice(`BookStack Sync: "${vaultPath.split("/").pop()}" will not be synced — ${st.detail}`, 10000);
+		}
 	}
 
 	/** Validate and set the sync folder (from the settings tab). Returns an error message or null. */
@@ -280,6 +346,8 @@ export default class BookStackSyncPlugin extends Plugin {
 			direction,
 			deletionGuard: s.deletionGuard,
 			confirmAllDeletions: s.confirmNextDeletions,
+			// a manual "Sync now" retries what BookStack refused before (permissions may have changed)
+			retryRefused: interactive,
 			ignore: s.ignorePatterns,
 			maxDownloadBytes: s.maxDownloadMB * 1024 * 1024,
 			logger: this.logger,
@@ -324,8 +392,19 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (report.renamedOrMoved) parts.push(`${report.renamedOrMoved} moved/renamed`);
 		if (report.downloaded) parts.push(`${report.downloaded} file(s) downloaded`);
 		if (report.deletedLocal + report.deletedRemote) parts.push(`${report.deletedLocal + report.deletedRemote} deleted`);
-		if (report.conflicts) parts.push(`${report.conflicts} conflict(s) skipped`);
-		if (report.errors.length) parts.push(`${report.errors.length} error(s)`);
+		const problems: string[] = [];
+		if (report.conflicts) problems.push(`${report.conflicts} conflict(s) skipped`);
+		if (report.refused.length) problems.push(`${report.refused.length} refused by BookStack`);
+		if (report.notSynced.length) problems.push(`${report.notSynced.length} can't be synced where they are`);
+		if (report.errors.length) problems.push(`${report.errors.length} error(s)`);
+		// background syncs repeat: only notify problems that are new since the last notice
+		const problemSig = JSON.stringify([
+			report.errors.map((e) => [e.path, e.message]),
+			report.refused.map((r) => [r.path, r.op]),
+			report.notSynced.map((n) => n.path),
+		]);
+		const newProblems = problems.length > 0 && problemSig !== this.lastProblemSig;
+		this.lastProblemSig = problemSig;
 
 		if (deferredConflicts > 0) {
 			new Notice(`BookStack Sync: ${deferredConflicts} conflict(s) need your decision — run "Sync now".`, 10000);
@@ -339,11 +418,14 @@ export default class BookStackSyncPlugin extends Plugin {
 				15000,
 			);
 		}
-		if (interactive || parts.length > 0) {
-			const msg = parts.length ? parts.join(", ") : "everything up to date";
-			new Notice(`BookStack Sync: ${msg}${report.errors.length ? ' — "Show last sync report" for details' : ""}`);
+		if (interactive || parts.length > 0 || newProblems) {
+			const all = [...parts, ...problems];
+			const msg = all.length ? all.join(", ") : "everything up to date";
+			new Notice(`BookStack Sync: ${msg}${problems.length ? ' — "Show last sync report" for details' : ""}`, problems.length ? 10000 : 4000);
 		}
-		this.setStatus(report.errors.length ? "warn" : "ok", parts.join(", "));
+		const problemCount = report.errors.length + report.refused.length + report.notSynced.length + report.conflicts;
+		this.setStatus(problemCount ? "warn" : "ok", [...parts, ...problems].join(", "), problemCount);
+		this.updateNoteStatus();
 	}
 
 	private handleError(e: unknown): void {
@@ -357,14 +439,14 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 	}
 
-	private setStatus(kind: "idle" | "syncing" | "ok" | "warn" | "error" | "off", detail = ""): void {
+	private setStatus(kind: "idle" | "syncing" | "ok" | "warn" | "error" | "off", detail = "", count = 0): void {
 		if (!this.statusEl) return;
 		const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 		const text = {
 			idle: "BookStack",
 			syncing: "BookStack ⟳",
 			ok: `BookStack ✓ ${time}`,
-			warn: `BookStack ⚠ ${time}`,
+			warn: `BookStack ⚠ ${count || ""} ${time}`.replace(/\s+/g, " "),
 			error: "BookStack ✗",
 			off: "BookStack ⏸",
 		}[kind];
@@ -388,6 +470,11 @@ export default class BookStackSyncPlugin extends Plugin {
 				],
 			},
 			{ label: "Errors", items: r.errors.map((e) => `${e.path}: ${e.message}`) },
+			{
+				label: "Refused by BookStack (permissions)",
+				items: r.refused.map((x) => `${x.path}: ${x.message}${x.held ? " (not retried until it changes or you run Sync now)" : ""}`),
+			},
+			{ label: "Can't be synced where they are", items: r.notSynced.map((x) => `${x.path}: ${x.reason}`) },
 			{ label: "Warnings", items: r.warnings },
 		]).open();
 	}
@@ -418,7 +505,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			return modal;
 		} catch (e) {
 			const msg =
-				e instanceof BookStackError && e.kind === "auth"
+				e instanceof BookStackError && (e.kind === "auth" || e.kind === "forbidden")
 					? "the API token's user is not allowed to manage permissions of this item"
 					: (e as Error).message;
 			new Notice(`BookStack: cannot open permissions — ${msg}`, 10000);

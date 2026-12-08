@@ -50,20 +50,45 @@ export interface RenameHint {
 	to: string;
 }
 
+/** An action BookStack refused (HTTP 403): not retried in the background until the item changes. */
+export interface Refusal {
+	op: RefusalOp;
+	/** engine path of the item */
+	path: string;
+	/** fingerprint of the item when refused (content hash or path) */
+	sig: string;
+	message: string;
+	at: string;
+}
+
+export type RefusalOp =
+	| "update"
+	| "create-page"
+	| "create-chapter"
+	| "create-book"
+	| "create-shelf"
+	| "shelve-book"
+	| "rename"
+	| "move";
+
 export interface StateData {
 	version: 2;
 	entries: Entry[];
 	hints: RenameHint[];
 	lastSuccess?: string;
+	refusals?: Refusal[];
 }
 
 export const LEGACY_NAME = "\u0000legacy";
+
+const refusalKey = (op: string, path: string) => `${op}\u0000${path}`;
 
 export class StateStore {
 	private byKey = new Map<string, Entry>();
 	private byPath = new Map<string, Entry>();
 	hints: RenameHint[] = [];
 	lastSuccess?: string;
+	readonly refusals = new Map<string, Refusal>();
 	dirty = false;
 
 	constructor(data?: StateData) {
@@ -71,8 +96,26 @@ export class StateStore {
 			for (const e of data.entries) this.add(e);
 			this.hints = [...(data.hints ?? [])];
 			this.lastSuccess = data.lastSuccess;
+			for (const r of data.refusals ?? []) {
+				if (r && typeof r.path === "string" && typeof r.op === "string") this.refusals.set(refusalKey(r.op, r.path), r);
+			}
 		}
 		this.dirty = false;
+	}
+
+	getRefusal(op: RefusalOp, path: string): Refusal | undefined {
+		return this.refusals.get(refusalKey(op, path));
+	}
+	setRefusal(r: Refusal): void {
+		this.refusals.set(refusalKey(r.op, r.path), r);
+		this.dirty = true;
+	}
+	clearRefusal(op: RefusalOp, path: string): void {
+		if (this.refusals.delete(refusalKey(op, path))) this.dirty = true;
+	}
+	/** Refusals concerning `path` (or, for folders, anything below it). */
+	refusalsFor(path: string): Refusal[] {
+		return Array.from(this.refusals.values()).filter((r) => r.path === path);
 	}
 
 	get size(): number {
@@ -200,6 +243,7 @@ export class StateStore {
 			entries: this.all().sort((a, b) => a.path.localeCompare(b.path)),
 			hints: this.hints,
 			lastSuccess: this.lastSuccess,
+			refusals: Array.from(this.refusals.values()),
 		};
 	}
 }
@@ -300,7 +344,15 @@ export function loadState(raw: string | null): LoadResult {
 			e.path = normalizeEnginePath(e.path);
 			e.syncedPath = normalizeEnginePath(e.syncedPath ?? e.path);
 		}
-		return { state: new StateStore({ version: 2, entries: valid, hints: obj.hints ?? [], lastSuccess: obj.lastSuccess }) };
+		return {
+			state: new StateStore({
+				version: 2,
+				entries: valid,
+				hints: obj.hints ?? [],
+				lastSuccess: obj.lastSuccess,
+				refusals: Array.isArray(obj.refusals) ? obj.refusals : [],
+			}),
+		};
 	}
 	if (obj && (Array.isArray(obj.mapping) || Array.isArray(obj.local))) {
 		const s = new StateStore(migrateV1(obj));

@@ -16,6 +16,12 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 - Changes were detected by comparing clocks across machines (missed or phantom updates).
 - The API secret field corrupted the secret when edited; listing failed entirely without recycle-bin (admin) permissions.
 
+### Permissions
+- Works with any BookStack user, not just admins: an action BookStack refuses (HTTP 403) no longer aborts the sync or blames the token. The rest syncs; the refused item is kept locally (a refused deletion is restored); a new book that cannot be put on its shelf is not left behind in BookStack; refusals are reported, counted in the status bar, not retried in the background until the item changes, and retried by "Sync now".
+- Only an invalid token (401) or a user without "Access system API" stops a sync, with a precise message.
+- Status bar indicator for the active note (synced / not yet synced / refused / not synced, with the reason); notes created or moved where they can never sync are flagged immediately; automatic syncs only notify new problems.
+- Tested with Admin, Editor, read-only Viewer, users without shelf-edit / delete / create rights, and per-book restrictions.
+
 ### Added
 - Images embedded in notes are uploaded to the page's BookStack image gallery and shown inline; other linked files become page attachments. Links are converted back when pulling, so notes stay unchanged.
 - Images and linked attachments of BookStack pages are downloaded into the vault's attachment folder when pulling and linked as `![[…]]`/`[[…]]` (size limit setting, shared images downloaded once, never deleted from BookStack).

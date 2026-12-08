@@ -43,6 +43,29 @@ stable versions (`X.Y.Z`) and release candidates (`X.Y.Z-rc.N`, test builds — 
 4. Pick the **mode**: *Manual* (status bar click / “Sync now” command) or *Live* (after edits, plus a periodic check of BookStack).
 5. Toggle the **shelves** (top-level folders) to sync. Nothing outside them is ever touched.
 
+## BookStack permissions of the token's user
+
+The plugin acts as the user who owns the API token, with exactly that user's BookStack permissions. Admin rights are **not** needed. What each action requires in BookStack:
+
+| Action in Obsidian | BookStack permission needed |
+|---|---|
+| any sync | the role's **Access system API** permission, and view permission on what is synced |
+| edit or rename a note/folder | edit on that page/chapter/book/shelf |
+| new note / folder | create pages (chapters, books…) in the parent; a new book also needs **edit on its shelf** (to be placed on it) |
+| delete (or move out of the synced shelves) | delete on the item |
+| move a note into another book/chapter | edit **and delete** on the note, and create in the destination |
+
+When BookStack refuses an action, the sync goes on with everything else and nothing is lost:
+
+- a refused edit, rename, move or new item stays exactly as it is locally (unsynced); a refused **deletion** brings the item back from BookStack;
+- a new book that cannot be placed on its shelf is removed again from BookStack — nothing is left outside the shelf;
+- every refusal is listed in **Show last sync report** and counted in the status bar; the note you are on shows its own state (**synced**, **not yet synced**, **⚠ refused**, **⚠ not synced** — click it for the reason);
+- refused actions are not retried by automatic syncs until the item changes; **Sync now** retries them (e.g. after the permissions were fixed).
+
+**Read-only use** (e.g. a guest/viewer account that only reads the wiki): set the direction to **Pull**. The vault then mirrors BookStack; nothing is ever sent.
+
+Notes placed where BookStack cannot have them (directly in the sync folder or a shelf, below chapter level, in an unselected shelf folder) are flagged as soon as you create or move them.
+
 ## Sync folder
 
 *Settings → Sync folder*: the vault folder that contains your shelves (empty = vault root).
