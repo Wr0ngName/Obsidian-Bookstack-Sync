@@ -4,7 +4,9 @@ Obsidian plugin that keeps notes in your vault in sync with a [BookStack](https:
 
 ## How the vault maps to BookStack
 
-Each **synced top-level folder** is a BookStack **shelf** with the same name:
+By default the shelves are top-level folders of the vault. With the **Sync folder** setting they can live in a sub-folder instead (e.g. `BookStack/`), so a BookStack mirror can sit inside a larger vault: nothing outside that folder is ever synced, renamed, moved or deleted.
+
+Each **synced folder** (directly inside the sync folder) is a BookStack **shelf** with the same name:
 
 ```
 <Shelf>/                          → shelf
@@ -16,7 +18,7 @@ Each **synced top-level folder** is a BookStack **shelf** with the same name:
 
 - Only Markdown notes become pages. Folders that contain no note (e.g. an `_attachments` folder full of images) never become books or chapters, so attachments can live anywhere — inside the synced folders or not.
 - **Images and attachments** referenced by a note are uploaded with it: embedded images (`![[photo.png]]`, `![alt](img/photo.png)`) go to the page's image gallery and appear inline in BookStack; other linked files (`[[manual.pdf]]`, `[text](docs/spec.docx)`) become page attachments. Links are resolved like Obsidian does. When pulling, those BookStack URLs are turned back into your original links, so notes do not change.
-- Images and attachments added **in BookStack** are downloaded into your vault when pulling — into the folder set in Obsidian's *Default location for new attachments* — and linked the Obsidian way (`![[photo.png]]`, `[[manual.pdf]]`). Editing such an image locally replaces it in BookStack in place; removing it from a note never deletes it from BookStack (other pages may use it). An image used by several pages is downloaded once. Files above the *download limit* (default 20 MB, 0 = never download), draw.io diagrams and images hosted elsewhere stay links. Attachments in BookStack's sidebar that the page text does not link to are not downloaded. A changed file is re-uploaded in place (same URL); a file no longer referenced is removed from BookStack.
+- Images and attachments added **in BookStack** are downloaded into your vault when pulling — into the folder set in Obsidian's *Default location for new attachments* — and linked by their full vault path (`![[_attachments/photo.png]]`, `[[_attachments/manual.pdf]]`), which is unambiguous; Obsidian updates such links when you move the file. Once synced, an embed stays tied to the exact file it was synced with: adding a same-named file elsewhere in the vault never changes what is uploaded. Editing such an image locally replaces it in BookStack in place; removing it from a note never deletes it from BookStack (other pages may use it). An image used by several pages is downloaded once. Files above the *download limit* (default 20 MB, 0 = never download), draw.io diagrams and images hosted elsewhere stay links. Attachments in BookStack's sidebar that the page text does not link to are not downloaded. A changed file is re-uploaded in place (same URL); a file no longer referenced is removed from BookStack.
 - Notes placed directly in a shelf folder, or below chapter level, cannot exist in BookStack: they are skipped and listed as warnings in the sync report.
 - *Ignored files and folders* (setting, default `*.excalidraw.md`) are never synced.
 - BookStack page **tags** appear on the last line of the note as `Tags: #name #name/value` (spaces become `_`). Inline `#hashtags` in the note are also sent as tags.
@@ -40,6 +42,21 @@ stable versions (`X.Y.Z`) and release candidates (`X.Y.Z-rc.N`, test builds — 
 3. Pick the **direction**: *Pull* (BookStack → Obsidian), *Push* (Obsidian → BookStack) or *Both*.
 4. Pick the **mode**: *Manual* (status bar click / “Sync now” command) or *Live* (after edits, plus a periodic check of BookStack).
 5. Toggle the **shelves** (top-level folders) to sync. Nothing outside them is ever touched.
+
+## Sync folder
+
+*Settings → Sync folder*: the vault folder that contains your shelves (empty = vault root).
+
+- Paths are tracked relative to this folder, so renaming or moving it (or a folder containing it) in Obsidian is followed automatically, without any re-sync.
+- If the folder is missing (renamed outside Obsidian, not created yet), syncing pauses with a message instead of treating every note as deleted.
+- Images and attachments may live anywhere in the vault, inside or outside the sync folder.
+- **Moving a note or folder out** of the synced shelves (out of the sync folder, or into a shelf folder that is not selected) removes it from BookStack, like deleting it — the local copy you moved is kept as is. Same safety rules as deletions; if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page. Deselecting a shelf or changing the sync folder setting never deletes anything.
+
+**Moving a dedicated BookStack vault into another vault** (no re-upload, no duplicates):
+
+1. Close Obsidian. Move the shelf folders (and any images they use) of the dedicated vault into a folder of the target vault, e.g. `<main vault>/BookStack/`. Leave the old `.obsidian` and `.trash` folders behind.
+2. Copy the old vault's `.obsidian/plugins/bookstack-sync/` folder (settings + sync database) into the target vault's `.obsidian/plugins/`.
+3. Open the target vault, set **Sync folder** to `BookStack`, run **Sync now**. The report should show nothing transferred: everything is re-linked in place.
 
 ## BookStack permissions from Obsidian
 

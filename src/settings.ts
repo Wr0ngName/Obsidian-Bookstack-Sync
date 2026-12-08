@@ -1,5 +1,6 @@
 /** Plugin settings (pure module: no Obsidian imports, unit-tested). */
 import type { LogLevel } from "./core/logger";
+import { normalizeRoot } from "./core/rooted-vault";
 
 export type SyncMode = "live" | "manual";
 export type SyncDirection = "none" | "pull" | "push" | "both";
@@ -26,6 +27,10 @@ export interface BookStackSyncSettings {
 	ignorePatterns: string[];
 	/** Largest image/attachment downloaded from BookStack, in MB (0 = never download). */
 	maxDownloadMB: number;
+	/** Vault folder whose subfolders are the shelves ("" = vault root). */
+	syncRoot: string;
+	/** Set when the sync folder was changed by hand: the next sync confirms every deletion. */
+	confirmNextDeletions: boolean;
 }
 
 export const DEFAULT_SETTINGS: BookStackSyncSettings = {
@@ -43,6 +48,8 @@ export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	deletionGuard: 10,
 	ignorePatterns: ["*.excalidraw.md"],
 	maxDownloadMB: 20,
+	syncRoot: "",
+	confirmNextDeletions: false,
 };
 
 export const LIMITS = {
@@ -103,10 +110,14 @@ export function normalizeSettings(raw: unknown): BookStackSyncSettings {
 				)
 			: [...d.ignorePatterns],
 		maxDownloadMB: clampInt(r.maxDownloadMB, LIMITS.maxDownloadMB.min, LIMITS.maxDownloadMB.max, d.maxDownloadMB),
+		syncRoot: (typeof r.syncRoot === "string" ? normalizeRoot(r.syncRoot) : null) ?? d.syncRoot,
+		confirmNextDeletions: r.confirmNextDeletions === true,
 	};
 }
 
+/** `path` is relative to the sync folder; a leading "/" marks a path outside it. */
 export function isInTargets(path: string, targets: string[]): boolean {
-	const top = path.replace(/^\/+/, "").split("/")[0];
+	if (path.startsWith("/")) return false;
+	const top = path.split("/")[0];
 	return top !== "" && targets.includes(top);
 }

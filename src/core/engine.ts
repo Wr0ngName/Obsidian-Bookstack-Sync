@@ -95,6 +95,8 @@ export interface EngineOptions {
 	targets: string[];
 	direction: Direction;
 	resolveConflict: (c: Conflict) => Promise<Resolution>;
+	/** Every deletion needs confirmation this run (e.g. first sync after the sync folder changed). */
+	confirmAllDeletions?: boolean;
 	/** Called when the run would delete more than `deletionGuard` items. */
 	confirmDeletions: (plan: PlannedDeletion[], total: number) => Promise<boolean>;
 	deletionGuard: number;
@@ -145,6 +147,11 @@ function emptyReport(): SyncReport {
 		warnings: [],
 		errors: [],
 	};
+}
+
+/** Errors that must stop the run: auth/network/config API errors, sync folder gone, … */
+function isFatal(e: unknown): boolean {
+	return (e as { fatal?: boolean } | null)?.fatal === true;
 }
 
 export function roleOf(path: string, kind: "file" | "folder"): Role | null {
@@ -214,6 +221,7 @@ export class SyncEngine {
 			return this.report;
 		}
 		try {
+			await this.finishPendingRenames();
 			this.state.applyHints();
 			await this.snapshotLocal();
 			// absorb renames that happened while we were listing
@@ -253,7 +261,8 @@ export class SyncEngine {
 		try {
 			await fn();
 		} catch (e) {
-			if (e instanceof BookStackError && e.fatal) throw e;
+			// fatal = continuing is pointless or unsafe (auth/network errors, sync folder gone…)
+			if (isFatal(e)) throw e;
 			const message = e instanceof Error ? e.message : String(e);
 			if (e instanceof BookStackError && e.kind === "not_found") {
 				this.report.warnings.push(`${path}: remote item vanished during sync, will retry next run`);
@@ -501,20 +510,56 @@ export class SyncEngine {
 		}
 		this.state.relocate(from, to);
 		this.state.relocateSynced(from, to);
+		// embedded files stored inside a folder we just moved move with it
+		this.state.relocateAssets(from, to);
 	}
 
 	private async renameOnDisk(from: string, to: string): Promise<void> {
 		if (from === to) return;
 		if (from.toLowerCase() === to.toLowerCase()) {
-			// case-only rename: go through a temporary name for case-insensitive file systems
+			// Case-only rename: through a temporary name for case-insensitive file systems.
+			// Recorded first, so a run stopped between the two steps is completed by the next one.
 			const tmp = `${to}.bsync-tmp-${this.now()}`;
+			const entry = this.state.getByPath(from);
+			if (entry) {
+				entry.pendingRename = { tmp, to };
+				this.state.dirty = true;
+				await this.checkpoint(true);
+			}
 			await this.vault.rename(from, tmp);
 			await this.vault.rename(tmp, to);
+			if (entry) delete entry.pendingRename;
 		} else {
 			await this.vault.rename(from, to);
 		}
 		this.relocateTracked(from, to);
 		this.report.renamedOrMoved++;
+	}
+
+	/** Complete case-only renames that a previous run started but could not finish. */
+	private async finishPendingRenames(): Promise<void> {
+		for (const e of this.state.all()) {
+			const p = e.pendingRename;
+			if (!p) continue;
+			const from = e.path;
+			if ((await this.vault.stat(p.tmp)) !== null && (await this.vault.stat(p.to)) === null) {
+				try {
+					await this.vault.rename(p.tmp, p.to); // stopped between the two steps
+				} catch (err) {
+					if (isFatal(err)) throw err;
+					this.report.warnings.push(`${from}: could not finish an interrupted rename (${(err as Error).message}); will retry`);
+					continue;
+				}
+			}
+			if (from !== p.to && (await this.vault.stat(p.to)) !== null) {
+				this.state.relocate(from, p.to);
+				this.state.relocateSynced(from, p.to);
+				this.state.relocateAssets(from, p.to);
+			}
+			delete e.pendingRename;
+			this.state.dirty = true;
+			this.log.info(`completed interrupted rename ${from} → ${p.to}`);
+		}
 	}
 
 	private parentEntryOfPath(path: string): Entry | undefined | null {
@@ -632,7 +677,14 @@ export class SyncEngine {
 
 	private async reconcileEntry(e: Entry): Promise<void> {
 		if (!this.state.get(keyOf(e.type, e.id))) return; // removed while processing a parent
-		if (!this.inTargets(e.path)) return; // outside synced folders: left untouched
+		if (!this.inTargets(e.path)) {
+			// Moved out of the synced shelves (the move was reported, so the last synced path is
+			// still inside them): it leaves BookStack too, exactly like a local deletion. The local
+			// copy, wherever it went, is never touched. A deselected shelf or a changed sync folder
+			// leave paths as they were, so those never get here.
+			if (this.inTargets(e.syncedPath) && !this.isBlocked(e.path)) await this.movedOut(e);
+			return;
+		}
 		if (this.isBlocked(e.path)) return;
 
 		const key = keyOf(e.type, e.id);
@@ -669,6 +721,17 @@ export class SyncEngine {
 				if (e.type === "page") await this.reconcileContent(e, r);
 			}
 		});
+	}
+
+	private async movedOut(e: Entry): Promise<void> {
+		const key = keyOf(e.type, e.id);
+		const r = this.remote.get(key);
+		if (!r) {
+			// already gone in BookStack (or no longer in a synced shelf there): just unlink
+			if (!this.remoteAll.has(key)) this.forgetTree(e);
+			return;
+		}
+		await this.guarded(e.path, () => this.localGone(e, r, "moved out of the synced folders"));
 	}
 
 	private forgetTree(e: Entry): void {
@@ -758,8 +821,8 @@ export class SyncEngine {
 		return false;
 	}
 
-	/** Linked item exists in BookStack but is gone locally. */
-	private async localGone(e: Entry, r: RemoteNode): Promise<void> {
+	/** Linked item exists in BookStack but is gone locally (deleted, or moved out of the synced folders). */
+	private async localGone(e: Entry, r: RemoteNode, how = "deleted locally"): Promise<void> {
 		if (!this.canPush) {
 			this.forgetTree(e); // pull mirror: re-download
 			return;
@@ -774,7 +837,7 @@ export class SyncEngine {
 		}
 		if (this.opts.direction === "both" && this.remoteSubtreeDirty(e, r)) {
 			this.forgetTree(e);
-			this.report.warnings.push(`${e.path}: deleted locally but changed in BookStack — restoring from BookStack`);
+			this.report.warnings.push(`${e.path}: ${how} but changed in BookStack — restoring it from BookStack`);
 			return;
 		}
 		// Deleting a shelf in BookStack does not delete its books: delete them explicitly —
@@ -969,11 +1032,24 @@ export class SyncEngine {
 		for (const a of e.assets ?? []) {
 			if (isMarker(a)) continue;
 			const st = await this.vault.stat(a.path);
-			if (!st || st.mtime !== a.mtime) return true;
+			if (!st) {
+				if (a.missing) continue; // already handled: BookStack keeps its copy
+				return true;
+			}
+			if (a.missing) return true; // the file is back
+			if (st.mtime === a.mtime) continue;
+			// touched/copied but identical (e.g. the vault was copied elsewhere): not a change
+			if (a.id !== 0 && hashBytes(await this.vault.readBinary(a.path)) === a.hash) {
+				a.mtime = st.mtime;
+				this.state.dirty = true;
+				continue;
+			}
+			return true;
 		}
 		if (text !== undefined) {
 			const known = new Set((e.assets ?? []).map((a) => a.path));
 			for (const ref of findAssetRefs(parseNote(text).body)) {
+				if (this.pinnedRecord(e, ref)) continue; // already tied to a recorded file
 				const p = await this.vault.resolveLink(ref.linkpath, e.path);
 				if (p && !known.has(p)) return true;
 			}
@@ -993,20 +1069,44 @@ export class SyncEngine {
 		const replacements = new Map<string, string>();
 		for (const ref of refs) {
 			if (replacements.has(ref.token)) continue;
-			const path = await this.vault.resolveLink(ref.linkpath, e.path);
+			const pinned = this.pinnedRecord(e, ref);
+			let path: string | null;
+			if (pinned && (await this.vault.stat(pinned.path))?.kind === "file") {
+				path = pinned.path;
+			} else {
+				path = await this.vault.resolveLink(ref.linkpath, e.path);
+				// The synced file is gone. Only follow the link to another file if it has the very
+				// same content (the file was moved); never upload a different file in its place.
+				const same = path !== null && pinned !== undefined && hashBytes(await this.vault.readBinary(path)) === pinned.hash;
+				// (a record that was never uploaded has no BookStack copy to keep: just retry)
+				if (pinned && pinned.id !== 0 && !same) {
+					if (!pinned.missing) {
+						this.report.warnings.push(
+							`${e.path}: embedded file ${pinned.path} is missing — BookStack keeps its copy; re-link the embed to use another file`,
+						);
+					}
+					kept.set(pinned.path, { ...pinned, missing: true });
+					if (pinned.id !== 0) replacements.set(ref.token, remoteToken(pinned.kind, ref.label, pinned.url));
+					continue;
+				}
+			}
 			if (!path) continue;
 			let rec = kept.get(path);
 			if (!rec) {
 				try {
 					rec =
 						previous.find((a) => a.path === path) ?? (await this.movedAsset(previous, kept, path)) ?? undefined;
-					rec = await this.ensureAsset(e, rec, path, ref.token);
+					rec = await this.ensureAsset(e, rec, path, ref.token, ref.linkpath);
+					delete rec.missing;
+					// the link text now used for this file (it changes when the file is renamed)
+					rec.link = ref.linkpath;
+					rec.token = ref.token;
 				} catch (err) {
-					if (err instanceof BookStackError && err.fatal) throw err;
+					if (isFatal(err)) throw err;
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
 					const st = await this.vault.stat(path);
 					// remember the failure so it is retried only when the file changes
-					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, mtime: st?.mtime, hash: "failed" };
+					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, link: ref.linkpath, mtime: st?.mtime, hash: "failed" };
 				}
 				kept.set(path, rec);
 			}
@@ -1022,7 +1122,7 @@ export class SyncEngine {
 				if (old.kind === "image") await this.api.deleteImage(old.id);
 				else await this.api.deleteAttachment(old.id);
 			} catch (err) {
-				if (err instanceof BookStackError && err.fatal) throw err;
+				if (isFatal(err)) throw err;
 			}
 		}
 		const all = [...kept.values(), ...previous.filter(isMarker)];
@@ -1057,7 +1157,7 @@ export class SyncEngine {
 			known.add(ref.url);
 			const shared = await this.sharedAsset(ref.url);
 			if (shared) {
-				records.push({ ...shared, token: await this.localToken(shared.kind, shared.path, notePath) });
+				records.push({ ...shared, ...(await this.localToken(shared.kind, shared.path)) });
 				continue;
 			}
 			try {
@@ -1065,7 +1165,7 @@ export class SyncEngine {
 				records.push(rec);
 				if (!isMarker(rec)) this.report.downloaded++;
 			} catch (err) {
-				if (err instanceof BookStackError && err.fatal) throw err;
+				if (isFatal(err)) throw err;
 				this.report.warnings.push(`${notePath}: could not download ${ref.url}: ${(err as Error).message}`);
 				records.push(this.marker(ref));
 			}
@@ -1086,9 +1186,38 @@ export class SyncEngine {
 		return undefined;
 	}
 
-	private async localToken(kind: "image" | "file", path: string, notePath: string): Promise<string> {
-		const link = await this.vault.linkText(path, notePath);
-		return kind === "image" ? `![[${link}]]` : `[[${link}]]`;
+	/**
+	 * The record an embed was synced with. While its file exists the embed stays pinned to it,
+	 * so a same-named file added elsewhere in the vault can never take its place.
+	 */
+	private pinnedRecord(e: Entry, ref: { token: string; linkpath: string }): AssetRecord | undefined {
+		// A link names a file by its name: a record whose file has another name (it was renamed
+		// since) is not what this link means any more, even if the old link text still matches.
+		const linkName = (ref.linkpath.split("/").pop() ?? "").toLowerCase();
+		return (e.assets ?? []).find(
+			(a) =>
+				!isMarker(a) &&
+				(a.token === ref.token || (a.link !== undefined && a.link === ref.linkpath)) &&
+				(a.path.split("/").pop() ?? "").toLowerCase() === linkName,
+		);
+	}
+
+	/**
+	 * Links written for downloaded files use the full vault path: unambiguous from the start.
+	 * A path containing characters that break [[wikilinks]] (e.g. a book named "C# Guide")
+	 * is written as a percent-encoded markdown link instead.
+	 */
+	private async localToken(kind: "image" | "file", path: string): Promise<{ token: string; link: string }> {
+		const link = await this.vault.fullLinkPath(path);
+		if (/[#^[\]|()]/.test(link)) {
+			const encoded = link
+				.split("/")
+				.map((seg) => encodeURIComponent(seg).replace(/\(/g, "%28").replace(/\)/g, "%29"))
+				.join("/");
+			const label = (link.split("/").pop() ?? link).replace(/[[\]]/g, "");
+			return { token: kind === "image" ? `![${label}](${encoded})` : `[${label}](${encoded})`, link };
+		}
+		return { token: kind === "image" ? `![[${link}]]` : `[[${link}]]`, link };
 	}
 
 	private async download(pageId: number, notePath: string, ref: RemoteAssetRef, limit: number): Promise<AssetRecord> {
@@ -1117,10 +1246,18 @@ export class SyncEngine {
 			);
 			return this.marker(ref);
 		}
-		const dot = name.lastIndexOf(".");
-		const safe = dot > 0 ? sanitizeName(name.slice(0, dot)) + name.slice(dot).replace(/[\\/*"<>:|?]/g, "_") : sanitizeName(name);
-		const path = await this.vault.attachmentPath(safe, notePath);
-		await this.vault.createBinary(path, data);
+		const safe = wikilinkSafeFileName(name);
+		const hash = hashBytes(data);
+		let path = await this.vault.attachmentPath(safe, notePath);
+		// An identical file already there under its plain name (e.g. downloaded by a run that
+		// was stopped before it could record it) is reused rather than duplicated as "x 1.png".
+		const plain = path.slice(0, path.lastIndexOf("/") + 1) + safe;
+		const existing = plain !== path ? await this.vault.stat(plain) : null;
+		if (existing?.kind === "file" && hashBytes(await this.vault.readBinary(plain)) === hash) {
+			path = plain;
+		} else {
+			await this.vault.createBinary(path, data);
+		}
 		const st = await this.vault.stat(path);
 		this.log.info(`downloaded ${ref.kind} ${path} for ${notePath}`);
 		return {
@@ -1128,9 +1265,9 @@ export class SyncEngine {
 			kind: ref.kind,
 			id,
 			url: ref.url,
-			token: await this.localToken(ref.kind, path, notePath),
+			...(await this.localToken(ref.kind, path)),
 			mtime: st?.mtime,
-			hash: hashBytes(data),
+			hash,
 			owned: false,
 		};
 	}
@@ -1157,12 +1294,18 @@ export class SyncEngine {
 		return { ...match, path, mtime: st?.mtime };
 	}
 
-	private async ensureAsset(e: Entry, rec: AssetRecord | undefined, path: string, token: string): Promise<AssetRecord> {
+	private async ensureAsset(
+		e: Entry,
+		rec: AssetRecord | undefined,
+		path: string,
+		token: string,
+		link: string,
+	): Promise<AssetRecord> {
 		const st = await this.vault.stat(path);
-		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return rec;
+		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return { ...rec, link: rec.link ?? link };
 		const data = await this.vault.readBinary(path);
 		const hash = hashBytes(data);
-		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime };
+		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime, link: rec.link ?? link };
 		const kind = assetKind(path);
 		const name = path.split("/").pop() ?? path;
 		let res: { id: number; url: string } | undefined;
@@ -1175,7 +1318,17 @@ export class SyncEngine {
 		}
 		res ??= kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
 		this.log.info(`uploaded ${kind} ${path} for ${e.path}`);
-		return { path, kind, id: res.id, url: res.url, token: rec?.token ?? token, mtime: st?.mtime, hash, owned: rec ? rec.owned : true };
+		return {
+			path,
+			kind,
+			id: res.id,
+			url: res.url,
+			token: rec?.token ?? token,
+			link: rec?.link ?? link,
+			mtime: st?.mtime,
+			hash,
+			owned: rec ? rec.owned : true,
+		};
 	}
 
 	/**
@@ -1257,7 +1410,7 @@ export class SyncEngine {
 		const total = plan.reduce((s, p) => s + p.count, 0);
 		// A whole shelf going away (e.g. a synced folder missing or renamed while Obsidian
 		// was closed) always needs confirmation, whatever the threshold.
-		if (total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
+		if (this.opts.confirmAllDeletions || total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
 			const ok = await this.opts.confirmDeletions(plan, total);
 			if (!ok) {
 				this.report.skippedDeletions += total;
@@ -1499,6 +1652,17 @@ export class SyncEngine {
 	private linkNew(type: ItemType, id: number, name: string, path: string, parent: string | undefined): Entry {
 		return this.state.add({ type, id, path, syncedPath: path, name, parent });
 	}
+}
+
+/**
+ * File name for a downloaded file that is safe both on disk and inside a [[wikilink]]
+ * (`#`, `^`, `[`, `]`, `|` have special meaning in links).
+ */
+export function wikilinkSafeFileName(name: string): string {
+	const dot = name.lastIndexOf(".");
+	const stem = dot > 0 ? name.slice(0, dot) : name;
+	const ext = dot > 0 ? name.slice(dot).replace(/[^A-Za-z0-9.]/g, "") : "";
+	return sanitizeName(stem.replace(/[#^[\]|]/g, "_")) + ext;
 }
 
 export async function runSync(opts: EngineOptions): Promise<SyncReport> {

@@ -9,7 +9,7 @@
  *                    remote name/parent ≠ entry.name/parent
  */
 import type { AssetRecord } from "./assets";
-import { basename, dirname, normalizePath, rebase } from "./names";
+import { basename, dirname, normalizeEnginePath, normalizePath, rebase } from "./names";
 
 export type ItemType = "bookshelf" | "book" | "chapter" | "page";
 export const TYPE_ORDER: Record<ItemType, number> = { bookshelf: 0, book: 1, chapter: 2, page: 3 };
@@ -37,6 +37,8 @@ export interface Entry {
 	rhash?: string;
 	/** Pages: files embedded/linked by the note and uploaded to BookStack. */
 	assets?: AssetRecord[];
+	/** A case-only rename in progress (via a temporary name): finished by the next run if interrupted. */
+	pendingRename?: { tmp: string; to: string };
 	/** Books: created by us, not yet confirmed on their shelf (`parent`). Retried every run. */
 	pendingShelf?: boolean;
 	/** Set on entries migrated from v1 until their first reconciliation (epoch ms of v1 lastSynced). */
@@ -150,8 +152,36 @@ export class StateStore {
 		this.dirty = true;
 	}
 
+	/**
+	 * A file or folder was moved/renamed in the vault: embedded files recorded under it follow.
+	 * Paths are engine paths ("/…" for files outside the sync folder).
+	 */
+	relocateAssets(from: string, to: string): void {
+		from = normalizeEnginePath(from);
+		to = normalizeEnginePath(to);
+		if (from === to) return;
+		for (const e of this.byKey.values()) {
+			for (const a of e.assets ?? []) {
+				if (a.path === "") continue;
+				const p = rebase(a.path, from, to);
+				if (p !== null) {
+					const oldName = a.path.split("/").pop() ?? "";
+					const newName = p.split("/").pop() ?? "";
+					if (oldName !== newName && oldName !== "") {
+						// Obsidian rewrites links to a renamed file: so does the record (pull mapping)
+						a.token = a.token.split(oldName).join(newName);
+						if (a.link !== undefined) a.link = a.link.split(oldName).join(newName);
+					}
+					a.path = p;
+					delete a.missing;
+					this.dirty = true;
+				}
+			}
+		}
+	}
+
 	addHint(from: string, to: string): void {
-		this.hints.push({ from: normalizePath(from), to: normalizePath(to) });
+		this.hints.push({ from: normalizeEnginePath(from), to: normalizeEnginePath(to) });
 		this.dirty = true;
 	}
 
@@ -267,8 +297,8 @@ export function loadState(raw: string | null): LoadResult {
 			(e) => e && isItemType(e.type) && typeof e.id === "number" && typeof e.path === "string" && e.path !== "",
 		);
 		for (const e of valid) {
-			e.path = normalizePath(e.path);
-			e.syncedPath = normalizePath(e.syncedPath ?? e.path);
+			e.path = normalizeEnginePath(e.path);
+			e.syncedPath = normalizeEnginePath(e.syncedPath ?? e.path);
 		}
 		return { state: new StateStore({ version: 2, entries: valid, hints: obj.hints ?? [], lastSuccess: obj.lastSuccess }) };
 	}

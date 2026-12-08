@@ -218,3 +218,28 @@ describe("settings", () => {
 		expect(isInTargets("mmwave_radar.png", ["Writings"])).toBe(false);
 	});
 });
+
+describe("paths outside the sync folder in the state", () => {
+	it("keep their leading '/' in hints, after loading, and when assets move", () => {
+		const s = new StateStore();
+		s.add({ type: "page", id: 1, path: "Shelf/B/a.md", syncedPath: "Shelf/B/a.md", name: "a" });
+		s.addHint("/Shelf/B/a.md", "Shelf/B/b.md");
+		expect(s.hints).toEqual([{ from: "/Shelf/B/a.md", to: "Shelf/B/b.md" }]);
+		expect(s.applyHints()).toBe(1);
+		expect(s.get("page:1")!.path).toBe("Shelf/B/a.md"); // the outside path did NOT match the inside one
+
+		s.addHint("Shelf/B/a.md", "/Elsewhere/a.md");
+		s.applyHints();
+		expect(s.get("page:1")!.path).toBe("/Elsewhere/a.md");
+		const loaded = loadState(JSON.stringify(s.toJSON())).state;
+		expect(loaded.get("page:1")!.path).toBe("/Elsewhere/a.md");
+
+		const e = loaded.get("page:1")!;
+		e.assets = [{ path: "/img/x.png", kind: "image", id: 3, url: "u", token: "t", hash: "h", missing: true }];
+		loaded.relocateAssets("/img", "/archive/img");
+		expect(e.assets[0].path).toBe("/archive/img/x.png");
+		expect(e.assets[0].missing).toBeUndefined();
+		loaded.relocateAssets("/archive/img/x.png", "pics/x.png");
+		expect(e.assets[0].path).toBe("pics/x.png");
+	});
+});

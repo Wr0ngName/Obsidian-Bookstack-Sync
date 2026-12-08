@@ -94,6 +94,7 @@ let clock = Date.now();
 const tick = () => (clock = Math.max(clock + 1, Date.now()));
 
 export class Vault {
+	reverseRenameEvents = false;
 	private items = new Map<string, TAbstractFile>();
 	private handlers = new Map<string, Set<Handler>>();
 	adapter: DataAdapter;
@@ -214,6 +215,8 @@ export class Vault {
 			this.items.set(x.path, x);
 			events.push([x, prev]);
 		}
+		// Obsidian does not guarantee the order of the per-file events: tests can reverse it
+		if (this.reverseRenameEvents) events.reverse();
 		for (const [x, prev] of events) this.trigger("rename", x, prev);
 	}
 	async trash(f: TAbstractFile, _system: boolean): Promise<void> {
