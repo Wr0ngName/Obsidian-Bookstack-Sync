@@ -134,12 +134,19 @@ release:github:
   variables:
     GIT_DEPTH: "0" # full history: GitHub's main must receive every commit up to the release
   script:
-    - git fetch --quiet origin main
-    # a stable release is always a commit of main
-    - git merge-base --is-ancestor "$CI_COMMIT_SHA" origin/main || { echo "tag $CI_COMMIT_TAG is not on main" >&2; exit 1; }
-    # token passed as a header (never in a URL or the job log); plain push = fast-forward only
-    - AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
-    - git -c credential.helper= -c "http.https://github.com/.extraheader=$AUTH" push "https://github.com/$GITHUB_REPO.git" "$CI_COMMIT_SHA:refs/heads/main" "refs/tags/$CI_COMMIT_TAG:refs/tags/$CI_COMMIT_TAG"
+    - |
+      set -eu
+      git fetch --quiet origin main
+      # a stable release is always a commit of main
+      if ! git merge-base --is-ancestor "$CI_COMMIT_SHA" origin/main; then
+        echo "tag $CI_COMMIT_TAG is not on main" >&2
+        exit 1
+      fi
+      # token passed as a header (never in a URL or the job log); plain push = fast-forward only
+      AUTH="AUTHORIZATION: basic $(printf '%s:%s' "${GITHUB_REPO%%/*}" "$GITHUB_TOKEN" | base64 -w0)"
+      REMOTE="https://github.com/$GITHUB_REPO.git"
+      git -c credential.helper= -c "http.https://github.com/.extraheader=$AUTH" push "$REMOTE" \
+        "$CI_COMMIT_SHA:refs/heads/main" "refs/tags/$CI_COMMIT_TAG:refs/tags/$CI_COMMIT_TAG"
     - node scripts/github-release.mjs
   retry:
     max: 1
