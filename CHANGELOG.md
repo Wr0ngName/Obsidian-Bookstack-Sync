@@ -15,6 +15,7 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 - Remote renames did not propagate to the vault; local moves were only partly applied in BookStack.
 - Changes were detected by comparing clocks across machines (missed or phantom updates).
 - The API secret field corrupted the secret when edited; listing failed entirely without recycle-bin (admin) permissions.
+- Emptying a chapter or book folder (moving its notes elsewhere) and deleting it before the next sync left the empty chapter/book in BookStack until a later sync; the moves and the deletion now happen in the same sync. A container still holding an item whose move BookStack refused is never deleted.
 
 ### Permissions
 - Works with any BookStack user, not just admins: an action BookStack refuses (HTTP 403) no longer aborts the sync or blames the token. The rest syncs; the refused item is kept locally (a refused deletion is restored); a new book that cannot be put on its shelf is not left behind in BookStack; refusals are reported, counted in the status bar, not retried in the background until the item changes, and retried by "Sync now".

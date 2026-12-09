@@ -271,6 +271,7 @@ export class SyncEngine {
 			await this.createFromRemote();
 			await this.createFromLocal();
 			for (const e of this.deferred) await this.guarded(e.path, () => this.retryDeferred(e));
+			await this.retryPostponedDeletions();
 			this.pruneRefusals();
 
 			if (this.report.errors.length === 0) this.state.lastSuccess = new Date(this.now()).toISOString();
@@ -947,12 +948,44 @@ export class SyncEngine {
 	}
 
 	/** Linked remote descendants whose local copy now lives outside `e` (moved away locally). */
-	private hasDescendantsMovedOut(e: Entry, r: RemoteNode): boolean {
+	/**
+	 * The container (gone locally) still holds, in BookStack, items that were moved out of it
+	 * locally and whose move is not applied yet: deleting it now would delete them too.
+	 */
+	private stillHoldsMovedItems(e: Entry, r: RemoteNode): boolean {
+		// Is `key` (still) inside the container in BookStack? Parents are updated as soon as a move
+		// is applied, so this follows the current chain (a page in a chapter that moved away is out).
+		const inside = (key: string | undefined): boolean => {
+			for (let k = key, hops = 0; k !== undefined && hops < 8; hops++) {
+				if (k === r.key) return true;
+				k = this.state.get(k)?.parent;
+			}
+			return false;
+		};
 		for (const n of this.remoteDescendants(r.key)) {
 			const d = this.state.get(n.key);
-			if (d && this.localFor(d) && !isSameOrUnder(d.path, e.path)) return true;
+			if (d && this.localFor(d) && !isSameOrUnder(d.path, e.path) && inside(d.parent)) return true;
 		}
 		return false;
+	}
+
+	/** Container deletions waiting for their moved-out contents (retried at the end of the run). */
+	private postponed: { e: Entry; r: RemoteNode; how: string; warning: string }[] = [];
+
+	private async retryPostponedDeletions(): Promise<void> {
+		const all = this.postponed;
+		this.postponed = [];
+		const ready = all.filter(({ e, r }) => this.state.get(keyOf(e.type, e.id)) === e && !this.localFor(e) && !this.stillHoldsMovedItems(e, r));
+		if (ready.length === 0) return;
+		this.deletions = [];
+		for (const p of ready) {
+			// its contents were moved out during this run: delete it now, not one sync later
+			const i = this.report.warnings.indexOf(p.warning);
+			if (i >= 0) this.report.warnings.splice(i, 1);
+			this.blocked.delete(p.e.path);
+			await this.guarded(p.e.path, () => this.localGone(p.e, p.r, p.how));
+		}
+		await this.executeDeletions();
 	}
 
 	/** Linked item exists in BookStack but is gone locally (deleted, or moved out of the synced folders). */
@@ -961,11 +994,13 @@ export class SyncEngine {
 			this.forgetTree(e); // pull mirror: re-download
 			return;
 		}
-		if (e.type !== "page" && this.hasDescendantsMovedOut(e, r)) {
+		if (e.type !== "page" && this.stillHoldsMovedItems(e, r)) {
 			// Contents were moved elsewhere before the folder was deleted: deleting the remote
-			// container now would delete them too. Their moves are applied first; the
-			// container is deleted on a later run once it no longer holds them.
-			this.report.warnings.push(`${e.path}: deletion postponed until the items moved out of it are synced`);
+			// container now would delete them too. Their moves are applied first (later in this
+			// run); the container is deleted at the end of the run once it no longer holds them.
+			const warning = `${e.path}: deletion postponed until the items moved out of it are synced`;
+			this.report.warnings.push(warning);
+			this.postponed.push({ e, r, how, warning });
 			this.blocked.add(e.path);
 			return;
 		}
