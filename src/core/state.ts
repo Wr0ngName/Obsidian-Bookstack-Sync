@@ -184,6 +184,15 @@ export class StateStore {
 			this.byPath.set(p, e);
 		}
 		if (moved.length) this.dirty = true;
+		// a refusal follows its item (shown on the note at its new place; retried there, as the
+		// signature includes the old path)
+		for (const [k, r] of Array.from(this.refusals)) {
+			const p = rebase(r.path, from, to);
+			if (p === null || p === r.path) continue;
+			this.refusals.delete(k);
+			this.refusals.set(refusalKey(r.op, p), { ...r, path: p });
+			this.dirty = true;
+		}
 	}
 
 	/** Rewrite baseline paths too — used after the engine itself moved things on disk. */

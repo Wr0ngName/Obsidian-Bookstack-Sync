@@ -247,6 +247,14 @@ export class SyncEngine {
 			await this.snapshotLocal();
 			// absorb renames that happened while we were listing
 			if (this.state.applyHints() > 0) await this.snapshotLocal();
+			// reported once, from the final snapshot
+			for (const path of this.unsupportedNotes) {
+				this.report.warnings.push(`${path}: notes must be at Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md — not synced`);
+				this.report.notSynced.push({
+					path,
+					reason: "BookStack pages must be inside a book: Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md",
+				});
+			}
 			await this.snapshotRemote();
 
 			this.initLegacyEntries();
@@ -257,6 +265,7 @@ export class SyncEngine {
 			await this.createFromRemote();
 			await this.createFromLocal();
 			for (const e of this.deferred) await this.guarded(e.path, () => this.retryDeferred(e));
+			this.pruneRefusals();
 
 			if (this.report.errors.length === 0) this.state.lastSuccess = new Date(this.now()).toISOString();
 		} finally {
@@ -277,17 +286,24 @@ export class SyncEngine {
 		this.lastPersist = this.now();
 	}
 
+	/** A refusal recorded for this exact item state, not to be retried now (reported as held). */
+	private held(op: RefusalOp, path: string, sig: string): boolean {
+		const prev = this.state.getRefusal(op, path);
+		if (prev && prev.sig === sig && !this.opts.retryRefused) {
+			this.report.refused.push({ path, op, message: prev.message, held: true });
+			return true;
+		}
+		return false;
+	}
+
 	/**
 	 * Run a BookStack write that the token's user may not be allowed to do. A refusal (403) is
 	 * not an error of the sync: it is recorded and reported, and — unless the item changed or
 	 * this is a manual sync — not retried, so background syncs do not hammer BookStack.
 	 */
 	private async attempt<T>(op: RefusalOp, path: string, sig: string, fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
+		if (this.held(op, path, sig)) return { ok: false };
 		const prev = this.state.getRefusal(op, path);
-		if (prev && prev.sig === sig && !this.opts.retryRefused) {
-			this.report.refused.push({ path, op, message: prev.message, held: true });
-			return { ok: false };
-		}
 		try {
 			const value = await fn();
 			if (prev) this.state.clearRefusal(op, path);
@@ -300,6 +316,38 @@ export class SyncEngine {
 			this.log.warn(`${path}: ${message}`);
 			return { ok: false };
 		}
+	}
+
+	/**
+	 * Forget refusals that no longer apply: the item is gone, or what was refused has since
+	 * happened anyway (done in BookStack, reverted locally, pulled over…). Otherwise the note
+	 * would keep showing "refused" forever.
+	 */
+	private pruneRefusals(): void {
+		for (const r of Array.from(this.state.refusals.values())) {
+			const e = this.state.getByPath(r.path);
+			let stale: boolean;
+			if (!this.inTargets(r.path) || !this.local.has(r.path)) stale = true;
+			else if (r.op === "create-page" || r.op === "create-chapter" || r.op === "create-book" || r.op === "create-shelf")
+				stale = !!e;
+			else if (!e) stale = r.op !== "shelve-book";
+			else if (r.op === "update") stale = e.mtime !== undefined && this.local.get(r.path)!.mtime === e.mtime;
+			else if (r.op === "rename") stale = localNameOf(e.syncedPath) === localNameOf(e.path);
+			else if (r.op === "move") {
+				const lp = this.parentEntryOfPath(e.path);
+				stale = (lp ? keyOf(lp.type, lp.id) : lp) === e.parent;
+			} else stale = !e.pendingShelf; // shelve-book
+			if (stale) this.state.clearRefusal(r.op, r.path);
+		}
+	}
+
+	/** The shelving refusal for a book that exists in BookStack anyway: say exactly that. */
+	private reportUnshelved(path: string, name: string): void {
+		const message = `BookStack refused to add this book to its shelf, and it could not be removed again: the book "${name}" exists in BookStack outside any shelf. Put it on the shelf or delete it there.`;
+		const ref = this.state.getRefusal("shelve-book", path);
+		if (ref && ref.message !== message) this.state.setRefusal({ ...ref, message });
+		const last = this.report.refused.filter((x) => x.path === path && x.op === "shelve-book").pop();
+		if (last) last.message = message;
 	}
 
 	/** Run one item operation; record non-fatal errors and continue, rethrow fatal ones. */
@@ -331,7 +379,7 @@ export class SyncEngine {
 		this.local.clear();
 		this.localLower.clear();
 		this.textCache.clear();
-		const unsupported = new Set<string>();
+		this.unsupportedNotes = [];
 		const candidates: LocalNode[] = [];
 		for (const t of this.targets) {
 			for (const v of await this.vault.list(t)) {
@@ -356,16 +404,11 @@ export class SyncEngine {
 			if (!keep) continue;
 			this.local.set(n.path, n);
 			this.localLower.set(n.path.toLowerCase(), n.path);
-			if (n.role === "unsupported-note") {
-				unsupported.add(`${n.path}: notes must be at Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md — not synced`);
-				this.report.notSynced.push({
-					path: n.path,
-					reason: "BookStack pages must be inside a book: Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md",
-				});
-			}
+			if (n.role === "unsupported-note") this.unsupportedNotes.push(n.path);
 		}
-		this.report.warnings.push(...unsupported);
 	}
+
+	private unsupportedNotes: string[] = [];
 
 	private ignoreRes: RegExp[] | null = null;
 
@@ -764,7 +807,7 @@ export class SyncEngine {
 					if (res.ok) {
 						delete e.pendingShelf;
 						this.state.dirty = true;
-					}
+					} else this.reportUnshelved(e.path, e.name);
 				}
 				const res = await this.reconcileStructure(e, r);
 				if (res === "defer") {
@@ -995,7 +1038,15 @@ export class SyncEngine {
 					await this.api.addBookToShelf(pe.id, e.id); // add first: never leave the book unshelved
 					const old = e.parent?.startsWith("bookshelf:") ? Number(e.parent.slice(10)) : undefined;
 					if (old !== undefined && old !== pe.id && this.remoteAll.has(e.parent!)) {
-						await this.api.removeBookFromShelf(old, e.id);
+						try {
+							await this.api.removeBookFromShelf(old, e.id);
+						} catch (err) {
+							// cannot take it off the old shelf: undo the add, never leave it on both
+							if (err instanceof BookStackError && err.kind === "forbidden") {
+								await this.api.removeBookFromShelf(pe.id, e.id).catch(() => undefined);
+							}
+							throw err;
+						}
 					}
 				}
 			});
@@ -1011,8 +1062,10 @@ export class SyncEngine {
 		else if (pullName || !remoteRenamed) e.name = r.name;
 		if (moved) e.parent = pushedParent;
 		else if (pullMove || !remoteMoved) e.parent = r.parent;
-		const pendingLocal = (localRenamed && !renamed && !pullName) || (localMoved && !moved && !pullMove);
-		if (!pendingLocal) e.syncedPath = e.path;
+		// what is now in sync: the name and the place independently (a refused move must not
+		// make a successful rename look pending, and vice versa)
+		const nameDone = renamed || pullName || !localRenamed;
+		e.syncedPath = joinPath(dirname(e.path), nameDone ? basename(e.path) : basename(e.syncedPath));
 		this.state.dirty = true;
 		return "done";
 	}
@@ -1024,9 +1077,12 @@ export class SyncEngine {
 			return;
 		}
 		if ((await this.reconcileStructure(e, r)) === "defer") {
-			this.report.warnings.push(`${e.path}: move could not be applied yet (parent not synced), will retry`);
-			return;
+			this.report.notSynced.push({
+				path: e.path,
+				reason: "moved into a folder that is not in BookStack: it stays at its old place there (its content still syncs)",
+			});
 		}
+		// content syncs whatever happened to the move
 		if (e.type === "page") await this.reconcileContent(e, r);
 	}
 
@@ -1126,11 +1182,30 @@ export class SyncEngine {
 	 * and return the body with local references rewritten to BookStack URLs.
 	 * A failed upload never blocks the text: its reference is left as written.
 	 */
-	private async syncAssets(e: Entry, body: string): Promise<string> {
+	private async syncAssets(
+		e: Entry,
+		body: string,
+	): Promise<{ body: string; commit: () => Promise<void>; rollback: () => Promise<void> }> {
 		const refs = findAssetRefs(body);
 		const previous = e.assets ?? [];
 		const kept = new Map<string, AssetRecord>();
 		const replacements = new Map<string, string>();
+		// Changes to EXISTING BookStack files (replace / delete) wait until the page itself was
+		// accepted: a refused page update must not leave its images changed or deleted.
+		const pendingReplace: { rec: AssetRecord; path: string; data: Uint8Array; hash: string }[] = [];
+		const previousIds = new Set(previous.filter((a) => a.id !== 0).map((a) => `${a.kind}:${a.id}`));
+		const rollback = async () => {
+			// files uploaded for an update BookStack then refused: remove them again
+			for (const k of kept.values()) {
+				if (k.id === 0 || !k.owned || previousIds.has(`${k.kind}:${k.id}`)) continue;
+				try {
+					if (k.kind === "image") await this.api.deleteImage(k.id);
+					else await this.api.deleteAttachment(k.id);
+				} catch (err) {
+					if (isFatal(err)) throw err;
+				}
+			}
+		};
 		for (const ref of refs) {
 			if (replacements.has(ref.token)) continue;
 			const pinned = this.pinnedRecord(e, ref);
@@ -1160,13 +1235,19 @@ export class SyncEngine {
 				try {
 					rec =
 						previous.find((a) => a.path === path) ?? (await this.movedAsset(previous, kept, path)) ?? undefined;
-					rec = await this.ensureAsset(e, rec, path, ref.token, ref.linkpath);
+					rec = await this.ensureAsset(e, rec, path, ref.token, ref.linkpath, pendingReplace);
 					delete rec.missing;
 					// the link text now used for this file (it changes when the file is renamed)
 					rec.link = ref.linkpath;
 					rec.token = ref.token;
 				} catch (err) {
 					if (isFatal(err)) throw err;
+					if (err instanceof BookStackError && err.kind === "forbidden") {
+						// BookStack only lets users who may edit the page add files to it: this is the
+						// page update being refused (reported as such by the caller), not a file problem
+						await rollback();
+						throw err;
+					}
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
 					const st = await this.vault.stat(path);
 					// remember the failure so it is retried only when the file changes
@@ -1176,23 +1257,40 @@ export class SyncEngine {
 			}
 			if (rec.id !== 0) replacements.set(ref.token, remoteToken(rec.kind, ref.label, rec.url));
 		}
-		for (const old of previous) {
-			if (isMarker(old) || kept.has(old.path) || old.id === 0) continue;
-			// reused by a moved file
-			if (Array.from(kept.values()).some((k) => k.kind === old.kind && k.id === old.id)) continue;
-			// never delete files we did not upload, or that another synced page still uses
-			if (!old.owned || this.assetUsedElsewhere(e, old)) continue;
-			try {
-				if (old.kind === "image") await this.api.deleteImage(old.id);
-				else await this.api.deleteAttachment(old.id);
-			} catch (err) {
-				if (isFatal(err)) throw err;
+		const commit = async () => {
+			for (const p of pendingReplace) {
+				try {
+					const res =
+						p.rec.kind === "image"
+							? await this.api.replaceImage(p.rec.id, p.path.split("/").pop() ?? p.path, p.data)
+							: await this.api.replaceAttachment(p.rec.id, p.path.split("/").pop() ?? p.path, p.data);
+					p.rec.url = res.url;
+					p.rec.hash = p.hash;
+					p.rec.mtime = (await this.vault.stat(p.path))?.mtime;
+				} catch (err) {
+					if (isFatal(err)) throw err;
+					// keeps the old hash: retried with the next change
+					this.report.warnings.push(`${e.path}: could not update ${p.path} in BookStack: ${(err as Error).message}`);
+				}
 			}
-		}
-		const all = [...kept.values(), ...previous.filter(isMarker)];
-		e.assets = all.length ? all : undefined;
-		this.state.dirty = true;
-		return toRemoteMarkdown(body, replacements);
+			for (const old of previous) {
+				if (isMarker(old) || kept.has(old.path) || old.id === 0) continue;
+				// reused by a moved file
+				if (Array.from(kept.values()).some((k) => k.kind === old.kind && k.id === old.id)) continue;
+				// never delete files we did not upload, or that another synced page still uses
+				if (!old.owned || this.assetUsedElsewhere(e, old)) continue;
+				try {
+					if (old.kind === "image") await this.api.deleteImage(old.id);
+					else await this.api.deleteAttachment(old.id);
+				} catch (err) {
+					if (isFatal(err)) throw err;
+				}
+			}
+			const all = [...kept.values(), ...previous.filter(isMarker)];
+			e.assets = all.length ? all : undefined;
+			this.state.dirty = true;
+		};
+		return { body: toRemoteMarkdown(body, replacements), commit, rollback };
 	}
 
 	private assetUsedElsewhere(e: Entry, a: AssetRecord): boolean {
@@ -1364,6 +1462,7 @@ export class SyncEngine {
 		path: string,
 		token: string,
 		link: string,
+		pendingReplace: { rec: AssetRecord; path: string; data: Uint8Array; hash: string }[],
 	): Promise<AssetRecord> {
 		const st = await this.vault.stat(path);
 		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return { ...rec, link: rec.link ?? link };
@@ -1372,15 +1471,13 @@ export class SyncEngine {
 		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime, link: rec.link ?? link };
 		const kind = assetKind(path);
 		const name = path.split("/").pop() ?? path;
-		let res: { id: number; url: string } | undefined;
 		if (rec && rec.id !== 0 && rec.kind === kind) {
-			try {
-				res = kind === "image" ? await this.api.replaceImage(rec.id, name, data) : await this.api.replaceAttachment(rec.id, name, data);
-			} catch (err) {
-				if (!(err instanceof BookStackError && err.kind === "not_found")) throw err;
-			}
+			// same BookStack file, new content: replaced in place once the page update is accepted
+			const kept = { ...rec, path, link: rec.link ?? link };
+			pendingReplace.push({ rec: kept, path, data, hash });
+			return kept;
 		}
-		res ??= kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
+		const res = kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
 		this.log.info(`uploaded ${kind} ${path} for ${e.path}`);
 		return {
 			path,
@@ -1401,8 +1498,15 @@ export class SyncEngine {
 	 * are and acknowledges the other side's change.
 	 */
 	private async applyChoice(e: Entry, choice: Resolution, rc: PageContent, localHash: string, mtime: number): Promise<void> {
-		if (choice === "local" && this.canPush) await this.pushContent(e);
-		else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
+		if (choice === "local" && this.canPush) {
+			if (!(await this.pushContent(e))) {
+				// BookStack refused the local version: keep it locally (still pending, retried on
+				// "Sync now"), but acknowledge the remote change so the conflict is not asked again
+				e.rev = rc.rev;
+				e.rhash = remoteContentHash(rc.markdown, rc.tags);
+				this.state.dirty = true;
+			}
+		} else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
 		else if (choice === "skip") {
 			this.report.conflicts++;
 		} else {
@@ -1430,21 +1534,31 @@ export class SyncEngine {
 		return st && hashText(text) === expectedHash ? st.mtime : undefined;
 	}
 
-	private async pushContent(e: Entry): Promise<void> {
+	/** Returns false when BookStack refused (or a refusal is held): the local version stays as is. */
+	private async pushContent(e: Entry): Promise<boolean> {
 		// Read fresh (stat before read): the baseline must describe exactly what was sent.
 		const st = await this.vault.stat(e.path);
 		const text = await this.vault.read(e.path);
 		this.textCache.set(e.path, text);
+		const sig = hashText(text);
+		if (this.held("update", e.path, sig)) return false; // nothing is uploaded either
 		const note = parseNote(text);
-		const remoteBody = await this.syncAssets(e, note.body);
-		const attempt = await this.attempt("update", e.path, hashText(text), () =>
-			this.api.updatePage(e.id, { markdown: remoteBody, tags: note.tags }),
-		);
-		if (!attempt.ok) return; // refused: the local version stays as it is, unsynced
-		const res = attempt.value;
-		this.setBaseline(e, hashText(text), st?.mtime, pageRev(res), remoteContentHash(remoteBody, note.tags));
+		const attempt = await this.attempt("update", e.path, sig, async () => {
+			const assets = await this.syncAssets(e, note.body);
+			try {
+				return { assets, page: await this.api.updatePage(e.id, { markdown: assets.body, tags: note.tags }) };
+			} catch (err) {
+				await assets.rollback();
+				throw err;
+			}
+		});
+		if (!attempt.ok) return false;
+		const { assets, page: res } = attempt.value;
+		await assets.commit();
+		this.setBaseline(e, sig, st?.mtime, pageRev(res), remoteContentHash(assets.body, note.tags));
 		this.report.pushed++;
 		this.log.info(`pushed ${e.path}`);
+		return true;
 	}
 
 	private async pullContent(e: Entry, rc: PageContent, expectedLocalHash: string): Promise<boolean> {
@@ -1499,30 +1613,48 @@ export class SyncEngine {
 						}
 						d.extraRemote = d.extraRemote.filter((b) => !elsewhere.has(b.id));
 					}
-					const done: Entry[] = [];
+					// The item itself first (for a shelf: the shelf before its books), so that a refusal
+					// leaves BookStack exactly as it was.
 					try {
-						for (const b of d.extraRemote) {
-							await this.deleteRemote(b);
-							done.push(b);
-						}
 						await this.deleteRemote(e);
 					} catch (err) {
 						if (!(err instanceof BookStackError && err.kind === "forbidden")) throw err;
-						// Not allowed to delete it in BookStack: the vault mirrors what this user may
-						// change, so bring it back (it is pulled again below) instead of diverging.
-						for (const b of done) this.untrackRemoteTree(keyOf(b.type, b.id));
-						for (const b of allExtras) this.forgetTree(b);
+						// Not allowed to delete it in BookStack. Two-way: the vault mirrors what this
+						// user may change, so it is brought back (pulled again below) instead of
+						// diverging. Push-only: nothing is pulled, it just stops being synced.
+						for (const b of allExtras) {
+							this.forgetTree(b);
+							this.blocked.delete(b.path);
+						}
 						this.forgetTree(e);
+						// its contents are restored in this same run, not one sync later
+						this.blocked.delete(e.path);
 						this.report.refused.push({
 							path: e.path,
 							op: "delete",
-							message: "BookStack refused to delete it (no delete permission): it was restored from BookStack",
+							message: this.canPull
+								? "BookStack refused to delete it (no delete permission): it was restored from BookStack"
+								: "BookStack refused to delete it (no delete permission): it is still in BookStack, and no longer synced with this vault",
 						});
 						return;
 					}
-					// the snapshot must not resurrect what we just deleted
-					for (const x of [e, ...d.extraRemote]) this.untrackRemoteTree(keyOf(x.type, x.id));
-					this.report.deletedRemote += 1 + d.extraRemote.length;
+					this.untrackRemoteTree(keyOf(e.type, e.id)); // the snapshot must not resurrect it
+					this.report.deletedRemote++;
+					for (const b of d.extraRemote) {
+						try {
+							await this.deleteRemote(b);
+							this.report.deletedRemote++;
+						} catch (err) {
+							if (!(err instanceof BookStackError && err.kind === "forbidden")) throw err;
+							this.report.refused.push({
+								path: b.path,
+								op: "delete",
+								message:
+									"BookStack deleted the shelf but refused to delete this book (no delete permission): the book is still in BookStack, outside any shelf",
+							});
+						}
+						this.untrackRemoteTree(keyOf(b.type, b.id));
+					}
 				} else {
 					if (await this.vault.stat(e.path)) await this.vault.trash(e.path);
 					this.untrackLocalTree(e.path);
@@ -1696,6 +1828,15 @@ export class SyncEngine {
 				this.report.notSynced.push({ path: n.path, reason: "its folder is not in BookStack (see that folder's problem)" });
 				return;
 			}
+			const book = pe.type === "book" ? pe : pe.type === "chapter" ? this.parentEntryOfPath(pe.path) : undefined;
+			if (book && book.pendingShelf) {
+				// never fill a book that is not (yet) on its shelf
+				this.report.notSynced.push({
+					path: n.path,
+					reason: "its book is not on the shelf in BookStack (see the book folder's problem)",
+				});
+				return;
+			}
 			parent = pe;
 		}
 		if (type === "bookshelf") {
@@ -1703,6 +1844,8 @@ export class SyncEngine {
 			if (!res.ok) return;
 			this.linkNew("bookshelf", res.value.id, res.value.name, n.path, undefined);
 		} else if (type === "book") {
+			// shelving was refused before: do not create (and delete) the book again and again
+			if (this.held("shelve-book", n.path, n.path)) return;
 			const res = await this.attempt("create-book", n.path, n.path, () => this.api.createBook(name));
 			if (!res.ok) return;
 			const b = res.value;
@@ -1721,6 +1864,8 @@ export class SyncEngine {
 					this.state.remove(e);
 				} catch (err) {
 					if (isFatal(err)) throw err;
+					// could not even remove it: keep it linked (never created twice), say what is left
+					this.reportUnshelved(n.path, b.name);
 				}
 				return;
 			}
@@ -1748,11 +1893,28 @@ export class SyncEngine {
 			if (findAssetRefs(note.body).length > 0) {
 				// the page must exist before files can be attached to it
 				await this.checkpoint(true);
-				const remoteBody = await this.syncAssets(e, note.body);
-				if (remoteBody !== note.body) {
-					const res = await this.api.updatePage(p.id, { markdown: remoteBody });
-					e.rev = pageRev(res);
-					e.rhash = remoteContentHash(remoteBody, note.tags);
+				const upd = await this.attempt("update", n.path, e.hash!, async () => {
+					const assets = await this.syncAssets(e, note.body);
+					if (assets.body === note.body) return { assets, page: undefined };
+					try {
+						return { assets, page: await this.api.updatePage(p.id, { markdown: assets.body }) };
+					} catch (err) {
+						await assets.rollback();
+						throw err;
+					}
+				});
+				if (upd.ok) {
+					const { assets, page } = upd.value;
+					await assets.commit();
+					if (page) {
+						e.rev = pageRev(page);
+						e.rhash = remoteContentHash(assets.body, note.tags);
+					}
+				} else {
+					// the page exists but its files and links could not be added: keep it pending
+					// (no mtime either, or the unchanged file would look in sync)
+					e.hash = "unsynced";
+					e.mtime = undefined;
 				}
 			}
 		}

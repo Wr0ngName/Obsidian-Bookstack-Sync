@@ -20,7 +20,9 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 - Works with any BookStack user, not just admins: an action BookStack refuses (HTTP 403) no longer aborts the sync or blames the token. The rest syncs; the refused item is kept locally (a refused deletion is restored); a new book that cannot be put on its shelf is not left behind in BookStack; refusals are reported, counted in the status bar, not retried in the background until the item changes, and retried by "Sync now".
 - Only an invalid token (401) or a user without "Access system API" stops a sync, with a precise message.
 - Status bar indicator for the active note (synced / not yet synced / refused / not synced, with the reason); notes created or moved where they can never sync are flagged immediately; automatic syncs only notify new problems.
-- Tested with Admin, Editor, read-only Viewer, users without shelf-edit / delete / create rights, and per-book restrictions.
+- A refused change leaves BookStack as it was: a refused page edit does not replace or delete its images (and removes any it had uploaded), a book is never left on two shelves, a refused shelf deletion deletes none of its books, and a successful rename is not re-sent while a move is refused. A note moved into a folder BookStack refused still has its edits synced.
+- Refusals never loop: a book that cannot be shelved is not re-created on every sync, a refused "keep mine" conflict is not asked again, and a refusal is forgotten once it no longer applies (edit reverted, note deleted) or follows the note when renamed.
+- Tested with Admin, Editor, read-only Viewer, users without shelf-edit / delete / create / edit rights (and combinations), and per-shelf, per-book and per-page restrictions.
 
 ### Added
 - Images embedded in notes are uploaded to the page's BookStack image gallery and shown inline; other linked files become page attachments. Links are converted back when pulling, so notes stay unchanged.

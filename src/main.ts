@@ -101,6 +101,7 @@ export default class BookStackSyncPlugin extends Plugin {
 	}
 
 	override onunload(): void {
+		if (this.unsyncableTimer !== null) clearTimeout(this.unsyncableTimer);
 		this.scheduler?.dispose();
 		this.clearInterval();
 		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
@@ -232,18 +233,23 @@ export default class BookStackSyncPlugin extends Plugin {
 	/** Where the note at `vaultPath` stands with BookStack (null: not BookStack's business). */
 	noteStatusFor(vaultPath: string): NoteStatus | null {
 		const rel = this.rel(vaultPath);
-		const name = rel.split("/").pop() ?? "";
-		const ignored = this.settings.ignorePatterns.some((g) =>
-			new RegExp(
-				"^" +
-					g
-						.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-						.replace(/\*/g, ".*")
-						.replace(/\?/g, ".") +
-					"$",
-				"i",
-			).test(name),
+		const res = this.settings.ignorePatterns.map(
+			(g) =>
+				new RegExp(
+					"^" +
+						g
+							.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+							.replace(/\*/g, ".*")
+							.replace(/\?/g, ".") +
+						"$",
+					"i",
+				),
 		);
+		// like the sync: anything below a hidden or ignored folder is skipped too
+		const ignored = rel
+			.split("/")
+			.filter((s) => s !== "")
+			.some((s) => s.startsWith(".") || res.some((re) => re.test(s)));
 		return noteStatus({
 			rel,
 			hasSyncFolder: this.settings.syncRoot !== "",
@@ -273,9 +279,34 @@ export default class BookStackSyncPlugin extends Plugin {
 		// (the sync itself only ever creates notes where they can sync, so no self-check needed)
 		if (!this.layoutReady || this.settings.syncDirection === "none" || this.settings.syncDirection === "pull") return;
 		const st = this.noteStatusFor(vaultPath);
-		if (st?.kind === "unsyncable") {
-			new Notice(`BookStack Sync: "${vaultPath.split("/").pop()}" will not be synced — ${st.detail}`, 10000);
+		if (st?.kind !== "unsyncable") return;
+		// a folder move renames every note inside it: one notice for the lot, not one each
+		this.unsyncableQueue.push({ name: vaultPath.split("/").pop() ?? vaultPath, detail: st.detail });
+		if (this.unsyncableTimer === null) this.unsyncableTimer = setTimeout(() => this.flushUnsyncable(), 300);
+	}
+
+	private unsyncableQueue: { name: string; detail: string }[] = [];
+	private unsyncableTimer: ReturnType<typeof setTimeout> | null = null;
+
+	private flushUnsyncable(): void {
+		this.unsyncableTimer = null;
+		const q = this.unsyncableQueue;
+		this.unsyncableQueue = [];
+		if (q.length === 0) return;
+		if (q.length === 1) {
+			new Notice(`BookStack Sync: "${q[0].name}" will not be synced — ${q[0].detail}`, 10000);
+			return;
 		}
+		const names =
+			q
+				.slice(0, 3)
+				.map((x) => `"${x.name}"`)
+				.join(", ") + (q.length > 3 ? ` and ${q.length - 3} more` : "");
+		const details = Array.from(new Set(q.map((x) => x.detail)));
+		new Notice(
+			`BookStack Sync: ${q.length} notes will not be synced (${names}) — ${details.length === 1 ? details[0] : "open one of them to see why."}`,
+			10000,
+		);
 	}
 
 	/** Validate and set the sync folder (from the settings tab). Returns an error message or null. */
@@ -402,14 +433,19 @@ export default class BookStackSyncPlugin extends Plugin {
 			report.errors.map((e) => [e.path, e.message]),
 			report.refused.map((r) => [r.path, r.op]),
 			report.notSynced.map((n) => n.path),
+			report.conflicts,
+			deferredConflicts,
+			deferredDeletions,
 		]);
-		const newProblems = problems.length > 0 && problemSig !== this.lastProblemSig;
+		const changedProblems = problemSig !== this.lastProblemSig;
+		const newProblems = problems.length > 0 && changedProblems;
 		this.lastProblemSig = problemSig;
 
-		if (deferredConflicts > 0) {
+		// (background syncs: the same pending decisions are announced once, not every few minutes)
+		if (deferredConflicts > 0 && (interactive || changedProblems)) {
 			new Notice(`BookStack Sync: ${deferredConflicts} conflict(s) need your decision — run "Sync now".`, 10000);
 		}
-		if (deferredDeletions > 0) {
+		if (deferredDeletions > 0 && (interactive || changedProblems)) {
 			const why = s.confirmNextDeletions
 				? "need your confirmation because the sync folder was changed"
 				: "exceed the safety threshold";

@@ -7,8 +7,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { changes, Ctx, makeClient, makeCtx, roleClient, seedRemote, waitForBookStack, wipeBookStack } from "../support/harness";
 
-type Role = "admin" | "editor" | "viewer" | "noshelf" | "nodelete" | "nocreate";
-const ROLES: Role[] = ["admin", "editor", "viewer", "noshelf", "nodelete", "nocreate"];
+type Role = "admin" | "editor" | "viewer" | "noshelf" | "nodelete" | "nocreate" | "noupdate" | "noshelfnodelete";
+const ROLES: Role[] = ["admin", "editor", "viewer", "noshelf", "nodelete", "nocreate", "noupdate", "noshelfnodelete"];
 
 /** What each test user may do (BookStack defaults for Editor/Viewer; restricted variants). */
 const CAN: Record<Role, { update: boolean; createPage: boolean; createShelvedBook: boolean; deletePage: boolean; movePage: boolean }> = {
@@ -18,6 +18,8 @@ const CAN: Record<Role, { update: boolean; createPage: boolean; createShelvedBoo
 	noshelf: { update: true, createPage: true, createShelvedBook: false, deletePage: true, movePage: true },
 	nodelete: { update: true, createPage: true, createShelvedBook: true, deletePage: false, movePage: false },
 	nocreate: { update: true, createPage: false, createShelvedBook: false, deletePage: true, movePage: false },
+	noupdate: { update: false, createPage: true, createShelvedBook: false, deletePage: true, movePage: false },
+	noshelfnodelete: { update: true, createPage: true, createShelvedBook: false, deletePage: false, movePage: false },
 };
 
 const admin = makeClient();
@@ -105,10 +107,20 @@ describe.each(ROLES)("as %s", (role) => {
 		if (can.createShelvedBook) {
 			expect(shelfBooks).toContain("New Book");
 			expect((await admin.listPages()).map((p) => p.name)).toContain("P");
+			} else if (role === "noshelfnodelete") {
+				// may neither shelve it nor remove it again: it exists once, outside the shelf, and the
+				// report says exactly that
+				expect(books.map((b) => b.name).sort()).toEqual(["Book A", "New Book"]);
+				expect(shelfBooks).toEqual(["Book A"]);
+				expect(r.refused.map((x) => x.op)).toEqual(["shelve-book"]);
+				expect(r.refused[0].message).toMatch(/outside any shelf/);
+				expect((await admin.listPages()).map((p) => p.name)).not.toContain("P");
+				await ctx.sync();
+				expect((await admin.listBooks()).filter((b) => b.name === "New Book")).toHaveLength(1);
 		} else {
 			// refused at creation or at shelving: NOTHING may be left in BookStack
 			expect(books.map((b) => b.name)).toEqual(["Book A"]);
-			expect(r.refused.map((x) => x.op)).toEqual([role === "noshelf" ? "shelve-book" : "create-book"]);
+			expect(r.refused.map((x) => x.op)).toEqual([role === "nocreate" || role === "viewer" ? "create-book" : "shelve-book"]);
 			expect(r.notSynced.map((x) => x.path)).toEqual(["Shelf/New Book/P.md"]);
 			expect(await ctx.vault.read("Shelf/New Book/P.md")).toBe("page in a new book");
 			const r2 = await ctx.sync();

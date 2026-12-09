@@ -18,6 +18,10 @@ $profiles = [
     'noshelf' => ['T No Shelf Edit', array_values(array_filter($editorPerms, fn($p) => !str_starts_with($p, 'bookshelf-update')))],
     'nodelete' => ['T No Delete', array_values(array_filter($editorPerms, fn($p) => !str_contains($p, '-delete-')))],
     'nocreate' => ['T No Create', array_values(array_filter($editorPerms, fn($p) => !str_contains($p, '-create-')))],
+    // may create pages but not edit them (nor anything else)
+    'noupdate' => ['T No Update', array_values(array_filter($editorPerms, fn($p) => !str_contains($p, '-update-')))],
+    // may create books but neither put them on a shelf nor delete them again
+    'noshelfnodelete' => ['T No Shelf No Delete', array_values(array_filter($editorPerms, fn($p) => !str_starts_with($p, 'bookshelf-update') && !str_contains($p, '-delete-')))],
 ];
 
 foreach ($profiles as $key => [$roleName, $perms]) {
