@@ -33,6 +33,10 @@ export function noteStatus(i: NoteStatusInput): NoteStatus | null {
 	if (i.rel.startsWith("/")) return null; // outside the sync folder: not BookStack's business
 	if (i.ignored) return null;
 	const segs = i.rel.split("/");
+	if (i.linked && i.notSynced.length > 0) {
+		// a synced note moved somewhere it cannot sync: the sync said what happens to it
+		return { kind: "unsyncable", text: "BookStack: not synced", detail: i.notSynced.join("\n") };
+	}
 	if (segs.length === 1) {
 		// directly in the sync folder (only relevant when a dedicated sync folder is used)
 		if (!i.hasSyncFolder) return null;

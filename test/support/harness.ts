@@ -115,6 +115,7 @@ export async function makeCtx(targets: string[], opts: { root?: string; dir?: st
 				ignore: ctx.ignore,
 				maxDownloadBytes: ctx.maxDownloadBytes,
 				retryRefused: ctx.retryRefused,
+				hasSyncFolder: ctx.root !== "",
 				resolveConflict: async (c) => {
 					ctx.conflicts.push(c);
 					return typeof ctx.resolution === "function" ? await ctx.resolution(c) : ctx.resolution;

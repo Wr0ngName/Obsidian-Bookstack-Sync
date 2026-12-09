@@ -97,17 +97,76 @@ describe("sync folder", () => {
 		expect(changes(await ctx.sync())).toBe(0);
 	});
 
-	it("moving out to an unselected shelf folder inside the sync folder also leaves BookStack", async () => {
+	it("a note moved to a folder inside the sync folder that is not a shelf stays in BookStack (the reported data loss)", async () => {
+		// exactly what happened: a note written in a book, synced, then moved into a new folder
+		// created directly in the sync folder
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		await ctx.vault.put("BookStack/Shelf/Book A/test.md", "fgdhe");
+		expect((await ctx.sync()).createdRemote).toBe(1);
+		const page = (await ctx.api.listPages()).find((p) => p.name === "test")!;
+		await ctx.vault.mkdir("BookStack/test");
+		await ctx.vault.rename("BookStack/Shelf/Book A/test.md", "BookStack/test/test.md");
+		ctx.hint("Shelf/Book A/test.md", "test/test.md");
+		for (let i = 0; i < 3; i++) {
+			const r = await ctx.sync();
+			expect(r.errors).toEqual([]);
+			expect(r.deletedRemote + r.deletedLocal).toBe(0);
+			expect(r.notSynced).toEqual([{ path: "test/test.md", reason: expect.stringMatching(/kept as it was in BookStack/) }]);
+		}
+		expect((await ctx.api.listPages()).map((p) => p.id).sort()).toEqual([seed.p1.id, seed.p2.id, page.id].sort());
+		expect(await ctx.vault.read("BookStack/test/test.md")).toBe("fgdhe");
+		// moved back (to another book place): the same page syncs again, nothing duplicated
+		await ctx.vault.rename("BookStack/test/test.md", "BookStack/Shelf/Book A/Chapter 1/test.md");
+		ctx.hint("test/test.md", "Shelf/Book A/Chapter 1/test.md");
+		await ctx.vault.put("BookStack/Shelf/Book A/Chapter 1/test.md", "edited after coming back");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.createdRemote + r.deletedRemote).toBe(0);
+		expect((await ctx.api.getPage(page.id)).chapter_id).toBe(seed.chapter.id);
+		expect((await ctx.api.getPageContent(page.id)).markdown).toBe("edited after coming back");
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("a whole book moved to the top of the sync folder: kept in BookStack, one line in the report", async () => {
+		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
+		await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		await ctx.vault.rename("BookStack/Shelf/Book A", "BookStack/Book A");
+		ctx.hint("Shelf/Book A", "Book A");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.deletedRemote).toBe(0);
+		expect(r.notSynced.map((x) => x.path)).toEqual(["Book A"]);
+		expect((await ctx.api.listPages()).map((p) => p.name).sort()).toEqual(["Details", "Intro"]);
+	});
+
+	it("a note deleted after being moved to an unsynced place inside the sync folder is deleted in BookStack", async () => {
 		const ctx = await newCtx(["Shelf"], { root: "BookStack" });
 		const seed = await seedRemote(ctx.api, "Shelf");
 		await ctx.sync();
 		await ctx.vault.mkdir("BookStack/Private/Book A");
 		await ctx.vault.rename("BookStack/Shelf/Book A/Intro.md", "BookStack/Private/Book A/Intro.md");
 		ctx.hint("Shelf/Book A/Intro.md", "Private/Book A/Intro.md");
+		expect((await ctx.sync()).deletedRemote).toBe(0);
+		await ctx.vault.rm("BookStack/Private/Book A/Intro.md");
 		const r = await ctx.sync();
 		expect(r.deletedRemote).toBe(1);
 		expect((await ctx.api.listPages()).map((p) => p.id)).toEqual([seed.p2.id]);
-		expect(await ctx.vault.exists("BookStack/Private/Book A/Intro.md")).toBe(true);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("without a sync folder, moving a note out of the selected shelves still removes it from BookStack", async () => {
+		const ctx = await newCtx(["Shelf"]);
+		const seed = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		await ctx.vault.mkdir("Private");
+		await ctx.vault.rename("Shelf/Book A/Intro.md", "Private/Intro.md");
+		ctx.hint("Shelf/Book A/Intro.md", "Private/Intro.md");
+		expect((await ctx.sync()).deletedRemote).toBe(1);
+		expect((await ctx.api.listPages()).map((p) => p.id)).toEqual([seed.p2.id]);
+		expect(await ctx.vault.exists("Private/Intro.md")).toBe(true);
 	});
 
 	it("a note moved out but edited in BookStack meanwhile is restored, not deleted", async () => {
