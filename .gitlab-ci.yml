@@ -3,7 +3,9 @@
 #   test        typecheck + unit tests                         (docker runner)
 #   integration full suite against a throw-away BookStack      (shell runner: needs `docker exec`)
 #   build       main.js + manifest.json artifacts              (docker runner)
-#   release     on tags: package registry upload + GitLab release with a ready-to-extract zip
+#   release     on tags: package registry upload + GitLab release with a ready-to-extract zip;
+#               stable tags also go to GitHub: main + the tag, and a GitHub release
+#               (what Obsidian's community plugin directory reads and installs)
 #   cleanup     philibert's retention policy (RC: keep only the latest RC; stable: drop all
 #               RCs, keep the last KEEP_LAST_N stable releases and packages)
 #
@@ -93,10 +95,10 @@ build:
     # load the real bundle like Obsidian does (CommonJS, host-provided `obsidian`)
     - npx esbuild test/support/obsidian-mock.ts --bundle --platform=node --format=cjs --outfile=.smoke/obsidian.cjs --log-level=warning
     - node scripts/smoke-bundle.cjs
-    - ls -l main.js manifest.json
+    - ls -l main.js manifest.json styles.css
   artifacts:
     name: "bookstack-sync-$CI_COMMIT_REF_SLUG"
-    paths: [main.js, manifest.json]
+    paths: [main.js, manifest.json, styles.css]
     expire_in: 4 weeks
 
 release:
@@ -114,6 +116,41 @@ release:
     name: "bookstack-sync-$CI_COMMIT_TAG"
     paths: [dist/]
     expire_in: 1 week
+
+# Stable versions only: publish to GitHub, which is where Obsidian's community plugin directory
+# reads manifest.json (default branch) and downloads the files (release whose tag = version).
+# GitHub only ever receives main (fast-forward to the released commit, never forced) and the
+# stable tag: no RC tags, no feature branches. Skipped until GITHUB_REPO ("owner/name") and
+# GITHUB_TOKEN (protected + masked; fine-grained token, Contents: read and write) are set.
+release:github:
+  stage: release
+  image: node:22-bookworm # full image: includes git
+  tags: [docker]
+  needs:
+    - job: release
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/ && $GITHUB_REPO && $GITHUB_TOKEN
+  variables:
+    GIT_DEPTH: "0" # full history: GitHub's main must receive every commit up to the release
+  script:
+    - |
+      set -eu
+      git fetch --quiet origin main
+      # a stable release is always a commit of main
+      if ! git merge-base --is-ancestor "$CI_COMMIT_SHA" origin/main; then
+        echo "tag $CI_COMMIT_TAG is not on main" >&2
+        exit 1
+      fi
+      # token passed as a header (never in a URL or the job log); plain push = fast-forward only
+      AUTH="AUTHORIZATION: basic $(printf '%s:%s' "${GITHUB_REPO%%/*}" "$GITHUB_TOKEN" | base64 -w0)"
+      REMOTE="https://github.com/$GITHUB_REPO.git"
+      git -c credential.helper= -c "http.https://github.com/.extraheader=$AUTH" push "$REMOTE" \
+        "$CI_COMMIT_SHA:refs/heads/main" "refs/tags/$CI_COMMIT_TAG:refs/tags/$CI_COMMIT_TAG"
+    - node scripts/github-release.mjs
+  retry:
+    max: 1
+    when: [runner_system_failure]
 
 # Same job as philibert: delete older releases and package versions per tag type.
 # allow_failure: the release itself is done; a janitorial failure must not turn it red.

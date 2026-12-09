@@ -1,0 +1,22 @@
+/* BookStack Sync — dialog styles (Obsidian theme variables only) */
+
+.bsync-conflict-grid {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: var(--size-4-2);
+}
+
+.bsync-conflict-preview {
+	max-height: 240px;
+	overflow: auto;
+	white-space: pre-wrap;
+	font-size: var(--font-smaller);
+}
+
+.bsync-permissions-table {
+	width: 100%;
+}
+
+.bsync-permissions-table td.bsync-center {
+	text-align: center;
+}

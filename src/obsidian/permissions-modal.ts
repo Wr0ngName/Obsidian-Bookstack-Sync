@@ -67,8 +67,7 @@ export class PermissionsModal extends Modal {
 				}),
 			);
 
-		const table = contentEl.createEl("table");
-		table.style.width = "100%";
+		const table = contentEl.createEl("table", { cls: "bsync-permissions-table" });
 		const head = table.createEl("tr");
 		head.createEl("th", { text: "Role" });
 		for (const a of actions) head.createEl("th", { text: LABEL[a] });
@@ -78,8 +77,7 @@ export class PermissionsModal extends Modal {
 			const tr = table.createEl("tr");
 			tr.createEl("td", { text: name });
 			for (const a of actions) {
-				const td = tr.createEl("td");
-				td.style.textAlign = "center";
+				const td = tr.createEl("td", { cls: "bsync-center" });
 				const cb = td.createEl("input", { type: "checkbox" }) as HTMLInputElement;
 				cb.checked = flags[a];
 				cb.disabled = disabled;

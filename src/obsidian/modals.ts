@@ -97,21 +97,14 @@ export class ConflictModal extends PromiseModal<ConflictAnswer> {
 					? `"${c.path}" exists in Obsidian and in BookStack with different content. Which version should be kept?`
 					: `"${c.path}" was modified both in Obsidian and in BookStack since the last sync. Which version should be kept?`,
 		});
-		const grid = contentEl.createDiv();
-		grid.style.display = "grid";
-		grid.style.gridTemplateColumns = "1fr 1fr";
-		grid.style.gap = "8px";
+		const grid = contentEl.createDiv({ cls: "bsync-conflict-grid" });
 		for (const [title, text] of [
 			["Obsidian", c.localText],
 			["BookStack", c.remoteText],
 		] as const) {
 			const col = grid.createDiv();
 			col.createEl("strong", { text: title });
-			const pre = col.createEl("pre", { text: preview(text) });
-			pre.style.maxHeight = "240px";
-			pre.style.overflow = "auto";
-			pre.style.whiteSpace = "pre-wrap";
-			pre.style.fontSize = "0.8em";
+			col.createEl("pre", { text: preview(text), cls: "bsync-conflict-preview" });
 		}
 		if (this.remaining > 0) {
 			new Setting(contentEl)

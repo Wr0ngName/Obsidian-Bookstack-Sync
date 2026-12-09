@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.1
+
+Preparing the listing in Obsidian's community plugins directory.
+
+- The plugin is now called **BookStack Sync** (Obsidian does not allow "Obsidian" in plugin names). Settings and sync state are unchanged.
+- The developer console only shows errors by default (log level setting, default "Errors"); existing installs keep their setting.
+- Dialog styling moved to a `styles.css` file shipped with the plugin, using the theme's variables.
+- MIT license; README states what the plugin accesses over the network.
+- Stable releases are also published on GitHub, where Obsidian installs community plugins from.
+
 ## 2.0.0
 
 Complete rework of the sync engine. Existing installs are migrated automatically (backup kept).

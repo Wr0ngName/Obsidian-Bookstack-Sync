@@ -2,6 +2,9 @@
 
 Obsidian plugin that keeps notes in your vault in sync with a [BookStack](https://www.bookstackapp.com/) instance — one way or both ways.
 
+> **Development happens on GitLab:** <https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync> (issues, merge requests, release candidates).
+> The GitHub repository only receives the stable releases (`main` at the released version, the version tag and the release files), which is what Obsidian's community plugin directory installs.
+
 ## How the vault maps to BookStack
 
 By default the shelves are top-level folders of the vault. With the **Sync folder** setting they can live in a sub-folder instead (e.g. `BookStack/`), so a BookStack mirror can sit inside a larger vault: nothing outside that folder is ever synced, renamed, moved or deleted.
@@ -26,14 +29,22 @@ Each **synced folder** (directly inside the sync folder) is a BookStack **shelf*
 
 ## Installation / update
 
-Releases are published on the project's [Releases page](https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync/-/releases):
-stable versions (`X.Y.Z`) and release candidates (`X.Y.Z-rc.N`, test builds — only the latest is kept).
+**From Obsidian** (once listed in the community plugins directory): *Settings → Community plugins → Browse*, search for **BookStack Sync**, install and enable it. Updates come through Obsidian like any community plugin.
 
-1. Download `bookstack-sync-<version>.zip` from the release.
+**Manually**: download a release — stable versions from the GitHub repository's releases or the project's [GitLab releases](https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync/-/releases), which also carry release candidates (`X.Y.Z-rc.N`, test builds — only the latest is kept).
+
+1. Download `bookstack-sync-<version>.zip` (or `main.js`, `manifest.json` and `styles.css`).
 2. Close Obsidian (or disable the plugin), extract the zip into `<vault>/.obsidian/plugins/`.
-   It contains a `bookstack-sync/` folder with `main.js` and `manifest.json`; your settings
+   It contains a `bookstack-sync/` folder with `main.js`, `manifest.json` and `styles.css`; your settings
    (`data.json`) and sync state (`bookstack-sync.json`) in that folder are kept.
-3. Start Obsidian, enable **BookStack Sync with Obsidian** in *Settings → Community plugins* (first install), and run **Sync now**.
+3. Start Obsidian, enable **BookStack Sync** in *Settings → Community plugins* (first install), and run **Sync now**.
+
+## Network use and privacy
+
+- The plugin connects **only to the BookStack server you configure**, using the API token you provide, to read and write the shelves you select (pages, chapters, books, images, attachments, permissions).
+- No telemetry, no analytics, no third-party services, no account other than your own BookStack.
+- The API token is stored in the plugin's `data.json` inside your vault (as Obsidian stores all plugin settings). It is never logged.
+- In the vault it only writes inside the sync folder, plus downloaded images/attachments into Obsidian's attachment folder; outside the sync folder it only reads the files your synced notes embed or link (to upload them).
 
 ## Setup
 
@@ -137,13 +148,18 @@ Layout:
 # release candidate (test build) from any pushed commit
 git tag 2.1.0-rc.1 && git push origin 2.1.0-rc.1
 
-# stable
-npm version 2.1.0     # bumps package.json, manifest.json, versions.json; commits; tags 2.1.0
-git push && git push origin 2.1.0
+# stable: bump package.json, manifest.json and versions.json to 2.1.0 in an MR, merge it, then
+git tag -a 2.1.0 -m "BookStack Sync 2.1.0" origin/main && git push origin 2.1.0
 ```
 
-Each tag pipeline runs the tests, builds, uploads `main.js`, `manifest.json` and the zip to the
-package registry and creates the GitLab release. A release candidate ships its version only in
+Each tag pipeline runs the tests, builds, uploads `main.js`, `manifest.json`, `styles.css` and the zip
+to the package registry and creates the GitLab release. A stable tag is also published as a GitHub
+release (`release:github`), which is what Obsidian's community directory installs from: the job
+fast-forwards GitHub's `main` to the released commit (never forced), pushes the stable tag, then
+creates the release with the files. RC tags and branches never go to GitHub. It needs the CI/CD
+variables `GITHUB_REPO` (`owner/name`) and `GITHUB_TOKEN` (protected + masked, fine-grained token
+with *Contents: read and write* on that repository; version tags `*.*.*` are protected tags so the
+job sees them); without them it is skipped. A release candidate ships its version only in
 the packaged `manifest.json`; the repository manifest changes on stable releases only.
 Cleanup (same policy as philibert): an RC deletes every older RC; a stable release deletes all
 RCs and keeps the last 3 stable releases and packages.
@@ -152,3 +168,7 @@ RCs and keeps the last 3 stable releases and packages.
 
 - BookStack API: https://demo.bookstackapp.com/api/docs
 - Obsidian plugin API: https://docs.obsidian.md/Reference/TypeScript+API
+
+## License
+
+[MIT](LICENSE)

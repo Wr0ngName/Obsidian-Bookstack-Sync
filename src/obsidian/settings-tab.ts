@@ -209,7 +209,10 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 				}),
 			);
 
-		new Setting(containerEl).setName("Log level").addDropdown((d) =>
+		new Setting(containerEl)
+			.setName("Log level")
+			.setDesc("What the plugin writes to the developer console. Errors only by default; raise it to diagnose a problem.")
+			.addDropdown((d) =>
 			d
 				.addOptions({ error: "Errors", warn: "Warnings", info: "Info", debug: "Debug" })
 				.setValue(s.logLevel)
