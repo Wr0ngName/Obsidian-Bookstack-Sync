@@ -3,7 +3,8 @@
 #   test        typecheck + unit tests                         (docker runner)
 #   integration full suite against a throw-away BookStack      (shell runner: needs `docker exec`)
 #   build       main.js + manifest.json artifacts              (docker runner)
-#   release     on tags: package registry upload + GitLab release with a ready-to-extract zip
+#   release     on tags: package registry upload + GitLab release with a ready-to-extract zip;
+#               stable tags are also published as a GitHub release (Obsidian community directory)
 #   cleanup     philibert's retention policy (RC: keep only the latest RC; stable: drop all
 #               RCs, keep the last KEEP_LAST_N stable releases and packages)
 #
@@ -93,10 +94,10 @@ build:
     # load the real bundle like Obsidian does (CommonJS, host-provided `obsidian`)
     - npx esbuild test/support/obsidian-mock.ts --bundle --platform=node --format=cjs --outfile=.smoke/obsidian.cjs --log-level=warning
     - node scripts/smoke-bundle.cjs
-    - ls -l main.js manifest.json
+    - ls -l main.js manifest.json styles.css
   artifacts:
     name: "bookstack-sync-$CI_COMMIT_REF_SLUG"
-    paths: [main.js, manifest.json]
+    paths: [main.js, manifest.json, styles.css]
     expire_in: 4 weeks
 
 release:
@@ -114,6 +115,25 @@ release:
     name: "bookstack-sync-$CI_COMMIT_TAG"
     paths: [dist/]
     expire_in: 1 week
+
+# Stable versions only: the same files as a GitHub release, which is where Obsidian's community
+# plugin directory downloads them from (tag = manifest version). The tag itself reaches GitHub
+# through GitLab's push mirror; the job waits for it. Skipped until GITHUB_REPO ("owner/name")
+# and GITHUB_TOKEN (masked; fine-grained token, Contents: read and write on that repo) are set.
+release:github:
+  extends: .node
+  stage: release
+  needs:
+    - job: release
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/ && $GITHUB_REPO && $GITHUB_TOKEN
+  before_script: []
+  script:
+    - node scripts/github-release.mjs
+  retry:
+    max: 1
+    when: [runner_system_failure, script_failure]
 
 # Same job as philibert: delete older releases and package versions per tag type.
 # allow_failure: the release itself is done; a janitorial failure must not turn it red.

@@ -40,7 +40,7 @@ export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	syncMode: "manual",
 	syncDirection: "none",
 	hasRunBefore: false,
-	logLevel: "info",
+	logLevel: "error",
 	syncTargets: [],
 	conflictPolicy: "ask",
 	pullIntervalSec: 120,

@@ -1,7 +1,7 @@
 {
 	"id": "bookstack-sync",
-	"name": "BookStack Sync with Obsidian",
-	"version": "2.0.0",
+	"name": "BookStack Sync",
+	"version": "2.0.1",
 	"minAppVersion": "1.4.0",
 	"description": "Two-way sync between your vault and a BookStack instance (shelves, books, chapters, pages).",
 	"author": "Wr0ng.Name",

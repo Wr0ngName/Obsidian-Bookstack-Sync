@@ -127,16 +127,19 @@ export function packageRelease(tag) {
 	const manifestBuf = Buffer.from(JSON.stringify(manifest, null, "\t") + "\n");
 	const mainBuf = readFileSync("main.js");
 	if (mainBuf.length === 0) throw new Error("main.js is empty — run the build first");
+	const stylesBuf = readFileSync("styles.css");
 	mkdirSync("dist", { recursive: true });
 	const zipName = `${PLUGIN_ID}-${tag}.zip`;
 	const zip = makeZip([
 		{ name: `${PLUGIN_ID}/main.js`, data: mainBuf },
 		{ name: `${PLUGIN_ID}/manifest.json`, data: manifestBuf },
+		{ name: `${PLUGIN_ID}/styles.css`, data: stylesBuf },
 	]);
 	writeFileSync("dist/main.js", mainBuf);
 	writeFileSync("dist/manifest.json", manifestBuf);
+	writeFileSync("dist/styles.css", stylesBuf);
 	writeFileSync(`dist/${zipName}`, zip);
-	return { zipName, files: ["main.js", "manifest.json", zipName] };
+	return { zipName, files: ["main.js", "manifest.json", "styles.css", zipName] };
 }
 
 async function api(method, path, body, headers = {}) {
@@ -188,7 +191,7 @@ async function main() {
 		rc ? "> **Release candidate** — test build. Only the latest RC is kept; it is removed when the stable version ships.\n" : "",
 		"### Install / update",
 		`1. Download **${zipName}**.`,
-		"2. Close Obsidian (or disable the plugin), then extract the zip into `<vault>/.obsidian/plugins/` — it replaces `main.js` and `manifest.json` in `bookstack-sync/`; your settings (`data.json`) and sync state (`bookstack-sync.json`) are kept.",
+		"2. Close Obsidian (or disable the plugin), then extract the zip into `<vault>/.obsidian/plugins/` — it replaces `main.js`, `manifest.json` and `styles.css` in `bookstack-sync/`; your settings (`data.json`) and sync state (`bookstack-sync.json`) are kept.",
 		"3. Start Obsidian / re-enable the plugin, then run **Sync now** once.",
 		"",
 		notes ? `### Changes\n${notes}` : "",
