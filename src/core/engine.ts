@@ -48,7 +48,7 @@ import {
 	stripMd,
 	uniquePath,
 } from "./names";
-import { Entry, ItemType, keyOf, LEGACY_NAME, StateStore, TYPE_ORDER } from "./state";
+import { Entry, ItemType, keyOf, LEGACY_NAME, RefusalOp, StateStore, TYPE_ORDER } from "./state";
 import { VaultAdapter, VaultEntry } from "./vault";
 
 export type Direction = "pull" | "push" | "both";
@@ -79,6 +79,10 @@ export interface SyncReport {
 	deletedLocal: number;
 	deletedRemote: number;
 	linked: number;
+	/** Actions BookStack refused (no permission), with what was done instead. */
+	refused: { path: string; op: RefusalOp | "delete"; message: string; held?: boolean }[];
+	/** Notes that cannot be synced where they are (wrong depth, parent not in BookStack…). */
+	notSynced: { path: string; reason: string }[];
 	/** Images/attachments downloaded from BookStack into the vault. */
 	downloaded: number;
 	conflicts: number;
@@ -91,10 +95,18 @@ export interface EngineOptions {
 	api: BookStackClient;
 	vault: VaultAdapter;
 	state: StateStore;
+	/**
+	 * A sync folder is used (paths are relative to it, "/…" = outside it). Then only leaving the
+	 * sync folder takes a note out of BookStack; a note moved to a place inside it where
+	 * BookStack has no room for it is kept (not synced there, never deleted).
+	 */
+	hasSyncFolder?: boolean;
 	/** Top-level vault folders that mirror BookStack shelves. */
 	targets: string[];
 	direction: Direction;
 	resolveConflict: (c: Conflict) => Promise<Resolution>;
+	/** Retry actions BookStack refused before even if nothing changed (manual "Sync now"). */
+	retryRefused?: boolean;
 	/** Every deletion needs confirmation this run (e.g. first sync after the sync folder changed). */
 	confirmAllDeletions?: boolean;
 	/** Called when the run would delete more than `deletionGuard` items. */
@@ -141,6 +153,8 @@ function emptyReport(): SyncReport {
 		deletedLocal: 0,
 		deletedRemote: 0,
 		linked: 0,
+		refused: [],
+		notSynced: [],
 		downloaded: 0,
 		conflicts: 0,
 		skippedDeletions: 0,
@@ -148,6 +162,19 @@ function emptyReport(): SyncReport {
 		errors: [],
 	};
 }
+
+const REFUSAL_MESSAGES: Record<RefusalOp, string> = {
+	update:
+		"BookStack refused to save your changes (no edit permission on this page). Your local version is kept, unsynced. If this account is read-only, set the sync direction to Pull.",
+	"create-page": "BookStack refused to create this page (no permission to create pages in this book/chapter). The note stays local only.",
+	"create-chapter": "BookStack refused to create this chapter (no permission to create chapters in this book). The folder stays local only.",
+	"create-book": "BookStack refused to create this book (no permission to create books). The folder stays local only.",
+	"create-shelf": "BookStack refused to create this shelf (no permission to create shelves). The folder stays local only.",
+	"shelve-book":
+		"BookStack refused to add this book to its shelf (no permission to edit the shelf). Nothing was left in BookStack; the folder stays local only.",
+	rename: "BookStack refused to rename it (no edit permission). It keeps its local name; BookStack keeps the old one.",
+	move: "BookStack refused to move it (moving needs edit and delete permission on it, and create permission where it goes). It stays where you put it locally; BookStack keeps the old place.",
+};
 
 /** Errors that must stop the run: auth/network/config API errors, sync folder gone, … */
 function isFatal(e: unknown): boolean {
@@ -226,6 +253,14 @@ export class SyncEngine {
 			await this.snapshotLocal();
 			// absorb renames that happened while we were listing
 			if (this.state.applyHints() > 0) await this.snapshotLocal();
+			// reported once, from the final snapshot
+			for (const path of this.unsupportedNotes) {
+				this.report.warnings.push(`${path}: notes must be at Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md — not synced`);
+				this.report.notSynced.push({
+					path,
+					reason: "BookStack pages must be inside a book: Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md",
+				});
+			}
 			await this.snapshotRemote();
 
 			this.initLegacyEntries();
@@ -236,6 +271,7 @@ export class SyncEngine {
 			await this.createFromRemote();
 			await this.createFromLocal();
 			for (const e of this.deferred) await this.guarded(e.path, () => this.retryDeferred(e));
+			this.pruneRefusals();
 
 			if (this.report.errors.length === 0) this.state.lastSuccess = new Date(this.now()).toISOString();
 		} finally {
@@ -254,6 +290,70 @@ export class SyncEngine {
 		await this.opts.persist();
 		this.state.dirty = false;
 		this.lastPersist = this.now();
+	}
+
+	/** A refusal recorded for this exact item state, not to be retried now (reported as held). */
+	private held(op: RefusalOp, path: string, sig: string): boolean {
+		const prev = this.state.getRefusal(op, path);
+		if (prev && prev.sig === sig && !this.opts.retryRefused) {
+			this.report.refused.push({ path, op, message: prev.message, held: true });
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Run a BookStack write that the token's user may not be allowed to do. A refusal (403) is
+	 * not an error of the sync: it is recorded and reported, and — unless the item changed or
+	 * this is a manual sync — not retried, so background syncs do not hammer BookStack.
+	 */
+	private async attempt<T>(op: RefusalOp, path: string, sig: string, fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
+		if (this.held(op, path, sig)) return { ok: false };
+		const prev = this.state.getRefusal(op, path);
+		try {
+			const value = await fn();
+			if (prev) this.state.clearRefusal(op, path);
+			return { ok: true, value };
+		} catch (e) {
+			if (!(e instanceof BookStackError && e.kind === "forbidden")) throw e;
+			const message = REFUSAL_MESSAGES[op];
+			this.state.setRefusal({ op, path, sig, message, at: new Date(this.now()).toISOString() });
+			this.report.refused.push({ path, op, message });
+			this.log.warn(`${path}: ${message}`);
+			return { ok: false };
+		}
+	}
+
+	/**
+	 * Forget refusals that no longer apply: the item is gone, or what was refused has since
+	 * happened anyway (done in BookStack, reverted locally, pulled over…). Otherwise the note
+	 * would keep showing "refused" forever.
+	 */
+	private pruneRefusals(): void {
+		for (const r of Array.from(this.state.refusals.values())) {
+			const e = this.state.getByPath(r.path);
+			let stale: boolean;
+			if (!this.inTargets(r.path) || !this.local.has(r.path)) stale = true;
+			else if (r.op === "create-page" || r.op === "create-chapter" || r.op === "create-book" || r.op === "create-shelf")
+				stale = !!e;
+			else if (!e) stale = r.op !== "shelve-book";
+			else if (r.op === "update") stale = e.mtime !== undefined && this.local.get(r.path)!.mtime === e.mtime;
+			else if (r.op === "rename") stale = localNameOf(e.syncedPath) === localNameOf(e.path);
+			else if (r.op === "move") {
+				const lp = this.parentEntryOfPath(e.path);
+				stale = (lp ? keyOf(lp.type, lp.id) : lp) === e.parent;
+			} else stale = !e.pendingShelf; // shelve-book
+			if (stale) this.state.clearRefusal(r.op, r.path);
+		}
+	}
+
+	/** The shelving refusal for a book that exists in BookStack anyway: say exactly that. */
+	private reportUnshelved(path: string, name: string): void {
+		const message = `BookStack refused to add this book to its shelf, and it could not be removed again: the book "${name}" exists in BookStack outside any shelf. Put it on the shelf or delete it there.`;
+		const ref = this.state.getRefusal("shelve-book", path);
+		if (ref && ref.message !== message) this.state.setRefusal({ ...ref, message });
+		const last = this.report.refused.filter((x) => x.path === path && x.op === "shelve-book").pop();
+		if (last) last.message = message;
 	}
 
 	/** Run one item operation; record non-fatal errors and continue, rethrow fatal ones. */
@@ -285,7 +385,7 @@ export class SyncEngine {
 		this.local.clear();
 		this.localLower.clear();
 		this.textCache.clear();
-		const unsupported = new Set<string>();
+		this.unsupportedNotes = [];
 		const candidates: LocalNode[] = [];
 		for (const t of this.targets) {
 			for (const v of await this.vault.list(t)) {
@@ -310,12 +410,11 @@ export class SyncEngine {
 			if (!keep) continue;
 			this.local.set(n.path, n);
 			this.localLower.set(n.path.toLowerCase(), n.path);
-			if (n.role === "unsupported-note") {
-				unsupported.add(`${n.path}: notes must be at Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md — not synced`);
-			}
+			if (n.role === "unsupported-note") this.unsupportedNotes.push(n.path);
 		}
-		this.report.warnings.push(...unsupported);
 	}
+
+	private unsupportedNotes: string[] = [];
 
 	private ignoreRes: RegExp[] | null = null;
 
@@ -678,11 +777,16 @@ export class SyncEngine {
 	private async reconcileEntry(e: Entry): Promise<void> {
 		if (!this.state.get(keyOf(e.type, e.id))) return; // removed while processing a parent
 		if (!this.inTargets(e.path)) {
-			// Moved out of the synced shelves (the move was reported, so the last synced path is
+			// A deselected shelf or a changed sync folder leave paths as they were: never here.
+			if (!this.inTargets(e.syncedPath) || this.isBlocked(e.path)) return;
+			if (this.opts.hasSyncFolder && !e.path.startsWith("/")) {
+				await this.parked(e);
+				return;
+			}
+			// Moved out of the synced folders (the move was reported, so the last synced path is
 			// still inside them): it leaves BookStack too, exactly like a local deletion. The local
-			// copy, wherever it went, is never touched. A deselected shelf or a changed sync folder
-			// leave paths as they were, so those never get here.
-			if (this.inTargets(e.syncedPath) && !this.isBlocked(e.path)) await this.movedOut(e);
+			// copy, wherever it went, is never touched.
+			await this.movedOut(e);
 			return;
 		}
 		if (this.isBlocked(e.path)) return;
@@ -709,9 +813,12 @@ export class SyncEngine {
 				await this.localGone(e, r);
 			} else if (r && l) {
 				if (e.type === "book" && e.pendingShelf && e.parent) {
-					await this.api.addBookToShelf(Number(e.parent.slice("bookshelf:".length)), e.id);
-					delete e.pendingShelf;
-					this.state.dirty = true;
+					const shelfId = Number(e.parent.slice("bookshelf:".length));
+					const res = await this.attempt("shelve-book", e.path, e.path, () => this.api.addBookToShelf(shelfId, e.id));
+					if (res.ok) {
+						delete e.pendingShelf;
+						this.state.dirty = true;
+					} else this.reportUnshelved(e.path, e.name);
 				}
 				const res = await this.reconcileStructure(e, r);
 				if (res === "defer") {
@@ -721,6 +828,33 @@ export class SyncEngine {
 				if (e.type === "page") await this.reconcileContent(e, r);
 			}
 		});
+	}
+
+	/**
+	 * Moved somewhere inside the sync folder where BookStack has no place for it (e.g. a folder
+	 * that is not a selected shelf). Still the user's synced note: BookStack keeps it as it was,
+	 * the link is kept, and moving it back resumes syncing. Only deleting it deletes it.
+	 */
+	private async parked(e: Entry): Promise<void> {
+		if (await this.vault.stat(e.path)) {
+			const parent = this.state.getByPath(dirname(e.path));
+			// one line for a moved folder, not one per note inside it
+			if (!parent || this.inTargets(parent.path)) {
+				this.report.notSynced.push({
+					path: e.path,
+					reason:
+						"moved to a place that is not synced (not inside a selected shelf): it is kept as it was in BookStack and syncs again once moved back",
+				});
+			}
+			return;
+		}
+		// deleted where it was parked: an ordinary local deletion
+		const r = this.remote.get(keyOf(e.type, e.id));
+		if (!r) {
+			if (!this.remoteAll.has(keyOf(e.type, e.id))) this.forgetTree(e);
+			return;
+		}
+		await this.guarded(e.path, () => this.localGone(e, r));
 	}
 
 	private async movedOut(e: Entry): Promise<void> {
@@ -908,47 +1042,68 @@ export class SyncEngine {
 
 		// ---- local → remote
 		let pushedName: string | undefined;
+		let renamed = false;
 		if (pushName) {
-			pushedName = localNameOf(e.path);
-			if (e.type === "bookshelf") pushedName = (await this.api.renameShelf(e.id, pushedName)).name;
-			else if (e.type === "book") pushedName = (await this.api.renameBook(e.id, pushedName)).name;
-			else if (e.type === "chapter") pushedName = (await this.api.updateChapter(e.id, { name: pushedName })).name;
-			else {
-				const res = await this.api.updatePage(e.id, { name: pushedName });
-				pushedName = res.name;
-				if (e.rev === r.rev) e.rev = pageRev(res); // our own change, not a remote edit
-				r.rev = pageRev(res);
+			const wanted = localNameOf(e.path);
+			const res = await this.attempt("rename", e.path, e.path, async () => {
+				if (e.type === "bookshelf") return (await this.api.renameShelf(e.id, wanted)).name;
+				if (e.type === "book") return (await this.api.renameBook(e.id, wanted)).name;
+				if (e.type === "chapter") return (await this.api.updateChapter(e.id, { name: wanted })).name;
+				const page = await this.api.updatePage(e.id, { name: wanted });
+				if (e.rev === r.rev) e.rev = pageRev(page); // our own change, not a remote edit
+				r.rev = pageRev(page);
+				return page.name;
+			});
+			if (res.ok) {
+				pushedName = res.value;
+				renamed = true;
+				this.report.renamedOrMoved++;
 			}
-			this.report.renamedOrMoved++;
 		}
 		let pushedParent: string | undefined;
+		let moved = false;
 		if (pushMove) {
 			if (localParent === null || (localParent === undefined && e.type !== "bookshelf")) return "defer";
 			const pe = this.state.get(localParent!)!;
-			if (e.type === "page") {
-				const res = await this.api.updatePage(e.id, pe.type === "chapter" ? { chapter_id: pe.id } : { book_id: pe.id });
-				if (e.rev === r.rev) e.rev = pageRev(res);
-				r.rev = pageRev(res);
-			} else if (e.type === "chapter") {
-				await this.api.updateChapter(e.id, { book_id: pe.id });
-			} else if (e.type === "book") {
-				await this.api.addBookToShelf(pe.id, e.id); // add first: never leave the book unshelved
-				const old = e.parent?.startsWith("bookshelf:") ? Number(e.parent.slice(10)) : undefined;
-				if (old !== undefined && old !== pe.id && this.remoteAll.has(e.parent!)) {
-					await this.api.removeBookFromShelf(old, e.id);
+			const res = await this.attempt("move", e.path, `${e.path}\u0000${localParent}`, async () => {
+				if (e.type === "page") {
+					const page = await this.api.updatePage(e.id, pe.type === "chapter" ? { chapter_id: pe.id } : { book_id: pe.id });
+					if (e.rev === r.rev) e.rev = pageRev(page);
+					r.rev = pageRev(page);
+				} else if (e.type === "chapter") {
+					await this.api.updateChapter(e.id, { book_id: pe.id });
+				} else if (e.type === "book") {
+					await this.api.addBookToShelf(pe.id, e.id); // add first: never leave the book unshelved
+					const old = e.parent?.startsWith("bookshelf:") ? Number(e.parent.slice(10)) : undefined;
+					if (old !== undefined && old !== pe.id && this.remoteAll.has(e.parent!)) {
+						try {
+							await this.api.removeBookFromShelf(old, e.id);
+						} catch (err) {
+							// cannot take it off the old shelf: undo the add, never leave it on both
+							if (err instanceof BookStackError && err.kind === "forbidden") {
+								await this.api.removeBookFromShelf(pe.id, e.id).catch(() => undefined);
+							}
+							throw err;
+						}
+					}
 				}
+			});
+			if (res.ok) {
+				pushedParent = localParent!;
+				moved = true;
+				this.report.renamedOrMoved++;
 			}
-			pushedParent = localParent!;
-			this.report.renamedOrMoved++;
 		}
 
-		// ---- baseline
-		if (pushName) e.name = pushedName!;
+		// ---- baseline (a refused rename/move stays pending: local and BookStack keep their own)
+		if (renamed) e.name = pushedName!;
 		else if (pullName || !remoteRenamed) e.name = r.name;
-		if (pushMove) e.parent = pushedParent;
+		if (moved) e.parent = pushedParent;
 		else if (pullMove || !remoteMoved) e.parent = r.parent;
-		const pendingLocal = (localRenamed && !pushName && !pullName) || (localMoved && !pushMove && !pullMove);
-		if (!pendingLocal) e.syncedPath = e.path;
+		// what is now in sync: the name and the place independently (a refused move must not
+		// make a successful rename look pending, and vice versa)
+		const nameDone = renamed || pullName || !localRenamed;
+		e.syncedPath = joinPath(dirname(e.path), nameDone ? basename(e.path) : basename(e.syncedPath));
 		this.state.dirty = true;
 		return "done";
 	}
@@ -960,9 +1115,12 @@ export class SyncEngine {
 			return;
 		}
 		if ((await this.reconcileStructure(e, r)) === "defer") {
-			this.report.warnings.push(`${e.path}: move could not be applied yet (parent not synced), will retry`);
-			return;
+			this.report.notSynced.push({
+				path: e.path,
+				reason: "moved into a folder that is not in BookStack: it stays at its old place there (its content still syncs)",
+			});
 		}
+		// content syncs whatever happened to the move
 		if (e.type === "page") await this.reconcileContent(e, r);
 	}
 
@@ -1062,11 +1220,30 @@ export class SyncEngine {
 	 * and return the body with local references rewritten to BookStack URLs.
 	 * A failed upload never blocks the text: its reference is left as written.
 	 */
-	private async syncAssets(e: Entry, body: string): Promise<string> {
+	private async syncAssets(
+		e: Entry,
+		body: string,
+	): Promise<{ body: string; commit: () => Promise<void>; rollback: () => Promise<void> }> {
 		const refs = findAssetRefs(body);
 		const previous = e.assets ?? [];
 		const kept = new Map<string, AssetRecord>();
 		const replacements = new Map<string, string>();
+		// Changes to EXISTING BookStack files (replace / delete) wait until the page itself was
+		// accepted: a refused page update must not leave its images changed or deleted.
+		const pendingReplace: { rec: AssetRecord; path: string; data: Uint8Array; hash: string }[] = [];
+		const previousIds = new Set(previous.filter((a) => a.id !== 0).map((a) => `${a.kind}:${a.id}`));
+		const rollback = async () => {
+			// files uploaded for an update BookStack then refused: remove them again
+			for (const k of kept.values()) {
+				if (k.id === 0 || !k.owned || previousIds.has(`${k.kind}:${k.id}`)) continue;
+				try {
+					if (k.kind === "image") await this.api.deleteImage(k.id);
+					else await this.api.deleteAttachment(k.id);
+				} catch (err) {
+					if (isFatal(err)) throw err;
+				}
+			}
+		};
 		for (const ref of refs) {
 			if (replacements.has(ref.token)) continue;
 			const pinned = this.pinnedRecord(e, ref);
@@ -1096,13 +1273,19 @@ export class SyncEngine {
 				try {
 					rec =
 						previous.find((a) => a.path === path) ?? (await this.movedAsset(previous, kept, path)) ?? undefined;
-					rec = await this.ensureAsset(e, rec, path, ref.token, ref.linkpath);
+					rec = await this.ensureAsset(e, rec, path, ref.token, ref.linkpath, pendingReplace);
 					delete rec.missing;
 					// the link text now used for this file (it changes when the file is renamed)
 					rec.link = ref.linkpath;
 					rec.token = ref.token;
 				} catch (err) {
 					if (isFatal(err)) throw err;
+					if (err instanceof BookStackError && err.kind === "forbidden") {
+						// BookStack only lets users who may edit the page add files to it: this is the
+						// page update being refused (reported as such by the caller), not a file problem
+						await rollback();
+						throw err;
+					}
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
 					const st = await this.vault.stat(path);
 					// remember the failure so it is retried only when the file changes
@@ -1112,23 +1295,40 @@ export class SyncEngine {
 			}
 			if (rec.id !== 0) replacements.set(ref.token, remoteToken(rec.kind, ref.label, rec.url));
 		}
-		for (const old of previous) {
-			if (isMarker(old) || kept.has(old.path) || old.id === 0) continue;
-			// reused by a moved file
-			if (Array.from(kept.values()).some((k) => k.kind === old.kind && k.id === old.id)) continue;
-			// never delete files we did not upload, or that another synced page still uses
-			if (!old.owned || this.assetUsedElsewhere(e, old)) continue;
-			try {
-				if (old.kind === "image") await this.api.deleteImage(old.id);
-				else await this.api.deleteAttachment(old.id);
-			} catch (err) {
-				if (isFatal(err)) throw err;
+		const commit = async () => {
+			for (const p of pendingReplace) {
+				try {
+					const res =
+						p.rec.kind === "image"
+							? await this.api.replaceImage(p.rec.id, p.path.split("/").pop() ?? p.path, p.data)
+							: await this.api.replaceAttachment(p.rec.id, p.path.split("/").pop() ?? p.path, p.data);
+					p.rec.url = res.url;
+					p.rec.hash = p.hash;
+					p.rec.mtime = (await this.vault.stat(p.path))?.mtime;
+				} catch (err) {
+					if (isFatal(err)) throw err;
+					// keeps the old hash: retried with the next change
+					this.report.warnings.push(`${e.path}: could not update ${p.path} in BookStack: ${(err as Error).message}`);
+				}
 			}
-		}
-		const all = [...kept.values(), ...previous.filter(isMarker)];
-		e.assets = all.length ? all : undefined;
-		this.state.dirty = true;
-		return toRemoteMarkdown(body, replacements);
+			for (const old of previous) {
+				if (isMarker(old) || kept.has(old.path) || old.id === 0) continue;
+				// reused by a moved file
+				if (Array.from(kept.values()).some((k) => k.kind === old.kind && k.id === old.id)) continue;
+				// never delete files we did not upload, or that another synced page still uses
+				if (!old.owned || this.assetUsedElsewhere(e, old)) continue;
+				try {
+					if (old.kind === "image") await this.api.deleteImage(old.id);
+					else await this.api.deleteAttachment(old.id);
+				} catch (err) {
+					if (isFatal(err)) throw err;
+				}
+			}
+			const all = [...kept.values(), ...previous.filter(isMarker)];
+			e.assets = all.length ? all : undefined;
+			this.state.dirty = true;
+		};
+		return { body: toRemoteMarkdown(body, replacements), commit, rollback };
 	}
 
 	private assetUsedElsewhere(e: Entry, a: AssetRecord): boolean {
@@ -1300,6 +1500,7 @@ export class SyncEngine {
 		path: string,
 		token: string,
 		link: string,
+		pendingReplace: { rec: AssetRecord; path: string; data: Uint8Array; hash: string }[],
 	): Promise<AssetRecord> {
 		const st = await this.vault.stat(path);
 		if (rec && rec.id !== 0 && st && rec.mtime === st.mtime) return { ...rec, link: rec.link ?? link };
@@ -1308,15 +1509,13 @@ export class SyncEngine {
 		if (rec && rec.id !== 0 && rec.hash === hash) return { ...rec, mtime: st?.mtime, link: rec.link ?? link };
 		const kind = assetKind(path);
 		const name = path.split("/").pop() ?? path;
-		let res: { id: number; url: string } | undefined;
 		if (rec && rec.id !== 0 && rec.kind === kind) {
-			try {
-				res = kind === "image" ? await this.api.replaceImage(rec.id, name, data) : await this.api.replaceAttachment(rec.id, name, data);
-			} catch (err) {
-				if (!(err instanceof BookStackError && err.kind === "not_found")) throw err;
-			}
+			// same BookStack file, new content: replaced in place once the page update is accepted
+			const kept = { ...rec, path, link: rec.link ?? link };
+			pendingReplace.push({ rec: kept, path, data, hash });
+			return kept;
 		}
-		res ??= kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
+		const res = kind === "image" ? await this.api.uploadImage(e.id, name, data) : await this.api.uploadAttachment(e.id, name, data);
 		this.log.info(`uploaded ${kind} ${path} for ${e.path}`);
 		return {
 			path,
@@ -1337,8 +1536,15 @@ export class SyncEngine {
 	 * are and acknowledges the other side's change.
 	 */
 	private async applyChoice(e: Entry, choice: Resolution, rc: PageContent, localHash: string, mtime: number): Promise<void> {
-		if (choice === "local" && this.canPush) await this.pushContent(e);
-		else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
+		if (choice === "local" && this.canPush) {
+			if (!(await this.pushContent(e))) {
+				// BookStack refused the local version: keep it locally (still pending, retried on
+				// "Sync now"), but acknowledge the remote change so the conflict is not asked again
+				e.rev = rc.rev;
+				e.rhash = remoteContentHash(rc.markdown, rc.tags);
+				this.state.dirty = true;
+			}
+		} else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
 		else if (choice === "skip") {
 			this.report.conflicts++;
 		} else {
@@ -1366,17 +1572,31 @@ export class SyncEngine {
 		return st && hashText(text) === expectedHash ? st.mtime : undefined;
 	}
 
-	private async pushContent(e: Entry): Promise<void> {
+	/** Returns false when BookStack refused (or a refusal is held): the local version stays as is. */
+	private async pushContent(e: Entry): Promise<boolean> {
 		// Read fresh (stat before read): the baseline must describe exactly what was sent.
 		const st = await this.vault.stat(e.path);
 		const text = await this.vault.read(e.path);
 		this.textCache.set(e.path, text);
+		const sig = hashText(text);
+		if (this.held("update", e.path, sig)) return false; // nothing is uploaded either
 		const note = parseNote(text);
-		const remoteBody = await this.syncAssets(e, note.body);
-		const res = await this.api.updatePage(e.id, { markdown: remoteBody, tags: note.tags });
-		this.setBaseline(e, hashText(text), st?.mtime, pageRev(res), remoteContentHash(remoteBody, note.tags));
+		const attempt = await this.attempt("update", e.path, sig, async () => {
+			const assets = await this.syncAssets(e, note.body);
+			try {
+				return { assets, page: await this.api.updatePage(e.id, { markdown: assets.body, tags: note.tags }) };
+			} catch (err) {
+				await assets.rollback();
+				throw err;
+			}
+		});
+		if (!attempt.ok) return false;
+		const { assets, page: res } = attempt.value;
+		await assets.commit();
+		this.setBaseline(e, sig, st?.mtime, pageRev(res), remoteContentHash(assets.body, note.tags));
 		this.report.pushed++;
 		this.log.info(`pushed ${e.path}`);
+		return true;
 	}
 
 	private async pullContent(e: Entry, rc: PageContent, expectedLocalHash: string): Promise<boolean> {
@@ -1431,11 +1651,48 @@ export class SyncEngine {
 						}
 						d.extraRemote = d.extraRemote.filter((b) => !elsewhere.has(b.id));
 					}
-					for (const b of d.extraRemote) await this.deleteRemote(b);
-					await this.deleteRemote(e);
-					// the snapshot must not resurrect what we just deleted
-					for (const x of [e, ...d.extraRemote]) this.untrackRemoteTree(keyOf(x.type, x.id));
-					this.report.deletedRemote += 1 + d.extraRemote.length;
+					// The item itself first (for a shelf: the shelf before its books), so that a refusal
+					// leaves BookStack exactly as it was.
+					try {
+						await this.deleteRemote(e);
+					} catch (err) {
+						if (!(err instanceof BookStackError && err.kind === "forbidden")) throw err;
+						// Not allowed to delete it in BookStack. Two-way: the vault mirrors what this
+						// user may change, so it is brought back (pulled again below) instead of
+						// diverging. Push-only: nothing is pulled, it just stops being synced.
+						for (const b of allExtras) {
+							this.forgetTree(b);
+							this.blocked.delete(b.path);
+						}
+						this.forgetTree(e);
+						// its contents are restored in this same run, not one sync later
+						this.blocked.delete(e.path);
+						this.report.refused.push({
+							path: e.path,
+							op: "delete",
+							message: this.canPull
+								? "BookStack refused to delete it (no delete permission): it was restored from BookStack"
+								: "BookStack refused to delete it (no delete permission): it is still in BookStack, and no longer synced with this vault",
+						});
+						return;
+					}
+					this.untrackRemoteTree(keyOf(e.type, e.id)); // the snapshot must not resurrect it
+					this.report.deletedRemote++;
+					for (const b of d.extraRemote) {
+						try {
+							await this.deleteRemote(b);
+							this.report.deletedRemote++;
+						} catch (err) {
+							if (!(err instanceof BookStackError && err.kind === "forbidden")) throw err;
+							this.report.refused.push({
+								path: b.path,
+								op: "delete",
+								message:
+									"BookStack deleted the shelf but refused to delete this book (no delete permission): the book is still in BookStack, outside any shelf",
+							});
+						}
+						this.untrackRemoteTree(keyOf(b.type, b.id));
+					}
 				} else {
 					if (await this.vault.stat(e.path)) await this.vault.trash(e.path);
 					this.untrackLocalTree(e.path);
@@ -1604,31 +1861,68 @@ export class SyncEngine {
 		let parent: Entry | undefined;
 		if (type !== "bookshelf") {
 			const pe = this.parentEntryOfPath(n.path);
-			if (!pe) return; // parent failed to sync; error already reported
+			if (!pe) {
+				// its folder is not in BookStack (refused or failed earlier): say so for this item too
+				this.report.notSynced.push({ path: n.path, reason: "its folder is not in BookStack (see that folder's problem)" });
+				return;
+			}
+			const book = pe.type === "book" ? pe : pe.type === "chapter" ? this.parentEntryOfPath(pe.path) : undefined;
+			if (book && book.pendingShelf) {
+				// never fill a book that is not (yet) on its shelf
+				this.report.notSynced.push({
+					path: n.path,
+					reason: "its book is not on the shelf in BookStack (see the book folder's problem)",
+				});
+				return;
+			}
 			parent = pe;
 		}
 		if (type === "bookshelf") {
-			const s = await this.api.createShelf(name);
-			this.linkNew("bookshelf", s.id, s.name, n.path, undefined);
+			const res = await this.attempt("create-shelf", n.path, n.path, () => this.api.createShelf(name));
+			if (!res.ok) return;
+			this.linkNew("bookshelf", res.value.id, res.value.name, n.path, undefined);
 		} else if (type === "book") {
-			const b = await this.api.createBook(name);
-			// Link (and persist) BEFORE shelving: if shelving fails or we crash, the next run
-			// finishes it instead of creating another, invisible, unshelved copy.
+			// shelving was refused before: do not create (and delete) the book again and again
+			if (this.held("shelve-book", n.path, n.path)) return;
+			const res = await this.attempt("create-book", n.path, n.path, () => this.api.createBook(name));
+			if (!res.ok) return;
+			const b = res.value;
+			// Link (and persist) BEFORE shelving: if we crash, the next run finishes it instead of
+			// creating another, invisible, unshelved copy.
 			const e = this.linkNew("book", b.id, b.name, n.path, keyOf("bookshelf", parent!.id));
 			e.pendingShelf = true;
 			await this.checkpoint(true);
-			await this.api.addBookToShelf(parent!.id, b.id);
+			const shelved = await this.attempt("shelve-book", n.path, n.path, () => this.api.addBookToShelf(parent!.id, b.id));
+			if (!shelved.ok) {
+				// Not allowed to edit the shelf: never leave a stray book outside it. Remove it again;
+				// the folder stays local only (reported). If even that is refused, keep it linked as
+				// pending so it is never created twice.
+				try {
+					await this.api.deleteBook(b.id);
+					this.state.remove(e);
+				} catch (err) {
+					if (isFatal(err)) throw err;
+					// could not even remove it: keep it linked (never created twice), say what is left
+					this.reportUnshelved(n.path, b.name);
+				}
+				return;
+			}
 			delete e.pendingShelf;
 			this.state.dirty = true;
 		} else if (type === "chapter") {
 			if (parent!.type !== "book") return;
-			const c = await this.api.createChapter(parent!.id, name);
-			this.linkNew("chapter", c.id, c.name, n.path, keyOf("book", parent!.id));
+			const res = await this.attempt("create-chapter", n.path, n.path, () => this.api.createChapter(parent!.id, name));
+			if (!res.ok) return;
+			this.linkNew("chapter", res.value.id, res.value.name, n.path, keyOf("book", parent!.id));
 		} else {
 			const text = await this.readText(n.path);
 			const note = parseNote(text);
 			const where = parent!.type === "chapter" ? { chapter_id: parent!.id } : { book_id: parent!.id };
-			const p = await this.api.createPage(where, name, note.body, note.tags as ApiTag[]);
+			const created = await this.attempt("create-page", n.path, hashText(text), () =>
+				this.api.createPage(where, name, note.body, note.tags as ApiTag[]),
+			);
+			if (!created.ok) return;
+			const p = created.value;
 			const e = this.linkNew("page", p.id, p.name, n.path, keyOf(parent!.type, parent!.id));
 			e.rev = pageRev(p);
 			e.hash = hashText(text);
@@ -1637,11 +1931,28 @@ export class SyncEngine {
 			if (findAssetRefs(note.body).length > 0) {
 				// the page must exist before files can be attached to it
 				await this.checkpoint(true);
-				const remoteBody = await this.syncAssets(e, note.body);
-				if (remoteBody !== note.body) {
-					const res = await this.api.updatePage(p.id, { markdown: remoteBody });
-					e.rev = pageRev(res);
-					e.rhash = remoteContentHash(remoteBody, note.tags);
+				const upd = await this.attempt("update", n.path, e.hash!, async () => {
+					const assets = await this.syncAssets(e, note.body);
+					if (assets.body === note.body) return { assets, page: undefined };
+					try {
+						return { assets, page: await this.api.updatePage(p.id, { markdown: assets.body }) };
+					} catch (err) {
+						await assets.rollback();
+						throw err;
+					}
+				});
+				if (upd.ok) {
+					const { assets, page } = upd.value;
+					await assets.commit();
+					if (page) {
+						e.rev = pageRev(page);
+						e.rhash = remoteContentHash(assets.body, note.tags);
+					}
+				} else {
+					// the page exists but its files and links could not be added: keep it pending
+					// (no mtime either, or the unchanged file would look in sync)
+					e.hash = "unsynced";
+					e.mtime = undefined;
 				}
 			}
 		}

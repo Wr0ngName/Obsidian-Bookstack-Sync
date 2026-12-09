@@ -16,13 +16,18 @@ if (/wr0ng\.name/i.test(BOOKSTACK_URL)) {
 	throw new Error("Refusing to run integration tests against a real BookStack instance");
 }
 
-export function makeClient(): BookStackClient {
+export function makeClient(tokenId = TOKEN_ID, tokenSecret = TOKEN_SECRET): BookStackClient {
 	return new BookStackClient({
 		baseUrl: BOOKSTACK_URL,
-		tokenId: TOKEN_ID,
-		tokenSecret: TOKEN_SECRET,
+		tokenId,
+		tokenSecret,
 		transport: createFetchTransport(),
 	});
+}
+
+/** Client for one of the test users created by docker/bootstrap-roles.php. */
+export function roleClient(key: string): BookStackClient {
+	return key === "admin" ? makeClient() : makeClient(`${key}tokenid`, `${key}tokensecret`);
 }
 
 /** Delete every shelf and book (cascades to chapters/pages). */
@@ -62,6 +67,8 @@ export interface Ctx {
 	maxDownloadBytes?: number;
 	/** Sync folder ("" = vault root). Test code uses real vault paths via `vault`. */
 	root: string;
+	/** like a manual "Sync now": retry actions BookStack refused before */
+	retryRefused: boolean;
 	renamedTargets: [string, string][];
 	/** Record a vault rename, like the plugin's 'rename' event handler does. */
 	hint(from: string, to: string): void;
@@ -85,6 +92,7 @@ export async function makeCtx(targets: string[], opts: { root?: string; dir?: st
 		guard: 50,
 		ignore: ["*.excalidraw.md"],
 		root: opts.root ?? "",
+		retryRefused: false,
 		renamedTargets: [],
 		hint(from, to) {
 			pendingHints.push({ from, to });
@@ -106,6 +114,8 @@ export async function makeCtx(targets: string[], opts: { root?: string; dir?: st
 				deletionGuard: ctx.guard,
 				ignore: ctx.ignore,
 				maxDownloadBytes: ctx.maxDownloadBytes,
+				retryRefused: ctx.retryRefused,
+				hasSyncFolder: ctx.root !== "",
 				resolveConflict: async (c) => {
 					ctx.conflicts.push(c);
 					return typeof ctx.resolution === "function" ? await ctx.resolution(c) : ctx.resolution;

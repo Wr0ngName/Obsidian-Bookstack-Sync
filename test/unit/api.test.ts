@@ -102,6 +102,22 @@ describe("BookStackClient", () => {
 		expect(v.fatal).toBe(false);
 	});
 
+	it("tells a refused action (non-fatal) from a token that may not use the API (fatal)", async () => {
+		const refused = await client([() => json(403, { error: { message: "You do not have permission to perform the requested action." } })])
+			.c.updatePage(1, { markdown: "x" })
+			.catch((e) => e);
+		expect(refused).toMatchObject({ kind: "forbidden", status: 403 });
+		expect(refused.fatal).toBe(false);
+		const noApi = await client([
+			() => json(403, { error: { message: "The owner of the used API token does not have permission to make API calls" } }),
+		])
+			.c.listBooks()
+			.catch((e) => e);
+		expect(noApi).toMatchObject({ kind: "auth" });
+		expect(noApi.fatal).toBe(true);
+		expect(noApi.message).toMatch(/Access system API/);
+	});
+
 	it("reports an HTML login page (wrong base URL) as a config error", async () => {
 		await expect(client([() => json(200, "<html>login</html>")]).c.listBooks()).rejects.toMatchObject({ kind: "config" });
 	});

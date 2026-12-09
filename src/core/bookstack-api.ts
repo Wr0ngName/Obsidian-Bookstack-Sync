@@ -3,7 +3,8 @@ import { Logger, silentLogger } from "./logger";
 
 export type ErrorKind =
 	| "config" // bad base URL / response is not the BookStack API
-	| "auth" // 401/403: token wrong, expired or lacking permissions
+	| "auth" // 401, or 403 "not allowed to use the API": nothing can work with this token
+	| "forbidden" // 403 on one action: this user may not do THAT (edit/create/delete/move…)
 	| "not_found" // 404
 	| "validation" // 422
 	| "rate_limit" // 429 after retries
@@ -265,12 +266,23 @@ export class BookStackClient {
 			} catch {
 				/* not JSON */
 			}
-			if (status === 401 || status === 403) {
+			if (status === 401) {
 				throw new BookStackError(
 					"auth",
-					`Authentication/permission error (HTTP ${status}): ${message}. Check the API token and that its user has the "Access system API" permission.`,
+					`BookStack rejected the API token (HTTP 401): ${message}. Check the token ID and secret in the plugin settings.`,
 					status,
 				);
+			}
+			if (status === 403 && /make API calls|access the API|API access/i.test(message)) {
+				throw new BookStackError(
+					"auth",
+					`The API token's user is not allowed to use the BookStack API (HTTP 403): ${message}. In BookStack, give that user's role the "Access system API" permission.`,
+					status,
+				);
+			}
+			if (status === 403) {
+				// a permission on THIS action is missing: the rest of the sync can go on
+				throw new BookStackError("forbidden", `BookStack refused this action — no permission (${method} ${path})`, status);
 			}
 			if (status === 404) throw new BookStackError("not_found", `${method} ${path}: ${message}`, status);
 			if (status === 422) {

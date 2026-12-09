@@ -16,11 +16,19 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 - Changes were detected by comparing clocks across machines (missed or phantom updates).
 - The API secret field corrupted the secret when edited; listing failed entirely without recycle-bin (admin) permissions.
 
+### Permissions
+- Works with any BookStack user, not just admins: an action BookStack refuses (HTTP 403) no longer aborts the sync or blames the token. The rest syncs; the refused item is kept locally (a refused deletion is restored); a new book that cannot be put on its shelf is not left behind in BookStack; refusals are reported, counted in the status bar, not retried in the background until the item changes, and retried by "Sync now".
+- Only an invalid token (401) or a user without "Access system API" stops a sync, with a precise message.
+- Status bar indicator for the active note (synced / not yet synced / refused / not synced, with the reason); notes created or moved where they can never sync are flagged immediately; automatic syncs only notify new problems.
+- A refused change leaves BookStack as it was: a refused page edit does not replace or delete its images (and removes any it had uploaded), a book is never left on two shelves, a refused shelf deletion deletes none of its books, and a successful rename is not re-sent while a move is refused. A note moved into a folder BookStack refused still has its edits synced.
+- Refusals never loop: a book that cannot be shelved is not re-created on every sync, a refused "keep mine" conflict is not asked again, and a refusal is forgotten once it no longer applies (edit reverted, note deleted) or follows the note when renamed.
+- Tested with Admin, Editor, read-only Viewer, users without shelf-edit / delete / create / edit rights (and combinations), and per-shelf, per-book and per-page restrictions.
+
 ### Added
 - Images embedded in notes are uploaded to the page's BookStack image gallery and shown inline; other linked files become page attachments. Links are converted back when pulling, so notes stay unchanged.
 - Images and linked attachments of BookStack pages are downloaded into the vault's attachment folder when pulling and linked as `![[…]]`/`[[…]]` (size limit setting, shared images downloaded once, never deleted from BookStack).
 - **Sync folder** setting: the shelves can live in a vault sub-folder (e.g. `BookStack/`); nothing outside it is touched. Renames/moves of that folder are followed; syncing pauses if it is missing. A dedicated vault can be moved into a sub-folder of another vault without any re-upload.
-- Moving a note or folder out of the synced shelves removes it from BookStack (recycle bin; local copy kept), with the usual deletion safeguards.
+- Moving a note or folder out of the sync folder removes it from BookStack (recycle bin; local copy kept), with the usual deletion safeguards. Moved to a place inside the sync folder where it cannot sync (e.g. a folder that is not a selected shelf), it is kept in BookStack as it was, flagged "not synced", and syncs again once moved back. (Without a sync folder, leaving the selected shelves counts as leaving.)
 - Embedded images/attachments stay tied to the file they were synced with: a same-named file added elsewhere is never uploaded instead.
 - Files downloaded from BookStack are linked by full vault path, with link-safe file names.
 - BookStack permissions dialog for synced notes and folders (right-click → *BookStack permissions…*, or command): inheritance, “everyone else” and per-role view/create/edit/delete, applied immediately.
