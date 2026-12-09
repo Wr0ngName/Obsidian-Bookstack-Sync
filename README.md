@@ -2,6 +2,9 @@
 
 Obsidian plugin that keeps notes in your vault in sync with a [BookStack](https://www.bookstackapp.com/) instance — one way or both ways.
 
+> **Development happens on GitLab:** <https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync> (issues, merge requests, release candidates).
+> The GitHub repository is a read-only mirror that publishes the stable releases Obsidian's community plugin directory installs.
+
 ## How the vault maps to BookStack
 
 By default the shelves are top-level folders of the vault. With the **Sync folder** setting they can live in a sub-folder instead (e.g. `BookStack/`), so a BookStack mirror can sit inside a larger vault: nothing outside that folder is ever synced, renamed, moved or deleted.
