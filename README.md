@@ -29,6 +29,8 @@ Each **synced folder** (directly inside the sync folder) is a BookStack **shelf*
 
 ## Installation / update
 
+Requires **Obsidian 1.13** or later (desktop and mobile).
+
 **From Obsidian** (once listed in the community plugins directory): *Settings → Community plugins → Browse*, search for **BookStack Sync**, install and enable it. Updates come through Obsidian like any community plugin.
 
 **Manually**: download a release — stable versions from the GitHub repository's releases or the project's [GitLab releases](https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync/-/releases), which also carry release candidates (`X.Y.Z-rc.N`, test builds — only the latest is kept).
@@ -44,6 +46,7 @@ Each **synced folder** (directly inside the sync folder) is a BookStack **shelf*
 - The plugin connects **only to the BookStack server you configure**, using the API token you provide, to read and write the shelves you select (pages, chapters, books, images, attachments, permissions).
 - No telemetry, no analytics, no third-party services, no account other than your own BookStack.
 - The API token is stored in the plugin's `data.json` inside your vault (as Obsidian stores all plugin settings). It is never logged.
+- It lists the vault's files (Obsidian's file index) to find the sync folder and its notes, and to resolve the images and files your notes link to. File names and contents never leave your machine except what is synced to your own BookStack.
 - In the vault it only writes inside the sync folder, plus downloaded images/attachments into Obsidian's attachment folder; outside the sync folder it only reads the files your synced notes embed or link (to upload them).
 
 ## Setup
@@ -104,7 +107,7 @@ Right-click a synced note or folder → **BookStack permissions…** (or the com
 - **Change detection** compares each side to what was seen at the last sync (content hash, page revision, name, parent), never clocks across machines.
 - **Conflicts** (a note changed on both sides) are resolved per the *Conflicts* setting. With *Ask*, a dialog shows both versions — also when an automatic sync finds the conflict (the dialog opens once that sync is over; everything else keeps syncing). *Skip* leaves both versions as they are; you are asked again when either side changes, or on **Sync now**. An answer is only applied if neither version changed while the dialog was open.
 - **Renames and moves** propagate in both directions, including moves done outside Obsidian (detected by content).
-- **Deletions** propagate both ways but are never destructive: BookStack items go to its recycle bin, notes go to the vault’s `.trash` folder. An item is *not* deleted if the other side has unsynced edits — the edited version is restored/re-uploaded instead. Syncs that would delete more items than the *Deletion safety threshold*, or a whole shelf, need confirmation: the dialog opens right away, also for automatic syncs, while everything else keeps syncing. *Delete* applies exactly the list shown (if it changed meanwhile, you are asked again); *Cancel* deletes nothing and is not asked again until the list changes or you run **Sync now**. Waiting deletions and conflicts stay counted in the status bar (⚠).
+- **Deletions** propagate both ways but are never destructive: BookStack items go to its recycle bin, notes are deleted the way Obsidian's *Files and links → Deleted files* setting says (system trash by default). An item is *not* deleted if the other side has unsynced edits — the edited version is restored/re-uploaded instead. Syncs that would delete more items than the *Deletion safety threshold*, or a whole shelf, need confirmation: the dialog opens right away, also for automatic syncs, while everything else keeps syncing. *Delete* applies exactly the list shown (if it changed meanwhile, you are asked again); *Cancel* deletes nothing and is not asked again until the list changes or you run **Sync now**. Waiting deletions and conflicts stay counted in the status bar (⚠).
 - A book removed from a synced shelf in BookStack is left alone locally (it is no longer synced).
 - **Show last sync report** (command palette) lists what happened, warnings and errors.
 - If something goes wrong, **Reset sync state** (settings) forgets all links; the next sync re-pairs items by path and content, asking when they differ. It never deletes anything.

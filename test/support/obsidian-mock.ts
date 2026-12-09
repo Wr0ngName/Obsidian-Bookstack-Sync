@@ -290,6 +290,13 @@ export class FileManager {
 	renameFile(f: TAbstractFile, newPath: string) {
 		return this.vault.rename(f, newPath);
 	}
+	/** Obsidian: follows the user's "Deleted files" setting; here it just records and deletes. */
+	trashed: string[] = [];
+	async trashFile(f: TAbstractFile): Promise<boolean> {
+		this.trashed.push(f.path);
+		await this.vault.trash(f, true);
+		return true;
+	}
 }
 
 export class MenuItem {
@@ -440,11 +447,30 @@ export class Modal {
 
 export class PluginSettingTab {
 	containerEl = el();
+	settingItems: unknown[] = [];
+	updates = 0;
+	domRefreshes = 0;
 	constructor(
 		public app: App,
 		public plugin: unknown,
 	) {}
 	display(): void {}
+	getSettingDefinitions(): unknown[] {
+		return [];
+	}
+	update(): void {
+		this.updates++;
+		this.settingItems = this.getSettingDefinitions();
+	}
+	refreshDomState(): void {
+		this.domRefreshes++;
+	}
+	getControlValue(key: string): unknown {
+		return (this.plugin as { settings: Record<string, unknown> }).settings[key];
+	}
+	setControlValue(key: string, value: unknown): void | Promise<void> {
+		(this.plugin as { settings: Record<string, unknown> }).settings[key] = value;
+	}
 }
 
 function chain(): any {

@@ -212,7 +212,7 @@ export class ObsidianVault implements VaultAdapter {
 		const f = this.get(path);
 		if (!f) return;
 		this.selfOps.expectChange(f.path, true);
-		// always the vault's .trash folder: recoverable, whatever the user's delete setting
-		await this.app.vault.trash(f, false);
+		// follows the user's "Deleted files" setting (system trash, vault .trash or permanent)
+		await this.app.fileManager.trashFile(f);
 	}
 }

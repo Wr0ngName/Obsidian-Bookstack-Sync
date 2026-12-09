@@ -23,7 +23,7 @@ export class ConsoleLogger implements Logger {
 		if (this.on("warn")) console.warn(`${this.prefix} ${msg}`, ...args);
 	}
 	info(msg: string, ...args: unknown[]): void {
-		if (this.on("info")) console.info(`${this.prefix} ${msg}`, ...args);
+		if (this.on("info")) console.debug(`${this.prefix} ${msg}`, ...args);
 	}
 	debug(msg: string, ...args: unknown[]): void {
 		if (this.on("debug")) console.debug(`${this.prefix} ${msg}`, ...args);

@@ -20,7 +20,7 @@
  * Every mutation is followed by a state checkpoint so an interrupted run can resume
  * without duplicates (unlinked pairs are re-paired by path and content).
  */
-import { ApiTag, BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
+import { BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
 import {
 	AssetRecord,
 	assetKind,
@@ -1954,7 +1954,7 @@ export class SyncEngine {
 			const note = parseNote(text);
 			const where = parent!.type === "chapter" ? { chapter_id: parent!.id } : { book_id: parent!.id };
 			const created = await this.attempt("create-page", n.path, hashText(text), () =>
-				this.api.createPage(where, name, note.body, note.tags as ApiTag[]),
+				this.api.createPage(where, name, note.body, note.tags),
 			);
 			if (!created.ok) return;
 			const p = created.value;
@@ -1966,7 +1966,7 @@ export class SyncEngine {
 			if (findAssetRefs(note.body).length > 0) {
 				// the page must exist before files can be attached to it
 				await this.checkpoint(true);
-				const upd = await this.attempt("update", n.path, e.hash!, async () => {
+				const upd = await this.attempt("update", n.path, e.hash, async () => {
 					const assets = await this.syncAssets(e, note.body);
 					if (assets.body === note.body) return { assets, page: undefined };
 					try {

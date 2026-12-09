@@ -55,6 +55,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.scheduler = new SyncScheduler(
 			() => this.syncOnce(),
 			(e) => this.handleError(e),
+			{ setTimeout: (fn, ms) => window.setTimeout(fn, ms), clearTimeout: (h) => window.clearTimeout(h as number) },
 		);
 
 		this.noteStatusEl = this.addStatusBarItem();
@@ -112,8 +113,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	}
 
 	override onunload(): void {
-		if (this.unsyncableTimer !== null) clearTimeout(this.unsyncableTimer);
-		this.scheduler?.dispose();
+		if (this.unsyncableTimer !== null) window.clearTimeout(this.unsyncableTimer);
+		void this.scheduler?.dispose();
 		this.clearInterval();
 		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
 		void this.saveStateNow();
@@ -157,6 +158,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			tokenSecret: this.settings.apiTokenSecret,
 			transport: obsidianTransport,
 			logger: this.logger,
+			sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
 		});
 	}
 
@@ -293,11 +295,11 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (st?.kind !== "unsyncable") return;
 		// a folder move renames every note inside it: one notice for the lot, not one each
 		this.unsyncableQueue.push({ name: vaultPath.split("/").pop() ?? vaultPath, detail: st.detail });
-		if (this.unsyncableTimer === null) this.unsyncableTimer = setTimeout(() => this.flushUnsyncable(), 300);
+		if (this.unsyncableTimer === null) this.unsyncableTimer = window.setTimeout(() => this.flushUnsyncable(), 300);
 	}
 
 	private unsyncableQueue: { name: string; detail: string }[] = [];
-	private unsyncableTimer: ReturnType<typeof setTimeout> | null = null;
+	private unsyncableTimer: number | null = null;
 
 	private flushUnsyncable(): void {
 		this.unsyncableTimer = null;

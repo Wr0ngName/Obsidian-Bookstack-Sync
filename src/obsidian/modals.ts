@@ -147,7 +147,7 @@ export class ConfirmDeletionModal extends PromiseModal<boolean> {
 		const { contentEl } = this;
 		contentEl.createEl("h3", { text: `Confirm deletion of ${this.total} item(s)` });
 		contentEl.createEl("p", {
-			text: `${this.why ? this.why + " " : ""}Nothing below is deleted unless you confirm; everything else keeps syncing. Deleted BookStack items go to its recycle bin; deleted notes go to the vault's .trash folder.`,
+			text: `${this.why ? this.why + " " : ""}Nothing below is deleted unless you confirm; everything else keeps syncing. Deleted BookStack items go to its recycle bin; deleted notes follow Obsidian's "Deleted files" setting.`,
 		});
 		const list = contentEl.createEl("ul");
 		const shown = this.plan.slice(0, 30);
@@ -157,7 +157,7 @@ export class ConfirmDeletionModal extends PromiseModal<boolean> {
 		}
 		if (this.plan.length > shown.length) list.createEl("li", { text: `… and ${this.plan.length - shown.length} more` });
 		new Setting(contentEl)
-			.addButton((b) => b.setButtonText("Delete").setWarning().onClick(() => this.settle(true)))
+			.addButton((b) => b.setButtonText("Delete").setDestructive().onClick(() => this.settle(true)))
 			.addButton((b) => b.setButtonText("Cancel (keep everything)").setCta().onClick(() => this.settle(false)));
 	}
 }
@@ -198,7 +198,7 @@ export class ConfirmModal extends PromiseModal<boolean> {
 		this.contentEl.createEl("h3", { text: this.title });
 		this.contentEl.createEl("p", { text: this.body });
 		new Setting(this.contentEl)
-			.addButton((b) => b.setButtonText(this.cta).setWarning().onClick(() => this.settle(true)))
+			.addButton((b) => b.setButtonText(this.cta).setDestructive().onClick(() => this.settle(true)))
 			.addButton((b) => b.setButtonText("Cancel").onClick(() => this.settle(false)));
 	}
 }

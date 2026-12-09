@@ -135,7 +135,8 @@ export interface ClientOptions {
 	/** Retries for 429 / 5xx / network failures. */
 	maxRetries?: number;
 	/** Injected for tests. */
-	sleep?: (ms: number) => Promise<void>;
+	/** Waits between retries. Supplied by the host (Obsidian: window timers; tests: Node timers). */
+	sleep: (ms: number) => Promise<void>;
 	/** Upper bound for a single back-off wait. */
 	maxBackoffMs?: number;
 }
@@ -183,7 +184,7 @@ export class BookStackClient {
 		this.transport = opts.transport;
 		this.log = opts.logger ?? silentLogger;
 		this.maxRetries = opts.maxRetries ?? 4;
-		this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+		this.sleep = opts.sleep;
 		this.maxBackoffMs = opts.maxBackoffMs ?? 60000;
 	}
 
@@ -260,8 +261,8 @@ export class BookStackClient {
 			let message = `HTTP ${status}`;
 			let details: unknown;
 			try {
-				const parsed = JSON.parse(res.text);
-				if (parsed?.error?.message) message = parsed.error.message;
+				const parsed = JSON.parse(res.text) as { error?: { message?: unknown; validation?: unknown } } | null;
+				if (typeof parsed?.error?.message === "string" && parsed.error.message) message = parsed.error.message;
 				details = parsed?.error?.validation;
 			} catch {
 				/* not JSON */

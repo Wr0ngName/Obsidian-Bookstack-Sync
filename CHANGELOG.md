@@ -1,18 +1,17 @@
 # Changelog
 
-## 2.0.1
+## 1.0.0
 
-Preparing the listing in Obsidian's community plugins directory.
+First public release, listed in Obsidian's community plugins directory. Requires Obsidian 1.13 or later.
 
-- The plugin is now called **BookStack Sync** (Obsidian does not allow "Obsidian" in plugin names). Settings and sync state are unchanged.
-- The developer console only shows errors by default (log level setting, default "Errors"); existing installs keep their setting.
-- Dialog styling moved to a `styles.css` file shipped with the plugin, using the theme's variables.
-- MIT license; README states what the plugin accesses over the network.
-- Stable releases are also published on GitHub, where Obsidian installs community plugins from.
+Complete rework of the original plugin's sync engine. Installs of the original version (and of the 2.0.x test builds published on the project's GitLab) are migrated automatically (backup kept).
 
-## 2.0.0
-
-Complete rework of the sync engine. Existing installs are migrated automatically (backup kept).
+### For the community directory
+- Named **BookStack Sync**; MIT license; README states what the plugin accesses over the network.
+- Settings use Obsidian's declarative settings API: every setting appears in Obsidian's settings search.
+- Notes deleted by the sync follow Obsidian's *Deleted files* setting (system trash by default).
+- The developer console only shows errors by default (log level setting); dialog styling lives in `styles.css` using the theme's variables.
+- Code checked with Obsidian's own review rules (eslint-plugin-obsidianmd) in CI.
 
 ### Fixed
 - Syncing could freeze until Obsidian was restarted after renaming/moving a file outside the synced folders (e.g. an image at the vault root), renaming any synced folder, or any API error during a rename/delete.

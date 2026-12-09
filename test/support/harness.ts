@@ -3,7 +3,7 @@ import { tmpdir } from "os";
 import * as nodePath from "path";
 import { BookStackClient } from "../../src/core/bookstack-api";
 import { Conflict, Direction, PlannedDeletion, Resolution, runSync, SyncReport } from "../../src/core/engine";
-import { createFetchTransport } from "../../src/core/http";
+import { createFetchTransport } from "./fetch-transport";
 import { RootedVault } from "../../src/core/rooted-vault";
 import { loadState, StateStore } from "../../src/core/state";
 import { FsVault } from "./fs-vault";
@@ -22,6 +22,7 @@ export function makeClient(tokenId = TOKEN_ID, tokenSecret = TOKEN_SECRET): Book
 		tokenId,
 		tokenSecret,
 		transport: createFetchTransport(),
+		sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 	});
 }
 

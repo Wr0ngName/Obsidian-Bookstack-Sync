@@ -11,10 +11,6 @@ export interface Timers {
 	clearTimeout(handle: unknown): void;
 }
 
-const realTimers: Timers = {
-	setTimeout: (fn, ms) => setTimeout(fn, ms),
-	clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
-};
 
 export class SyncScheduler {
 	private running: Promise<void> | null = null;
@@ -25,7 +21,8 @@ export class SyncScheduler {
 	constructor(
 		private readonly task: () => Promise<void>,
 		private readonly onError: (e: unknown) => void,
-		private readonly timers: Timers = realTimers,
+		/** supplied by the host: Obsidian passes window timers, tests their own */
+		private readonly timers: Timers,
 	) {}
 
 	get busy(): boolean {
@@ -39,7 +36,7 @@ export class SyncScheduler {
 		if (this.running) {
 			this.rerun = true;
 			// wait for the current run and the follow-up it will trigger
-			while (this.running) await this.running;
+			while (this.running !== null) await this.running;
 			return;
 		}
 		this.running = this.loop();

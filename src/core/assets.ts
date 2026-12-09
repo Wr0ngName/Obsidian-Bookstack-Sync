@@ -66,7 +66,7 @@ export function findRemoteAssetRefs(markdown: string): RemoteAssetRef[] {
 	const re = PATTERNS[1];
 	re.lastIndex = 0;
 	for (const m of masked.matchAll(re)) {
-		let url = markdown.slice(m.index!, m.index! + m[0].length).match(/\]\(\s*<?([^)\s>]+)/)?.[1] ?? "";
+		let url = markdown.slice(m.index, m.index + m[0].length).match(/\]\(\s*<?([^)\s>]+)/)?.[1] ?? "";
 		url = url.trim();
 		if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
 		const isImage = m[0].startsWith("!");
@@ -124,7 +124,7 @@ export function findAssetRefs(body: string): AssetRef[] {
 	for (const re of PATTERNS) {
 		re.lastIndex = 0;
 		for (const m of masked.matchAll(re)) {
-			const token = body.slice(m.index!, m.index! + m[0].length);
+			const token = body.slice(m.index, m.index + m[0].length);
 			let linkpath: string;
 			let label: string;
 			if (m[0].includes("[[")) {
@@ -150,7 +150,7 @@ export function findAssetRefs(body: string): AssetRef[] {
 				label = m[1] || (linkpath.split("/").pop() ?? linkpath);
 			}
 			if (!linkpath || !isAssetTarget(linkpath)) continue;
-			found.push({ index: m.index!, ref: { token, linkpath, label } });
+			found.push({ index: m.index, ref: { token, linkpath, label } });
 		}
 	}
 	return found.sort((a, b) => a.index - b.index).map((f) => f.ref);
@@ -174,9 +174,9 @@ export function toRemoteMarkdown(body: string, replacements: Map<string, string>
 	const hits: { start: number; end: number; text: string }[] = [];
 	for (const re of PATTERNS) {
 		for (const m of masked.matchAll(re)) {
-			const token = body.slice(m.index!, m.index! + m[0].length);
+			const token = body.slice(m.index, m.index + m[0].length);
 			const rep = replacements.get(token);
-			if (rep !== undefined) hits.push({ start: m.index!, end: m.index! + m[0].length, text: rep });
+			if (rep !== undefined) hits.push({ start: m.index, end: m.index + m[0].length, text: rep });
 		}
 	}
 	hits.sort((a, b) => a.start - b.start);
