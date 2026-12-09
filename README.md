@@ -3,7 +3,7 @@
 Obsidian plugin that keeps notes in your vault in sync with a [BookStack](https://www.bookstackapp.com/) instance — one way or both ways.
 
 > **Development happens on GitLab:** <https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync> (issues, merge requests, release candidates).
-> The GitHub repository is a read-only mirror that publishes the stable releases Obsidian's community plugin directory installs.
+> The GitHub repository only receives the stable releases (`main` at the released version, the version tag and the release files), which is what Obsidian's community plugin directory installs.
 
 ## How the vault maps to BookStack
 
@@ -154,10 +154,12 @@ git tag -a 2.1.0 -m "BookStack Sync 2.1.0" origin/main && git push origin 2.1.0
 
 Each tag pipeline runs the tests, builds, uploads `main.js`, `manifest.json`, `styles.css` and the zip
 to the package registry and creates the GitLab release. A stable tag is also published as a GitHub
-release (`release:github`), which is what Obsidian's community directory installs from: the tag reaches
-GitHub through GitLab's push mirror, then the job attaches the files. It needs the CI/CD variables
-`GITHUB_REPO` (`owner/name`) and `GITHUB_TOKEN` (masked, fine-grained token with *Contents: read and
-write* on that repository); without them it is skipped. A release candidate ships its version only in
+release (`release:github`), which is what Obsidian's community directory installs from: the job
+fast-forwards GitHub's `main` to the released commit (never forced), pushes the stable tag, then
+creates the release with the files. RC tags and branches never go to GitHub. It needs the CI/CD
+variables `GITHUB_REPO` (`owner/name`) and `GITHUB_TOKEN` (protected + masked, fine-grained token
+with *Contents: read and write* on that repository; version tags `*.*.*` are protected tags so the
+job sees them); without them it is skipped. A release candidate ships its version only in
 the packaged `manifest.json`; the repository manifest changes on stable releases only.
 Cleanup (same policy as philibert): an RC deletes every older RC; a stable release deletes all
 RCs and keeps the last 3 stable releases and packages.

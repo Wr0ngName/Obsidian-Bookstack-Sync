@@ -3,9 +3,9 @@
  * downloads plugins from: the release tag equals manifest.json's version, and main.js,
  * manifest.json and styles.css are attached as individual files.
  *
- * Runs in CI after `release` (uses its dist/). The tag reaches GitHub through GitLab's push
- * mirror: this waits for it and checks it points at this very commit. Idempotent: re-running
- * replaces the assets of an existing release.
+ * Runs in CI after `release` (uses its dist/), once the job has pushed main and the tag to
+ * GitHub; checks the tag there points at this very commit. Idempotent: re-running replaces the
+ * assets of an existing release.
  *
  *   GITHUB_REPO   owner/name
  *   GITHUB_TOKEN  fine-grained token, "Contents: read and write" on that repository
@@ -19,7 +19,7 @@ const STABLE = /^\d+\.\d+\.\d+$/;
 const ASSETS = ["main.js", "manifest.json", "styles.css"];
 
 const { GITHUB_REPO: repo, GITHUB_TOKEN: token, CI_COMMIT_TAG: tag, CI_COMMIT_SHA: sha } = process.env;
-const WAIT_MS = Number(process.env.GITHUB_TAG_WAIT_SECONDS ?? 900) * 1000;
+const WAIT_MS = Number(process.env.GITHUB_TAG_WAIT_SECONDS ?? 60) * 1000;
 
 async function gh(method, url, body, headers = {}) {
 	const res = await fetch(url.startsWith("http") ? url : `${API}${url}`, {
@@ -57,15 +57,15 @@ async function main() {
 	const manifest = JSON.parse(readFileSync("dist/manifest.json", "utf8"));
 	if (manifest.version !== tag) throw new Error(`dist/manifest.json is ${manifest.version}, tag is ${tag}`);
 
-	// wait for the push mirror to bring the tag over
+	// just pushed by the job; GitHub's API can lag a few seconds behind a push
 	const deadline = Date.now() + WAIT_MS;
 	let commit = await tagCommit();
 	while (commit === null && Date.now() < deadline) {
-		console.log(`waiting for tag ${tag} on github.com/${repo} (push mirror)…`);
-		await new Promise((r) => setTimeout(r, 20000));
+		console.log(`waiting for tag ${tag} on github.com/${repo}…`);
+		await new Promise((r) => setTimeout(r, 5000));
 		commit = await tagCommit();
 	}
-	if (commit === null) throw new Error(`tag ${tag} never appeared on github.com/${repo}: check the GitLab push mirror`);
+	if (commit === null) throw new Error(`tag ${tag} not found on github.com/${repo} after the push`);
 	if (sha && commit !== sha) throw new Error(`tag ${tag} on GitHub points to ${commit}, not ${sha}: refusing to publish`);
 
 	let release = await gh("GET", `/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`);
