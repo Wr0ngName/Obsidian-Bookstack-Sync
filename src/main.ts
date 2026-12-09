@@ -1,7 +1,8 @@
 import { Menu, normalizePath, Notice, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import { ApiRole, BookStackClient, BookStackError, validateBaseUrl } from "./core/bookstack-api";
 import { PermissionsForm } from "./core/permissions";
-import { Resolution, runSync, SyncReport } from "./core/engine";
+import { Conflict, PlannedDeletion, Resolution, runSync, SyncReport } from "./core/engine";
+import { hashText } from "./core/content";
 import { ConsoleLogger } from "./core/logger";
 import { SyncScheduler } from "./core/scheduler";
 import { loadState, StateStore } from "./core/state";
@@ -29,6 +30,16 @@ export default class BookStackSyncPlugin extends Plugin {
 	private lastErrorShown = "";
 	/** problems already notified by a background sync (to notify only new ones) */
 	private lastProblemSig = "";
+
+	// Decisions asked for after an AUTOMATIC sync (the dialog opens once that sync is over, so
+	// syncing goes on meanwhile). An answer is applied by the follow-up sync only if it is still
+	// about exactly what was shown; "Cancel"/"Skip" is not asked again until it changes (or "Sync now").
+	private approvedDeletionSig: string | null = null;
+	private dismissedDeletionSig: string | null = null;
+	private deletionDialogOpen = false;
+	private conflictAnswers = new Map<string, Resolution>();
+	private dismissedConflicts = new Set<string>();
+	private conflictDialogOpen = false;
 	private noteStatusEl!: HTMLElement;
 	private saveChain: Promise<void> = Promise.resolve();
 	private stateSaveTimer: number | null = null;
@@ -365,9 +376,11 @@ export default class BookStackSyncPlugin extends Plugin {
 
 		const direction = s.syncDirection as Exclude<typeof s.syncDirection, "none">;
 		this.setStatus("syncing");
-		let deferredConflicts = 0;
-		let deferredDeletions = 0;
 		let applyAll: Resolution | null = null;
+		let heldDeletion: { plan: PlannedDeletion[]; total: number; sig: string } | null = null;
+		let sawDeletionPlan = false;
+		const heldConflicts: Conflict[] = [];
+		const seenConflicts = new Set<string>();
 
 		const report = await runSync({
 			api: this.makeClient(),
@@ -386,21 +399,37 @@ export default class BookStackSyncPlugin extends Plugin {
 			persist: () => this.saveStateNow(),
 			resolveConflict: async (c) => {
 				if (s.conflictPolicy !== "ask") return s.conflictPolicy;
+				const key = conflictKey(c);
+				seenConflicts.add(key);
+				const answered = this.conflictAnswers.get(key);
+				if (answered) {
+					this.conflictAnswers.delete(key);
+					return answered;
+				}
 				if (!interactive) {
-					deferredConflicts++;
+					// asked right after this sync (unless already skipped as it is now)
+					if (!this.dismissedConflicts.has(key)) heldConflicts.push(c);
 					return "skip";
 				}
 				if (applyAll) return applyAll;
 				const ans = await new ConflictModal(this.app, c, 1).openAndWait();
 				if (ans.applyToAll) applyAll = ans.resolution;
+				if (ans.resolution === "skip") this.dismissedConflicts.add(key);
 				return ans.resolution;
 			},
 			confirmDeletions: async (plan, total) => {
+				sawDeletionPlan = true;
+				const sig = deletionSig(plan, total);
+				const approved = this.approvedDeletionSig === sig;
+				this.approvedDeletionSig = null;
+				if (approved) return true; // confirmed in the dialog, and still exactly that list
 				if (!interactive) {
-					deferredDeletions = total;
+					if (sig !== this.dismissedDeletionSig) heldDeletion = { plan, total, sig };
 					return false;
 				}
-				return new ConfirmDeletionModal(this.app, plan, total).openAndWait();
+				const ok = await new ConfirmDeletionModal(this.app, plan, total, this.deletionReason(plan)).openAndWait();
+				this.dismissedDeletionSig = ok ? null : sig;
+				return ok;
 			},
 			onTargetRenamed: (from, to) => {
 				this.settings.syncTargets = this.settings.syncTargets.map((t) => (t === from ? to : t));
@@ -409,6 +438,9 @@ export default class BookStackSyncPlugin extends Plugin {
 		});
 		this.lastReport = report;
 		this.lastErrorShown = "";
+		// a dismissed decision that no longer comes up is forgotten (asked again if it returns)
+		if (!sawDeletionPlan) this.dismissedDeletionSig = null;
+		for (const k of Array.from(this.dismissedConflicts)) if (!seenConflicts.has(k)) this.dismissedConflicts.delete(k);
 		// a complete run with nothing left to confirm ends the "sync folder changed" caution
 		if (s.confirmNextDeletions && report.skippedDeletions === 0 && report.errors.length === 0) {
 			this.settings.confirmNextDeletions = false;
@@ -425,7 +457,8 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (report.downloaded) parts.push(`${report.downloaded} file(s) downloaded`);
 		if (report.deletedLocal + report.deletedRemote) parts.push(`${report.deletedLocal + report.deletedRemote} deleted`);
 		const problems: string[] = [];
-		if (report.conflicts) problems.push(`${report.conflicts} conflict(s) skipped`);
+		if (report.conflicts) problems.push(`${report.conflicts} conflict(s) waiting for your decision`);
+		if (report.skippedDeletions) problems.push(`${report.skippedDeletions} deletion(s) waiting for your confirmation`);
 		if (report.refused.length) problems.push(`${report.refused.length} refused by BookStack`);
 		if (report.notSynced.length) problems.push(`${report.notSynced.length} can't be synced where they are`);
 		if (report.errors.length) problems.push(`${report.errors.length} error(s)`);
@@ -435,34 +468,72 @@ export default class BookStackSyncPlugin extends Plugin {
 			report.refused.map((r) => [r.path, r.op]),
 			report.notSynced.map((n) => n.path),
 			report.conflicts,
-			deferredConflicts,
-			deferredDeletions,
+			report.skippedDeletions,
 		]);
-		const changedProblems = problemSig !== this.lastProblemSig;
-		const newProblems = problems.length > 0 && changedProblems;
+		const newProblems = problems.length > 0 && problemSig !== this.lastProblemSig;
 		this.lastProblemSig = problemSig;
 
-		// (background syncs: the same pending decisions are announced once, not every few minutes)
-		if (deferredConflicts > 0 && (interactive || changedProblems)) {
-			new Notice(`BookStack Sync: ${deferredConflicts} conflict(s) need your decision — run "Sync now".`, 10000);
-		}
-		if (deferredDeletions > 0 && (interactive || changedProblems)) {
-			const why = s.confirmNextDeletions
-				? "need your confirmation because the sync folder was changed"
-				: "exceed the safety threshold";
-			new Notice(
-				`BookStack Sync: ${deferredDeletions} deletion(s) ${why} and were NOT applied — run "Sync now" to review them.`,
-				15000,
-			);
-		}
 		if (interactive || parts.length > 0 || newProblems) {
 			const all = [...parts, ...problems];
 			const msg = all.length ? all.join(", ") : "everything up to date";
 			new Notice(`BookStack Sync: ${msg}${problems.length ? ' — "Show last sync report" for details' : ""}`, problems.length ? 10000 : 4000);
 		}
-		const problemCount = report.errors.length + report.refused.length + report.notSynced.length + report.conflicts;
+		const problemCount =
+			report.errors.length + report.refused.length + report.notSynced.length + report.conflicts + report.skippedDeletions;
 		this.setStatus(problemCount ? "warn" : "ok", [...parts, ...problems].join(", "), problemCount);
 		this.updateNoteStatus();
+
+		// automatic sync: ask now (this sync is over, so syncing is not blocked while the dialog is open)
+		if (heldDeletion && !this.deletionDialogOpen) void this.askHeldDeletion(heldDeletion);
+		if (heldConflicts.length > 0 && !this.conflictDialogOpen) void this.askHeldConflicts(heldConflicts);
+	}
+
+	private deletionReason(plan: PlannedDeletion[]): string {
+		if (this.settings.confirmNextDeletions) return "The sync folder was changed, so every deletion is confirmed once.";
+		if (plan.some((p) => p.type === "bookshelf")) return "A whole shelf would be deleted.";
+		return `This is more than your safety threshold (${this.settings.deletionGuard} items).`;
+	}
+
+	private async askHeldDeletion(d: { plan: PlannedDeletion[]; total: number; sig: string }): Promise<void> {
+		this.deletionDialogOpen = true;
+		try {
+			const ok = await new ConfirmDeletionModal(this.app, d.plan, d.total, this.deletionReason(d.plan)).openAndWait();
+			if (!ok) {
+				this.dismissedDeletionSig = d.sig;
+				return;
+			}
+			this.approvedDeletionSig = d.sig;
+			this.dismissedDeletionSig = null;
+		} finally {
+			this.deletionDialogOpen = false;
+		}
+		await this.scheduler.runNow(); // applies it (only if the list is still the same)
+	}
+
+	private async askHeldConflicts(list: Conflict[]): Promise<void> {
+		this.conflictDialogOpen = true;
+		let decided = false;
+		try {
+			let applyAll: Resolution | null = null;
+			for (let i = 0; i < list.length; i++) {
+				const c = list[i];
+				let res: Resolution = applyAll ?? "skip";
+				if (!applyAll) {
+					const ans = await new ConflictModal(this.app, c, list.length - i - 1).openAndWait();
+					res = ans.resolution;
+					if (ans.applyToAll) applyAll = ans.resolution;
+				}
+				const key = conflictKey(c);
+				if (res === "skip") this.dismissedConflicts.add(key);
+				else {
+					this.conflictAnswers.set(key, res);
+					decided = true;
+				}
+			}
+		} finally {
+			this.conflictDialogOpen = false;
+		}
+		if (decided) await this.scheduler.runNow(); // applies the answers (only to unchanged conflicts)
 	}
 
 	private handleError(e: unknown): void {
@@ -611,4 +682,14 @@ export default class BookStackSyncPlugin extends Plugin {
 		await this.saveStateNow();
 		new Notice("BookStack Sync: sync state reset. The next sync re-pairs items by path.");
 	}
+}
+
+/** Identifies a deletion list: an approval applies to exactly what was shown. */
+function deletionSig(plan: PlannedDeletion[], total: number): string {
+	return JSON.stringify([total, plan.map((p) => [p.side, p.type, p.path, p.count]).sort()]);
+}
+
+/** Identifies a conflict by both contents: if either side changes, it is a new question. */
+function conflictKey(c: Conflict): string {
+	return `${c.path}\u0000${hashText(c.localText)}\u0000${hashText(c.remoteText)}`;
 }

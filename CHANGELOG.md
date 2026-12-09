@@ -37,6 +37,7 @@ Complete rework of the sync engine. Existing installs are migrated automatically
 - Folders without notes (attachment folders) are never turned into books/chapters; “Ignored files and folders” setting (default `*.excalidraw.md`).
 - Three-way change detection, rename/move propagation both ways (including moves made outside Obsidian).
 - Conflict dialog with both versions side by side, “apply to all”, and a conflict policy setting.
+- Automatic syncs open the conflict and deletion-confirmation dialogs right away (no need to run “Sync now”); everything else keeps syncing meanwhile. An answer applies only to exactly what was shown; *Skip*/*Cancel* is not asked again until it changes. Waiting decisions stay counted in the status bar.
 - Deletion safety threshold with confirmation; deletions never discard unsynced edits.
 - Status bar indicator, “Show last sync report”, “Test connection”, “Reset sync state”.
 - Automatic retry with back-off for rate limits (HTTP 429) and transient server/network errors.

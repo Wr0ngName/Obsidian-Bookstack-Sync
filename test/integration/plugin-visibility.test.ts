@@ -132,21 +132,6 @@ describe("what the user sees", () => {
 		expect(notices.filter((n) => /will not be synced/.test(n))).toEqual([]);
 	});
 
-	it("a conflict found by background syncs is announced once, not every few minutes", async () => {
-		await start("editor", { conflictPolicy: "ask" });
-		const intro = "BookStack/Shelf/Book A/Intro.md";
-		await app.vault.modify(app.vault.getAbstractFileByPath(intro) as TFile, "local");
-		const p = (await admin.listPages()).find((x) => x.name === "Intro")!;
-		await admin.updatePage(p.id, { markdown: "remote" });
-		notices.length = 0;
-		await background();
-		expect(notices.filter((n) => /need your decision/.test(n))).toHaveLength(1);
-		notices.length = 0;
-		await background();
-		await background();
-		expect(notices).toEqual([]);
-	});
-
 	it("a read-only user editing a note: refusal visible on the note, edit kept, retried on Sync now only", async () => {
 		await start("viewer");
 		const intro = "BookStack/Shelf/Book A/Intro.md";

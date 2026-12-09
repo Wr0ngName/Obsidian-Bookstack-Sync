@@ -108,7 +108,7 @@ describe("plugin end-to-end", () => {
 		});
 	});
 
-	it("background syncs never open dialogs; manual syncs ask", async () => {
+	it("a conflict found by an automatic sync opens its dialog right away; the answer is applied", async () => {
 		const { p2 } = await seedRemote(api, "Shelf");
 		await start(settings({ syncMode: "live", debounceSec: 3600, pullIntervalSec: 3600 }));
 		await within(plugin.syncNow());
@@ -117,17 +117,13 @@ describe("plugin end-to-end", () => {
 		await app.vault.modify(f, "local side");
 		openedModals.length = 0;
 
-		// background run (what the interval/debounce triggers)
+		// automatic run (what the interval/debounce triggers): it completes, then the dialog opens
 		await within((plugin as unknown as { scheduler: { runNow(): Promise<void> } }).scheduler.runNow());
-		expect(openedModals).toHaveLength(0);
-		expect(notices.some((n) => /conflict\(s\) need your decision/.test(n))).toBe(true);
-
-		// manual run asks; answer "keep BookStack"
-		const run = plugin.syncNow();
 		await until(() => openedModals.length > 0);
+		expect(openedModals[0].constructor.name).toBe("ConflictModal");
+		expect(notices.some((n) => /run "Sync now"/.test(n))).toBe(false);
 		(openedModals[0] as { settle(v: unknown): void }).settle({ resolution: "remote", applyToAll: false });
-		await within(run);
-		expect(app.vault.text("Shelf/Book A/Chapter 1/Details.md")).toBe("remote side\n");
+		await until(() => app.vault.text("Shelf/Book A/Chapter 1/Details.md") === "remote side\n");
 	});
 
 	it("closing the conflict dialog with Esc skips instead of hanging", async () => {

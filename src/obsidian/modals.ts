@@ -145,6 +145,7 @@ export class ConfirmDeletionModal extends PromiseModal<boolean> {
 		app: App,
 		private readonly plan: PlannedDeletion[],
 		private readonly total: number,
+		private readonly why = "",
 	) {
 		super(app, false);
 	}
@@ -153,7 +154,7 @@ export class ConfirmDeletionModal extends PromiseModal<boolean> {
 		const { contentEl } = this;
 		contentEl.createEl("h3", { text: `Confirm deletion of ${this.total} item(s)` });
 		contentEl.createEl("p", {
-			text: "This sync would delete more items than your safety threshold. Deleted BookStack items go to its recycle bin; deleted notes go to the vault's .trash folder.",
+			text: `${this.why ? this.why + " " : ""}Nothing below is deleted unless you confirm; everything else keeps syncing. Deleted BookStack items go to its recycle bin; deleted notes go to the vault's .trash folder.`,
 		});
 		const list = contentEl.createEl("ul");
 		const shown = this.plan.slice(0, 30);
