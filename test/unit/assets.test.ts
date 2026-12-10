@@ -83,6 +83,38 @@ describe("findRemoteAssetRefs", () => {
 		]);
 	});
 
+	it("finds an image inside a link (BookStack's editor: resized copy, linked to the full image)", () => {
+		const md =
+			"[![ESP8266-pinout.webp](https://docs.example/uploads/images/gallery/2024-09/scaled-1680-/R8Bx-esp.webp)](https://docs.example/uploads/images/gallery/2024-09/R8Bx-esp.webp)\n" +
+			"[![thumb](http://bs.local/uploads/images/gallery/2024-09/thumbs-150-150/t.png)](https://example.com/page)";
+		expect(findRemoteAssetRefs(md)).toEqual([
+			{
+				kind: "image",
+				url: "https://docs.example/uploads/images/gallery/2024-09/scaled-1680-/R8Bx-esp.webp",
+				imagePath: "/uploads/images/gallery/2024-09/R8Bx-esp.webp", // the image itself, not the resized copy
+				inLink: true,
+			},
+			{ kind: "image", url: "http://bs.local/uploads/images/gallery/2024-09/thumbs-150-150/t.png", imagePath: "/uploads/images/gallery/2024-09/t.png", inLink: true },
+		]);
+	});
+
+	it("an image inside a link stays inside its link both ways", () => {
+		const url = "https://bs.test/uploads/images/gallery/2024-09/scaled-1680-/esp.webp";
+		const full = "https://bs.test/uploads/images/gallery/2024-09/esp.webp";
+		const local = `[![esp.webp](Shelf/Book%20A/_attachments/esp.webp)](${full})`;
+		const remote = `[![esp.webp](${url})](${full})`;
+		const rec = { path: "Shelf/Book A/_attachments/esp.webp", kind: "image" as const, id: 3, url, token: "![esp.webp](Shelf/Book%20A/_attachments/esp.webp)", hash: "h" };
+		expect(toLocalMarkdown(remote, [rec])).toBe(local);
+		expect(findAssetRefs(local).map((r) => [r.token, r.linkpath, r.label])).toEqual([
+			["![esp.webp](Shelf/Book%20A/_attachments/esp.webp)", "Shelf/Book A/_attachments/esp.webp", "esp.webp"],
+		]);
+		expect(toRemoteMarkdown(local, new Map([[rec.token, remoteToken("image", "esp.webp", url)]]))).toBe(remote);
+		// a local image the user linked somewhere: the image is the asset, the link stays
+		expect(findAssetRefs("[![](pics/a.png)](https://example.com)").map((r) => r.token)).toEqual(["![](pics/a.png)"]);
+		// a link label that merely starts with "!" is still a link
+		expect(findAssetRefs("[!important](spec.pdf)").map((r) => r.token)).toEqual(["[!important](spec.pdf)"]);
+	});
+
 	it("ignores markers when converting back", () => {
 		const url = "http://bs.local/uploads/images/gallery/x.png";
 		expect(toLocalMarkdown(`![a](${url})`, [{ path: "", kind: "image", id: 0, url, token: "", hash: "skipped" }])).toBe(`![a](${url})`);

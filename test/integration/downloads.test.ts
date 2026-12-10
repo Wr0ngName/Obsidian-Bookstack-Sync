@@ -81,6 +81,30 @@ describe("downloading BookStack images and attachments", () => {
 		expect(await gallery(page.id)).toHaveLength(1);
 	});
 
+	it("downloads an image BookStack's editor inserted: a resized copy linked to the full image", async () => {
+		const page = await ctx.api.createPage({ book_id: bookId }, "Pinout", "placeholder", []);
+		const img = await ctx.api.uploadImage(page.id, "wiring diagram.png", new Uint8Array(PNG1));
+		// what the editor writes: the display copy (scaled-1680-/), clickable to the full image
+		const scaled = img.url.replace(/\/([^/]+)$/, "/scaled-1680-/$1");
+		const markdown = `Intro\n\n[![wiring diagram.png](${scaled})](${img.url})`;
+		await ctx.api.updatePage(page.id, { markdown });
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(r.downloaded).toBe(1);
+		// still clickable to the full image; shown from the vault (a markdown image: Obsidian
+		// does not display a ![[embed]] inside a link)
+		expect(await ctx.vault.read("Shelf/Book/Pinout.md")).toBe(`Intro\n\n[![wiring diagram.png](_attachments/wiring%20diagram.png)](${img.url})\n`);
+		expect(Buffer.from(await ctx.vault.readBinary("_attachments/wiring diagram.png")).equals(PNG1)).toBe(true);
+		expect(changes(await ctx.sync())).toBe(0);
+
+		// editing the note sends back exactly the editor's markup (same image, no re-upload)
+		await ctx.vault.put("Shelf/Book/Pinout.md", (await ctx.vault.read("Shelf/Book/Pinout.md")).replace("Intro", "Intro, edited"));
+		expect((await ctx.sync()).pushed).toBe(1);
+		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(markdown.replace("Intro", "Intro, edited"));
+		expect(await gallery(page.id)).toHaveLength(1);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
 	it("downloads an image shared by two pages only once", async () => {
 		const a = await remotePage("A");
 		const b = await ctx.api.createPage({ book_id: bookId }, "B", `Reuse: ![x](${a.img.url})`, []);

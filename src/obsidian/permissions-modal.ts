@@ -135,6 +135,7 @@ export class PermissionsModal extends Modal {
 			cls: "setting-item-description",
 		});
 		new Setting(contentEl)
+			.setClass("bsync-buttons")
 			.addButton((b) =>
 				b
 					.setButtonText("Save")

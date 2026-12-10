@@ -56,7 +56,7 @@ export class FirstRunModal extends PromiseModal<SyncDirection | null> {
 			["push", "Push only (Obsidian → BookStack)"],
 			["none", "Disabled for now"],
 		];
-		const s = new Setting(contentEl);
+		const s = new Setting(contentEl).setClass("bsync-buttons");
 		for (const [value, label] of choices) {
 			s.addButton((b) => {
 				b.setButtonText(label).onClick(() => this.settle(value));
@@ -112,6 +112,7 @@ export class ConflictModal extends PromiseModal<ConflictAnswer> {
 				.addToggle((t) => t.setValue(false).onChange((v) => (this.applyToAll = v)));
 		}
 		new Setting(contentEl)
+			.setClass("bsync-buttons")
 			.addButton((b) =>
 				b
 					.setButtonText("Keep Obsidian version")
@@ -157,6 +158,7 @@ export class ConfirmDeletionModal extends PromiseModal<boolean> {
 		}
 		if (this.plan.length > shown.length) list.createEl("li", { text: `… and ${this.plan.length - shown.length} more` });
 		new Setting(contentEl)
+			.setClass("bsync-buttons")
 			.addButton((b) => b.setButtonText("Delete").setDestructive().onClick(() => this.settle(true)))
 			.addButton((b) => b.setButtonText("Cancel (keep everything)").setCta().onClick(() => this.settle(false)));
 	}
@@ -198,6 +200,7 @@ export class ConfirmModal extends PromiseModal<boolean> {
 		this.contentEl.createEl("h3", { text: this.title });
 		this.contentEl.createEl("p", { text: this.body });
 		new Setting(this.contentEl)
+			.setClass("bsync-buttons")
 			.addButton((b) => b.setButtonText(this.cta).setDestructive().onClick(() => this.settle(true)))
 			.addButton((b) => b.setButtonText("Cancel").onClick(() => this.settle(false)));
 	}

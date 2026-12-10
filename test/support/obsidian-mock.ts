@@ -12,6 +12,9 @@
 export const notices: string[] = [];
 export const openedModals: any[] = [];
 
+/** desktop unless a test switches it (mobile has no status bar) */
+export const Platform = { isMobile: false, isDesktop: true };
+
 export function normalizePath(p: string): string {
 	const n = p.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\/+|\/+$/g, "");
 	return n === "" ? "/" : n;

@@ -1,4 +1,5 @@
 import { $, browser, expect } from "@wdio/globals";
+import { clickWhenStill } from "../support/obsidian";
 
 /** Obsidian answers a trivial command within `ms` (a frozen renderer does not). */
 async function responsive(ms = 3000): Promise<boolean> {
@@ -11,7 +12,10 @@ async function responsive(ms = 3000): Promise<boolean> {
 let mainWindow = "";
 let settingsWindow = "";
 
-/** Obsidian 1.13+ opens Settings in its own window: open our tab and switch to that window. */
+/**
+ * Obsidian 1.13+ on desktop opens Settings in its own window: open our tab and switch to that
+ * window. On mobile the settings are in the app's window.
+ */
 async function openPluginSettings(): Promise<void> {
 	mainWindow ||= await browser.getWindowHandle();
 	const before = await browser.getWindowHandles();
@@ -20,8 +24,12 @@ async function openPluginSettings(): Promise<void> {
 		setting.open();
 		setting.openTabById("bookstack-sync");
 	});
-	await browser.waitUntil(async () => (await browser.getWindowHandles()).length > before.length, { timeout: 10000 });
-	settingsWindow = (await browser.getWindowHandles()).find((h) => !before.includes(h))!;
+	if (await browser.executeObsidian(({ obsidian }) => obsidian.Platform.isMobile)) {
+		settingsWindow = mainWindow;
+	} else {
+		await browser.waitUntil(async () => (await browser.getWindowHandles()).length > before.length, { timeout: 10000 });
+		settingsWindow = (await browser.getWindowHandles()).find((h) => !before.includes(h))!;
+	}
 	await browser.switchToWindow(settingsWindow);
 	await $("button=Test").waitForDisplayed({ timeout: 10000 });
 }
@@ -41,7 +49,7 @@ async function noticesInSettings(): Promise<string> {
 /** Click "Test", then check every half second for 3 s that Obsidian still answers. */
 async function clickTestAndStayResponsive(): Promise<void> {
 	await browser.switchToWindow(settingsWindow);
-	await $("button=Test").click();
+	await clickWhenStill($("button=Test"));
 	for (let i = 0; i < 6; i++) {
 		await browser.switchToWindow(mainWindow);
 		expect(await responsive()).toBe(true);
