@@ -148,6 +148,8 @@ End-to-end tests run the plugin in a **real, throw-away Obsidian** (downloaded b
 sh scripts/integration.sh e2e      # tests in test/e2e/specs (also run in CI)
 ```
 
+They drive Obsidian the way a user does (its own rename, move and delete, which update links; the dialogs, the status bar, the settings) and check what BookStack really ends up with. Every spec runs twice: in desktop Obsidian, then in Obsidian's mobile mode on a phone-sized screen.
+
 Layout:
 
 - `src/core/` — headless sync engine, BookStack API client, state store (no Obsidian dependency)
