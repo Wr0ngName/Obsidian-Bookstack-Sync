@@ -4,79 +4,176 @@ import {
 	encodeTag,
 	hashText,
 	inlineTags,
+	migrateLegacyFooter,
 	normalizeText,
+	noteTags,
 	parseNote,
+	rememberTags,
+	remoteContentHash,
 	renderNote,
 	sameContent,
+	tagText,
+	visibleHash,
 } from "../../src/core/content";
 import { basename, dirname, rebase, sanitizeName, stripMd, uniquePath } from "../../src/core/names";
 
+const tag = (name: string, value = "") => ({ name, value });
+
 describe("normalizeText", () => {
 	it("unifies line endings, strips BOM and trailing whitespace", () => {
-		expect(normalizeText("﻿a\r\nb\rc\n\n  \n")).toBe("a\nb\nc");
+		expect(normalizeText("\uFEFFa\r\nb\rc\n\n  \n")).toBe("a\nb\nc");
 	});
 });
 
-describe("tags", () => {
-	it("round-trips names and values with spaces", () => {
-		const t = { name: "status", value: "in progress" };
-		expect(encodeTag(t)).toBe("#status/in_progress");
-		expect(decodeTag("#status/in_progress")).toEqual(t);
-		expect(decodeTag("#solo")).toEqual({ name: "solo", value: "" });
-		expect(decodeTag("#a/b/c")).toEqual({ name: "a", value: "b/c" });
+describe("tag spelling", () => {
+	it("BookStack tags become valid Obsidian tags", () => {
+		expect(tagText(tag("status", "in progress"))).toBe("status/in_progress");
+		expect(tagText(tag("getting started"))).toBe("getting_started");
+		expect(tagText(tag("v1.2: draft!"))).toBe("v1_2__draft_");
+		expect(tagText(tag("a/b", "c/d"))).toBe("a_b/c/d"); // "/" separates name and value
+		expect(tagText(tag("Été", "naïve"))).toBe("Été/naïve");
+		expect(encodeTag(tag("x"))).toBe("#x");
+	});
+
+	it("tags typed in Obsidian go to BookStack as typed; legacy decoding only on request", () => {
+		expect(decodeTag("#snake_case")).toEqual(tag("snake_case"));
+		expect(decodeTag("#a/b/c")).toEqual(tag("a", "b/c"));
+		expect(decodeTag("#status/in_progress", true)).toEqual(tag("status", "in progress"));
 		expect(decodeTag("#")).toBeNull();
 	});
 
-	it("finds inline tags but not headings, numbers, code or anchors in words", () => {
+	it("remembered exact names win over the generic decoding, case-insensitively", () => {
+		const names = rememberTags([tag("getting started", "v1.2"), tag("Topic")]);
+		const note = parseNote("---\ntags:\n  - getting_started/v1_2\n  - topic\n  - snake_case\n---\nBody");
+		expect(noteTags(note, names)).toEqual([tag("getting started", "v1.2"), tag("Topic"), tag("snake_case")]);
+	});
+});
+
+describe("inline tags", () => {
+	it("finds inline tags but not headings, numbers, code, anchors in words or link targets", () => {
 		const body = [
 			"# Heading",
 			"text #idea and #multi/level, (#paren)",
 			"issue #123 and color#fff",
 			"`#inline_code`",
+			"see [setup](#bkmrk-setup) and [x](https://h/a#frag)",
 			"```",
 			"#in_fence",
 			"```",
 		].join("\n");
-		expect(inlineTags(body).map((t) => encodeTag(t))).toEqual(["#idea", "#multi/level", "#paren"]);
+		expect(inlineTags(body).map(encodeTag)).toEqual(["#idea", "#multi/level", "#paren"]);
+	});
+});
+
+describe("frontmatter (properties)", () => {
+	it("never goes to BookStack; its tags property does, in every YAML form", () => {
+		for (const fm of [
+			"tags:\n  - a\n  - b/c",
+			"tags:\n- a\n- b/c",
+			"tags: [a, b/c]",
+			'tags: ["a", "#b/c"]',
+			"tags: a, b/c",
+			"tags: a b/c",
+			"tag: [a, b/c]",
+			"tags:\n  - a # comment\n  - 'b/c'",
+		]) {
+			const n = parseNote(`---\naliases: [x]\n${fm}\ncssclasses: wide\n---\nBody text`);
+			expect(n.body, fm).toBe("Body text");
+			expect(n.propertyTags, fm).toEqual(["a", "b/c"]);
+			expect(n.tags, fm).toEqual([tag("a"), tag("b", "c")]);
+		}
 	});
 
-	it("parses the footer and merges inline + footer tags", () => {
+	it("empty, missing, unclosed and non-leading frontmatter", () => {
+		expect(parseNote("---\n---\nBody").body).toBe("Body");
+		expect(parseNote("---\ntags:\n---\nBody").tags).toEqual([]);
+		expect(parseNote("---\ntitle: x\nBody without closing").body).toBe("---\ntitle: x\nBody without closing");
+		expect(parseNote("Intro\n---\ntags: [a]\n---").tags).toEqual([]); // a thematic break, not properties
+		expect(parseNote("\uFEFF---\r\ntags: [a]\r\n---\r\nBody").body).toBe("Body");
+	});
+
+	it("pulling keeps the note's own properties untouched and only sets the tags property", () => {
+		const prefix = "---\naliases: [x]\ntags:\n  - old\ncssclasses: wide\n---\n\n";
+		expect(renderNote("New body", [tag("new one")], prefix)).toBe(
+			"---\naliases: [x]\ntags:\n  - new_one\ncssclasses: wide\n---\n\nNew body\n",
+		);
+		// same tags (any order/case/quoting): the frontmatter text is not rewritten at all
+		const typed = "---\ntags: [B, 'a']\n---\n";
+		expect(renderNote("Body", [tag("a"), tag("b")], typed)).toBe("---\ntags: [B, 'a']\n---\nBody\n");
+		// tags removed in BookStack: the property goes; properties that held only tags go entirely
+		expect(renderNote("Body", [], "---\ntags: [a]\n---\n")).toBe("Body\n");
+		expect(renderNote("Body", [], "---\nalias: x\ntags: [a]\n---\n")).toBe("---\nalias: x\n---\nBody\n");
+		// no properties yet: created only when there are tags
+		expect(renderNote("Body", [tag("t")])).toBe("---\ntags:\n  - t\n---\nBody\n");
+		expect(renderNote("Body", [])).toBe("Body\n");
+		expect(renderNote("", [])).toBe("");
+	});
+
+	it("tags already written inline are not repeated in the properties", () => {
+		expect(renderNote("Body #x", [tag("x"), tag("y", "1 2")])).toBe("---\ntags:\n  - y/1_2\n---\nBody #x\n");
+	});
+
+	it("tags that are not plain words are quoted in YAML", () => {
+		expect(renderNote("B", [tag("2024")])).toBe('---\ntags:\n  - "2024"\n---\nB\n');
+		expect(parseNote(renderNote("B", [tag("2024")])).propertyTags).toEqual(["2024"]);
+	});
+
+	it("parse → render round-trip is byte-identical", () => {
+		for (const text of [
+			"Hello\n\n- a\n- b\n",
+			"---\ntags:\n  - k/v\n---\nHello\n",
+			"---\naliases:\n  - A\ntags: [k]\n---\n\n\nHello #inline\n",
+		]) {
+			const n = parseNote(text);
+			const names = rememberTags(noteTags(n, undefined));
+			expect(renderNote(n.body, noteTags(n, names), n.prefix)).toBe(text);
+		}
+	});
+});
+
+describe("legacy Tags: line", () => {
+	it("is still read, then migrated into the tags property with nothing else changed", () => {
 		const n = parseNote("Body #x\n\nTags: #y #z/v_w\n");
 		expect(n.body).toBe("Body #x");
-		expect(n.footerTags).toEqual([
-			{ name: "y", value: "" },
-			{ name: "z", value: "v w" },
-		]);
-		expect(n.tags.map(encodeTag)).toEqual(["#x", "#y", "#z/v_w"]);
+		expect(n.legacyFooter).toBe(true);
+		expect(n.tagTokens).toEqual(["x", "y", "z/v_w"]);
+		expect(migrateLegacyFooter("Body #x\n\nTags: #y #z/v_w\n")).toBe("---\ntags:\n  - y\n  - z/v_w\n---\nBody #x\n");
+		expect(migrateLegacyFooter("---\nalias: a\n---\nBody\n\nTags: #y\n")).toBe("---\nalias: a\ntags:\n  - y\n---\nBody\n");
+		expect(migrateLegacyFooter("No tags line\n")).toBeNull();
+		// migration does not change what BookStack sees
+		expect(visibleHash(migrateLegacyFooter("Body\n\nTags: #y\n")!)).toBe(visibleHash("Body\n\nTags: #y\n"));
 	});
 
-	it("does not treat a non-final Tags: line as footer", () => {
+	it("a non-final Tags: line is text", () => {
 		expect(parseNote("Tags: #a\n\nmore text").body).toBe("Tags: #a\n\nmore text");
 	});
+});
 
-	it("renders remote content without duplicating inline tags", () => {
-		expect(renderNote("Body #x", [{ name: "x", value: "" }, { name: "y", value: "1 2" }])).toBe(
-			"Body #x\n\nTags: #y/1_2\n",
-		);
-		expect(renderNote("", [])).toBe("");
-		expect(renderNote("", [{ name: "t", value: "" }])).toBe("Tags: #t\n");
-	});
-
-	it("compares local and remote semantically", () => {
-		expect(sameContent("Body\r\n\r\nTags: #a\r\n", "Body", [{ name: "a", value: "" }])).toBe(true);
-		expect(sameContent("Body #a\n\nTags: #a", "Body #a", [{ name: "a", value: "" }])).toBe(true); // v1 footer
-		expect(sameContent("Body", "Body", [{ name: "a", value: "" }])).toBe(false);
+describe("comparisons", () => {
+	it("compares local and remote semantically, properties excluded", () => {
+		expect(sameContent("---\ntags: [a]\n---\nBody\r\n", "Body", [tag("a")])).toBe(true);
+		expect(sameContent("---\naliases: [z]\n---\nBody", "Body", [])).toBe(true);
+		expect(sameContent("Body #a", "Body #a", [tag("a")])).toBe(true);
+		expect(sameContent("Body", "Body", [tag("a")])).toBe(false);
 		expect(sameContent("Body", "Body changed", [])).toBe(false);
-		expect(sameContent("Body\n\nTags: #A", "Body", [{ name: "a", value: "" }])).toBe(true); // case-insensitive
+		expect(sameContent("---\ntags: [A]\n---\nBody", "Body", [tag("a")])).toBe(true); // case-insensitive
+		expect(sameContent("---\ntags: [getting_started]\n---\nB", "B", [tag("getting started")])).toBe(true);
+		expect(sameContent("Body\n\nTags: #a", "Body", [tag("a")])).toBe(true); // legacy line
+		// #inline_tag written in the text IS BookStack's "inline tag" (not a second tag)
+		expect(sameContent("Body #inline_tag\n\nTags: #inline_tag", "Body #inline_tag", [tag("inline tag")])).toBe(true);
 	});
 
-	it("parse → render round-trip is stable", () => {
-		const remoteBody = "Hello\n\n- a\n- b";
-		const tags = [{ name: "k", value: "v" }];
-		const local = renderNote(remoteBody, tags);
-		const parsed = parseNote(local);
-		expect(parsed.body).toBe(remoteBody);
-		expect(renderNote(parsed.body, parsed.tags)).toBe(local);
+	it("visible hash ignores every property except tags", () => {
+		const base = "---\naliases: [a]\ntags: [t]\n---\nBody";
+		expect(visibleHash(base)).toBe(visibleHash("---\naliases: [b]\ncssclasses: x\ntags: [T]\n---\nBody"));
+		expect(visibleHash(base)).not.toBe(visibleHash("---\ntags: [u]\n---\nBody"));
+		expect(visibleHash(base)).not.toBe(visibleHash("---\ntags: [t]\n---\nBody edited"));
+	});
+
+	it("page fingerprints are unchanged from earlier versions (existing installs stay in sync)", () => {
+		expect(remoteContentHash("Body\n\nmore", [tag("getting started", "v1"), tag("x")])).toBe("1b53a68585c293:22");
+		expect(remoteContentHash("", [])).toBe("1eae521ded7588:2");
+		expect(hashText("a\nb")).toBe("1de594bc8e1ca1:3");
 	});
 });
 

@@ -290,6 +290,14 @@ export class FileManager {
 	renameFile(f: TAbstractFile, newPath: string) {
 		return this.vault.rename(f, newPath);
 	}
+	/** default settings: wikilinks, shortest path; `useMarkdownLinks` switches like the user setting */
+	useMarkdownLinks = false;
+	metadataCache: MetadataCache | null = null;
+	generateMarkdownLink(file: TFile, source: string, subpath = "", alias = ""): string {
+		const text = this.metadataCache ? this.metadataCache.fileToLinktext(file, source, true) : file.path.replace(/\.md$/, "");
+		if (this.useMarkdownLinks) return `[${alias || file.basename}](${encodeURI(file.path)}${subpath ? `#${encodeURI(subpath.slice(1))}` : ""})`;
+		return `[[${text}${subpath}${alias ? `|${alias}` : ""}]]`;
+	}
 	/** Obsidian: follows the user's "Deleted files" setting; here it just records and deletes. */
 	trashed: string[] = [];
 	async trashFile(f: TAbstractFile): Promise<boolean> {
@@ -375,6 +383,9 @@ export class App {
 	metadataCache = new MetadataCache(this.vault);
 	workspace = new Workspace();
 	fileManager = new FileManager(this.vault);
+	constructor() {
+		this.fileManager.metadataCache = this.metadataCache;
+	}
 }
 
 // --------------------------------------------------------------- components

@@ -60,7 +60,7 @@ describe("sync folder", () => {
 		expect(r.errors).toEqual([]);
 		expect(r.warnings).toEqual([]);
 		expect(await ctx.vault.read("Notes/BookStack/Shelf/Book A/Intro.md")).toBe(
-			"# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n",
+			"---\ntags:\n  - topic/getting_started\n---\n# Hello\n\nSome **text**.\n",
 		);
 		expect(await snapshot(ctx, outside)).toEqual(before);
 		expect((await ctx.api.listPages()).map((p) => p.name).sort()).toEqual(["Details", "Intro"]);
@@ -84,7 +84,7 @@ describe("sync folder", () => {
 		expect(r.deletedRemote).toBe(1);
 		expect(r.deletedLocal + r.createdLocal + r.createdRemote).toBe(0);
 		expect((await ctx.api.listPages()).map((p) => p.id)).toEqual([seed.p2.id]);
-		expect(await ctx.vault.read("Elsewhere.md")).toBe("# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n");
+		expect(await ctx.vault.read("Elsewhere.md")).toBe("---\ntags:\n  - topic/getting_started\n---\n# Hello\n\nSome **text**.\n");
 		expect(ctx.state().get(`page:${seed.p1.id}`)).toBeUndefined();
 		expect(changes(await ctx.sync())).toBe(0);
 
@@ -181,7 +181,7 @@ describe("sync folder", () => {
 		expect(r.deletedRemote).toBe(0);
 		expect(r.warnings.join("\n")).toMatch(/moved out of the synced folders but changed in BookStack — restoring it/);
 		expect(await ctx.vault.read("BookStack/Shelf/Book A/Intro.md")).toBe(
-			"edited in BookStack meanwhile\n\nTags: #topic/getting_started\n",
+			"---\ntags:\n  - topic/getting_started\n---\nedited in BookStack meanwhile\n",
 		);
 		expect(await ctx.vault.read("Elsewhere.md")).toMatch(/Hello/); // the moved copy is untouched
 		expect(changes(await ctx.sync())).toBe(0);

@@ -31,6 +31,11 @@ export interface VaultAdapter {
 	fullLinkPath(path: string): Promise<string>;
 	/** Resolve a link target written in note `fromPath` the way Obsidian does; null if unresolved. */
 	resolveLink(linkpath: string, fromPath: string): Promise<string | null>;
+	/**
+	 * A link to note `path`, written in note `fromPath` the way the user writes links
+	 * (wikilinks or markdown links, link format). `subpath`: "#Heading" or ""; `alias`: "" = default.
+	 */
+	noteLink(path: string, fromPath: string, subpath: string, alias: string): Promise<string>;
 }
 
 /** Shared resolution rules: relative paths, exact vault path, then unique-ish suffix match. */

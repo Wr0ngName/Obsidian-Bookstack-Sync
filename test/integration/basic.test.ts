@@ -34,7 +34,7 @@ describe("initial sync", () => {
 			"Shelf/Book A/Wysiwyg page.md",
 		]);
 		expect(await ctx.vault.read("Shelf/Book A/Intro.md")).toBe(
-			"# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n",
+			"---\ntags:\n  - topic/getting_started\n---\n# Hello\n\nSome **text**.\n",
 		);
 		expect(await ctx.vault.read("Shelf/Book A/Wysiwyg page.md")).toBe("Para **bold**\n\n- item\n");
 		expect(html.id).toBeGreaterThan(0);
@@ -47,7 +47,7 @@ describe("initial sync", () => {
 
 	it("pushes a whole local tree, then is idempotent", async () => {
 		await ctx.vault.put("Shelf/My Book/Note one.md", "First note #idea\n");
-		await ctx.vault.put("Shelf/My Book/Chap/Deep note.md", "Deep\n\nTags: #status/in_progress\n");
+		await ctx.vault.put("Shelf/My Book/Chap/Deep note.md", "---\ntags: [status/in_progress]\n---\nDeep\n");
 		await ctx.vault.put("Shelf/My Book/Empty.md", "");
 		await ctx.vault.put("Shelf/My Book/image.png", "binary-ish");
 
@@ -63,7 +63,7 @@ describe("initial sync", () => {
 		expect(pages.map((p) => p.name).sort()).toEqual(["Deep note", "Empty", "Note one"]);
 		const deep = await ctx.api.getPageContent(pages.find((p) => p.name === "Deep note")!.id);
 		expect(deep.markdown).toBe("Deep");
-		expect(deep.tags).toEqual([{ name: "status", value: "in progress" }]);
+		expect(deep.tags).toEqual([{ name: "status", value: "in_progress" }]); // as typed
 		const one = await ctx.api.getPageContent(pages.find((p) => p.name === "Note one")!.id);
 		expect(one.tags).toEqual([{ name: "idea", value: "" }]);
 		const chapters = await ctx.api.listChapters();
@@ -73,7 +73,7 @@ describe("initial sync", () => {
 		expect(changes(r2)).toBe(0);
 		expect(r2.errors).toEqual([]);
 		// local files untouched by a no-op sync
-		expect(await ctx.vault.read("Shelf/My Book/Chap/Deep note.md")).toBe("Deep\n\nTags: #status/in_progress\n");
+		expect(await ctx.vault.read("Shelf/My Book/Chap/Deep note.md")).toBe("---\ntags: [status/in_progress]\n---\nDeep\n");
 	});
 
 	it("does nothing outside the selected targets", async () => {
@@ -93,7 +93,7 @@ describe("content changes", () => {
 	});
 
 	it("pushes a local edit", async () => {
-		await ctx.vault.put("Shelf/Book A/Intro.md", "Changed locally\n\nTags: #topic/getting_started #new\n");
+		await ctx.vault.put("Shelf/Book A/Intro.md", "---\ntags:\n  - topic/getting_started\n  - new\n---\nChanged locally\n");
 		const r = await ctx.sync();
 		expect(r.pushed).toBe(1);
 		expect(r.pulled).toBe(0);

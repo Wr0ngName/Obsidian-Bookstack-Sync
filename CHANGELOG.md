@@ -6,6 +6,13 @@ First public release, listed in Obsidian's community plugins directory. Requires
 
 Complete rework of the original plugin's sync engine. Installs of the original version (and of the 2.0.x test builds published on the project's GitLab) are migrated automatically (backup kept).
 
+### Tags, properties and links
+- Note properties (YAML frontmatter) are never sent to BookStack — earlier versions put the whole block into the page. The `tags` property holds the page's BookStack tags; other properties are kept untouched on pulls, and editing them sends nothing.
+- BookStack tags with spaces, dots or values round-trip exactly (remembered per note); tags typed in Obsidian reach BookStack as typed. The older `Tags:` last line is migrated into the property once, without touching BookStack.
+- Links between notes become BookStack links: `[[Note]]`, aliases, paths and `[label](Note.md)` via BookStack's permanent links, `[[Note#Heading]]` / `[[#Heading]]` to BookStack's real heading anchors, and `![[Note]]` as a page include. Links to notes that are not synced stay as written and become real links once their target syncs (also later in the same sync); they go back to as written if the target stops being synced. Links written in BookStack's editor become links written the way you write them in Obsidian (wikilinks or markdown links, link format); existing links are never rewritten. Everything round-trips exactly.
+- A link never makes anything sync (shelves not selected, ignored notes, notes outside the sync folder, the sync direction), and deselecting a shelf never breaks links to its pages in BookStack.
+- Fixed: a link to a note with a dot in its name (`[[Release v1.2]]`) was uploaded as an attachment; a same-page `[x](#heading)` link counted as a tag; attachment links could not be restored on iOS older than 16.4.
+
 ### For the community directory
 - Named **BookStack Sync**; MIT license; README states what the plugin accesses over the network.
 - Settings use Obsidian's declarative settings API: every setting appears in Obsidian's settings search.

@@ -90,6 +90,17 @@ export class FsVault implements VaultAdapter {
 		const files = (await this.tree()).filter((f) => !f.endsWith("/"));
 		return resolveLinkAmong(linkpath, fromPath, files);
 	}
+	/** Like Obsidian's defaults: wikilinks, "shortest path when possible" (the name if unique). */
+	async noteLink(path: string, _fromPath: string, subpath: string, alias: string): Promise<string> {
+		const name = (path.split("/").pop() ?? path).toLowerCase();
+		const same = (await this.tree()).filter((f) => (f.split("/").pop() ?? f).toLowerCase() === name);
+		const text = (same.length <= 1 ? (path.split("/").pop() ?? path) : path).replace(/\.md$/i, "");
+		if (/[#|^[\]]/.test(text)) {
+			// such names cannot be wikilinks: Obsidian writes a markdown link
+			return `[${alias || text}](<${text}.md${subpath}>)`;
+		}
+		return `[[${text}${subpath}${alias ? `|${alias}` : ""}]]`;
+	}
 
 	// ---- test helpers (bypass the engine, like a user editing files)
 	async put(p: string, content: string | Uint8Array): Promise<void> {

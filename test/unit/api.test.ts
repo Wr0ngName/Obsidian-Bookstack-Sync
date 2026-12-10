@@ -152,6 +152,7 @@ describe("BookStackClient", () => {
 			markdown: "body",
 			tags: [{ name: "a", value: "" }],
 			rev: "u#3",
+			rawHtml: "",
 		});
 		const html = client([
 			() => json(200, { id: 1, name: "P", editor: "wysiwyg", markdown: "", book_id: 2, chapter_id: 0, updated_at: "u" }),

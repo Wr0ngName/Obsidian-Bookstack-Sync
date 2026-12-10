@@ -96,7 +96,7 @@ export function assetKind(path: string): "image" | "file" {
 	return IMAGE_EXTENSIONS.has(extensionOf(path)) ? "image" : "file";
 }
 
-function isExternal(target: string): boolean {
+export function isExternal(target: string): boolean {
 	return /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("#") || target.startsWith("//");
 }
 
@@ -107,7 +107,7 @@ function isAssetTarget(linkpath: string): boolean {
 }
 
 /** Replace fenced code and inline code with same-length blanks so offsets stay valid. */
-function maskCode(body: string): string {
+export function maskCode(body: string): string {
 	const blank = (m: string) => m.replace(/[^\n]/g, " ");
 	return body.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, blank).replace(/`[^`\n]*`/g, blank);
 }
@@ -199,8 +199,12 @@ export function toLocalMarkdown(markdown: string, assets: AssetRecord[] | undefi
 	for (const a of assets) {
 		if (isMarker(a) || a.id === 0) continue;
 		const url = escapeRe(a.url);
-		const re = a.kind === "image" ? new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g") : new RegExp(`(?<!!)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g");
-		out = out.replace(re, () => a.token);
+		if (a.kind === "image") {
+			out = out.replace(new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g"), () => a.token);
+		} else {
+			// a link, not an image embed (no lookbehind: older iOS cannot run it)
+			out = out.replace(new RegExp(`(!?)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g"), (m: string, bang: string) => (bang ? m : a.token));
+		}
 	}
 	return out;
 }

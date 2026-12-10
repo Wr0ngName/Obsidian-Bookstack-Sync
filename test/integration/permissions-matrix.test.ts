@@ -141,7 +141,7 @@ describe.each(ROLES)("as %s", (role) => {
 			expect(exists).toBe(true);
 			expect(r.refused.map((x) => x.op)).toEqual(["delete"]);
 			// restored, linked again, stable
-			expect(await ctx.vault.read(INTRO)).toBe("# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n");
+			expect(await ctx.vault.read(INTRO)).toBe("---\ntags:\n  - topic/getting_started\n---\n# Hello\n\nSome **text**.\n");
 		}
 		expect(changes(await ctx.sync())).toBe(0);
 	});

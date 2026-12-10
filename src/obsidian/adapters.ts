@@ -208,6 +208,14 @@ export class ObsidianVault implements VaultAdapter {
 		return resolveLinkAmong(linkpath, fromPath, files);
 	}
 
+	async noteLink(path: string, fromPath: string, subpath: string, alias: string): Promise<string> {
+		const f = this.app.vault.getAbstractFileByPath(normalizePath(path));
+		// Obsidian writes it: wikilinks or markdown links, and the "New link format", as the user set them
+		if (f instanceof TFile) return this.app.fileManager.generateMarkdownLink(f, fromPath, subpath, alias);
+		const target = normalizePath(path).replace(/\.md$/i, "");
+		return `[[${target}${subpath}${alias ? `|${alias}` : ""}]]`;
+	}
+
 	async trash(path: string): Promise<void> {
 		const f = this.get(path);
 		if (!f) return;
