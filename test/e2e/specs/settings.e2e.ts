@@ -57,17 +57,36 @@ async function clickTestAndStayResponsive(): Promise<void> {
 	}
 }
 
+/** Put a token secret into Obsidian's secret storage under the name the plugin uses. */
 async function setToken(secret: string): Promise<void> {
-	await browser.executeObsidian(async ({ app }, s) => {
-		const plugin = (app as unknown as { plugins: { plugins: Record<string, { settings: { apiTokenSecret: string }; saveSettings(): Promise<void> }> } }).plugins.plugins["bookstack-sync"];
-		plugin.settings.apiTokenSecret = s;
-		await plugin.saveSettings();
+	await browser.executeObsidian(({ app }, s) => {
+		const a = app as unknown as {
+			plugins: { plugins: Record<string, { settings: { apiTokenSecretName: string } }> };
+			secretStorage: { setSecret(id: string, v: string): void };
+		};
+		a.secretStorage.setSecret(a.plugins.plugins["bookstack-sync"].settings.apiTokenSecretName, s);
 	}, secret);
 }
 
 describe("settings (real Obsidian)", () => {
 	afterEach(async () => {
 		await closeSettings();
+	});
+
+	it("the token secret was moved out of the vault into Obsidian's secret storage (data.json had it in plain text)", async () => {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const a = app as unknown as {
+				plugins: { plugins: Record<string, { settings: { apiTokenSecretName: string } }> };
+				secretStorage: { getSecret(id: string): string | null };
+			};
+			const name = a.plugins.plugins["bookstack-sync"].settings.apiTokenSecretName;
+			const data = await app.vault.adapter.read(`${app.vault.configDir}/plugins/bookstack-sync/data.json`);
+			return { name, secret: a.secretStorage.getSecret(name), data };
+		});
+		expect(r.data).not.toContain("integrationtesttokensecret");
+		expect(JSON.parse(r.data).apiTokenSecretName).toBe("bookstack-sync-token");
+		expect(r.name).toBe("bookstack-sync-token");
+		expect(r.secret).toBe("integrationtesttokensecret");
 	});
 
 	it("renders every group of the settings tab", async () => {
@@ -93,6 +112,24 @@ describe("settings (real Obsidian)", () => {
 			await clickTestAndStayResponsive();
 			expect(await noticesInSettings()).toMatch(/rejected the API token/);
 			expect(await $("button=Test").isEnabled()).toBe(true);
+		} finally {
+			await browser.switchToWindow(mainWindow);
+			await setToken("integrationtesttokensecret");
+		}
+	});
+
+	it("no token secret on this device (data.json synced from another one): Test and Sync now say so plainly", async () => {
+		await setToken("");
+		try {
+			await openPluginSettings();
+			await clickTestAndStayResponsive();
+			expect(await noticesInSettings()).toMatch(/API token secret is not set on this device/);
+			await closeSettings(); // notices show in the focused window: back to the main one
+			await browser.executeObsidian(async ({ app }) => {
+				await (app as unknown as { plugins: { plugins: Record<string, { syncNow(): Promise<void> }> } }).plugins.plugins["bookstack-sync"].syncNow();
+			});
+			const shown = await browser.execute(() => [...document.querySelectorAll(".notice")].map((n) => n.textContent ?? "").join("\n"));
+			expect(shown).toMatch(/secret "bookstack-sync-token" is not stored on this device/);
 		} finally {
 			await browser.switchToWindow(mainWindow);
 			await setToken("integrationtesttokensecret");

@@ -48,14 +48,15 @@ Requires **Obsidian 1.13** or later (desktop and mobile).
 
 - The plugin connects **only to the BookStack server you configure**, using the API token you provide, to read and write the shelves you select (pages, chapters, books, images, attachments, permissions).
 - No telemetry, no analytics, no third-party services, no account other than your own BookStack.
-- The API token is stored in the plugin's `data.json` inside your vault (as Obsidian stores all plugin settings). It is never logged.
+- The API token **secret** is kept in Obsidian's secret storage (*Settings → Keychain*), on each device and outside the vault: it is not in the plugin's `data.json`, so it does not travel with the vault (Obsidian Sync, git, backups). Each device needs it entered once. Obsidian encrypts it with the system's keychain where there is one, and shows "Secrets are not encrypted" next to it where there is none. The token ID and the secret's name are in `data.json`. The token is never logged.
+- Earlier versions kept the secret in plain text in `data.json`. On update, each device moves it into its secret storage (named `bookstack-sync-token`) and removes it from `data.json`, with a notice. A device that receives the cleaned `data.json` before having its own copy says so and asks for the secret once (it does not sync until then).
 - It lists the vault's files (Obsidian's file index) to find the sync folder and its notes, and to resolve the images and files your notes link to. File names and contents never leave your machine except what is synced to your own BookStack.
 - In the vault it only writes inside the sync folder, plus downloaded images/attachments into Obsidian's attachment folder; outside the sync folder it only reads the files your synced notes embed or link (to upload them).
 
 ## Setup
 
 1. In BookStack, create an API token (*your profile → API Tokens*). The user needs the **Access system API** role permission, and should be able to view/edit the content you want to sync. Admin permissions are **not** required.
-2. In the plugin settings, enter the BookStack URL (without `/api`), the token ID and secret, then click **Test connection**.
+2. In the plugin settings, enter the BookStack URL (without `/api`) and the token ID, choose or create the token secret in Obsidian's secret storage (**API token secret → Change**), then click **Test connection**.
 3. Pick the **direction**: *Pull* (BookStack → Obsidian), *Push* (Obsidian → BookStack) or *Both*.
 4. Pick the **mode**: *Manual* (status bar click / “Sync now” command) or *Live* (after edits, plus a periodic check of BookStack).
 5. Toggle the **shelves** (top-level folders) to sync. Nothing outside them is ever touched.
