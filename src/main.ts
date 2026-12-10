@@ -12,9 +12,11 @@ import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
 import { normalizeRoot, RootedVault, rootAfterRename, toEnginePath } from "./core/rooted-vault";
 import { NoteStatus, noteStatus } from "./core/note-status";
-import { BookStackSyncSettings, isInTargets, normalizeSettings } from "./settings";
+import { BookStackSyncSettings, isInTargets, legacyTokenSecret, normalizeSettings } from "./settings";
 
 const STATE_FILE = "bookstack-sync.json";
+/** Name the API token secret gets in Obsidian's secret storage when moved out of data.json. */
+const TOKEN_SECRET_NAME = "bookstack-sync-token";
 
 export default class BookStackSyncPlugin extends Plugin {
 	override settings!: BookStackSyncSettings;
@@ -32,6 +34,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	private lastErrorShown = "";
 	/** problems already notified by a background sync (to notify only new ones) */
 	private lastProblemSig = "";
+	/** the configuration problem last shown in a notice (shown again only when it changes) */
+	private lastConfigNotice = "";
 	/** mobile (no status bar): when what is waiting was last shown in a notice */
 	private lastWaitingNotice = 0;
 
@@ -151,8 +155,43 @@ export default class BookStackSyncPlugin extends Plugin {
 	// ================================================================ settings
 
 	async loadSettings(): Promise<void> {
-		this.settings = normalizeSettings(await this.loadData());
+		const raw: unknown = await this.loadData();
+		this.settings = normalizeSettings(raw);
 		this.logger.level = this.settings.logLevel;
+		const legacy = legacyTokenSecret(raw);
+		if (legacy) await this.moveTokenSecretOutOfVault(legacy);
+	}
+
+	/**
+	 * Earlier versions kept the API token secret in plain text in data.json, which travels with
+	 * the vault (Obsidian Sync, git, backups). It goes into Obsidian's secret storage on this
+	 * device (outside the vault) and data.json keeps only its name. Another device that receives
+	 * this data.json before updating its own has no copy: it says so and asks for the token once.
+	 */
+	private async moveTokenSecretOutOfVault(secret: string): Promise<void> {
+		const store = this.app.secretStorage;
+		const fits = (name: string) => (store.getSecret(name) ?? secret) === secret; // free, or already this secret
+		let name = this.settings.apiTokenSecretName;
+		if (!name || !fits(name)) {
+			name = TOKEN_SECRET_NAME;
+			for (let i = 2; !fits(name); i++) name = `${TOKEN_SECRET_NAME}-${i}`;
+		}
+		const alreadyThere = store.getSecret(name) === secret;
+		store.setSecret(name, secret);
+		this.settings.apiTokenSecretName = name;
+		await this.saveData(this.settings); // without the plain-text secret
+		if (!alreadyThere) {
+			new Notice(
+				`BookStack Sync: the API token secret is no longer kept in the vault (it was in plain text in the plugin's data.json). It is now in Obsidian's secret storage on this device, named "${name}". Another device that syncs this vault may ask for it once.`,
+				15000,
+			);
+		}
+	}
+
+	/** The API token secret from Obsidian's secret storage on this device ("" if not there). */
+	tokenSecret(): string {
+		const name = this.settings.apiTokenSecretName;
+		return name ? (this.app.secretStorage.getSecret(name) ?? "") : "";
 	}
 
 	async saveSettings(): Promise<void> {
@@ -166,7 +205,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		return new BookStackClient({
 			baseUrl: this.settings.baseUrl,
 			tokenId: this.settings.apiTokenId,
-			tokenSecret: this.settings.apiTokenSecret,
+			tokenSecret: this.tokenSecret(),
 			transport: obsidianTransport,
 			logger: this.logger,
 			sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
@@ -373,23 +412,19 @@ export default class BookStackSyncPlugin extends Plugin {
 		const s = this.settings;
 		if (!this.layoutReady) return;
 
-		const problem =
-			s.syncDirection === "none"
-				? "sync direction is set to Disabled"
-				: (validateBaseUrl(s.baseUrl) ??
-					(!s.apiTokenId || !s.apiTokenSecret
-						? "API token is not configured"
-						: s.syncTargets.length === 0
-							? "no shelves selected"
-							: s.syncRoot !== "" && !this.isFolder(s.syncRoot)
-								? // never sync against a missing folder: every note would look deleted
-									`sync folder "${s.syncRoot}" not found — nothing was synced`
-								: null));
+		const problem = this.configProblem();
 		if (problem) {
 			this.setStatus("off", problem);
-			if (interactive) new Notice(`BookStack Sync: ${problem} (see plugin settings).`);
+			// A token missing on this device (data.json synced from another one) is said even by
+			// automatic syncs, once: phones have no status bar to show it.
+			const missingHere = s.apiTokenSecretName !== "" && !this.tokenSecret();
+			if (interactive || (missingHere && problem !== this.lastConfigNotice)) {
+				new Notice(`BookStack Sync: ${problem} (see plugin settings).`, 10000);
+			}
+			this.lastConfigNotice = problem;
 			return;
 		}
+		this.lastConfigNotice = "";
 
 		const direction = s.syncDirection as Exclude<typeof s.syncDirection, "none">;
 		this.setStatus("syncing");
@@ -499,6 +534,22 @@ export default class BookStackSyncPlugin extends Plugin {
 		// automatic sync: ask now (this sync is over, so syncing is not blocked while the dialog is open)
 		if (heldDeletion && !this.deletionDialogOpen) void this.askHeldDeletion(heldDeletion);
 		if (heldConflicts.length > 0 && !this.conflictDialogOpen) void this.askHeldConflicts(heldConflicts);
+	}
+
+	/** Why nothing can sync with the current settings, or null. */
+	private configProblem(): string | null {
+		const s = this.settings;
+		if (s.syncDirection === "none") return "sync direction is set to Disabled";
+		const url = validateBaseUrl(s.baseUrl);
+		if (url) return url;
+		if (!s.apiTokenId || !s.apiTokenSecretName) return "API token is not configured";
+		if (!this.tokenSecret()) {
+			return `the API token secret "${s.apiTokenSecretName}" is not stored on this device (Obsidian keeps secrets per device) — select or enter it in the plugin settings`;
+		}
+		if (s.syncTargets.length === 0) return "no shelves selected";
+		// never sync against a missing folder: every note would look deleted
+		if (s.syncRoot !== "" && !this.isFolder(s.syncRoot)) return `sync folder "${s.syncRoot}" not found — nothing was synced`;
+		return null;
 	}
 
 	/** What the status bar's ⚠ stands for. */

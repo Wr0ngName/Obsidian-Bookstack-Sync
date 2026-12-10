@@ -2,6 +2,7 @@
 
 ## 1.0.2
 
+- The API token secret is no longer kept in the vault. It was in plain text in the plugin's `data.json`, which travels with the vault (Obsidian Sync, git, backups). It now lives in Obsidian's secret storage, per device and outside the vault (encrypted with the system keychain where there is one; Obsidian shows "Secrets are not encrypted" where there is none). On update, each device moves its secret there (named `bookstack-sync-token`) and removes it from `data.json`, with a notice; an existing secret of that name with another value is never overwritten. A device that receives the cleaned `data.json` before having its own copy does not sync and says so, once, also for automatic syncs: enter the secret there once (*Settings → BookStack Sync → API token secret → Change*).
 - Fixed: images inserted with BookStack's editor were not downloaded. The editor shows a resized copy linked to the full image, `[![name](…/scaled-1680-/x.png)](…/x.png)`; the image is now downloaded (the original, not the resized copy) and shown from the vault, still clickable to the full image in BookStack. A page synced earlier gets its image the next time it changes in BookStack.
 - Fixed: a local image placed inside a link, `[![](pic.png)](https://…)`, was mistaken for a link to the picture when uploading.
 - Fixed (phones): the conflict dialog's buttons did not fit the screen and "Keep Obsidian version" was cut off; dialog buttons now wrap onto several lines, and the two versions of a conflict are shown one above the other.

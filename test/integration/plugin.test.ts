@@ -335,6 +335,68 @@ describe("plugin end-to-end", () => {
 		expect(cmd.checkCallback!(true)).toBe(false);
 	});
 
+	it("moves the API token secret out of the vault (data.json) into Obsidian's secret storage on update", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings()); // data.json as earlier versions wrote it: the secret in plain text
+		const data = (plugin as unknown as { data: Record<string, unknown> }).data;
+		expect(JSON.stringify(data)).not.toContain(TOKEN_SECRET);
+		expect(data.apiTokenSecretName).toBe("bookstack-sync-token");
+		expect(app.secretStorage.getSecret("bookstack-sync-token")).toBe(TOKEN_SECRET);
+		expect(notices.join("\n")).toMatch(/no longer kept in the vault .* secret storage on this device, named "bookstack-sync-token"/);
+		await within(plugin.syncNow());
+		expect(app.vault.text("Shelf/Book A/Intro.md")).toBeTruthy(); // it syncs with the moved token
+
+		// restarting on the same device: nothing more to move, nothing said
+		plugin.onunload();
+		(plugin as unknown as { unloadComponent(): void }).unloadComponent();
+		notices.length = 0;
+		const sameDevice = app;
+		plugin = new BookStackSyncPlugin(sameDevice as never, MANIFEST as never);
+		(plugin as unknown as { data: unknown }).data = data;
+		await plugin.onload();
+		sameDevice.workspace.fireLayoutReady();
+		await within(plugin.syncNow());
+		expect(notices.join("\n")).not.toMatch(/secret/);
+	});
+
+	it("another device that got the emptied data.json says the token must be entered there (once, also for automatic syncs)", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings({ apiTokenSecret: undefined, apiTokenSecretName: "bookstack-sync-token" })); // a new App: another device
+		const auto = () => (plugin as unknown as { scheduler: { runNow(): Promise<void> } }).scheduler.runNow();
+		await within(auto());
+		const said = () => notices.filter((n) => /secret "bookstack-sync-token" is not stored on this device/.test(n)).length;
+		expect(said()).toBe(1);
+		await within(auto());
+		expect(said()).toBe(1); // not repeated by every automatic sync
+		await within(plugin.syncNow());
+		expect(said()).toBe(2); // "Sync now" always says why it did nothing
+		// entered on this device (Obsidian's secret storage): syncing works
+		app.secretStorage.setSecret("bookstack-sync-token", TOKEN_SECRET);
+		await within(plugin.syncNow());
+		expect(app.vault.text("Shelf/Book A/Intro.md")).toBeTruthy();
+	});
+
+	it("a secret of the same name with another value is never overwritten", async () => {
+		app = new App();
+		app.secretStorage.setSecret("bookstack-sync-token", "something else");
+		plugin = new BookStackSyncPlugin(app as never, MANIFEST as never);
+		(plugin as unknown as { data: unknown }).data = settings();
+		await plugin.onload();
+		expect(app.secretStorage.getSecret("bookstack-sync-token")).toBe("something else");
+		expect(app.secretStorage.getSecret("bookstack-sync-token-2")).toBe(TOKEN_SECRET);
+		expect((plugin as unknown as { data: Record<string, unknown> }).data.apiTokenSecretName).toBe("bookstack-sync-token-2");
+	});
+
+	it("plain text written back by a not-yet-updated device is removed again, quietly (already moved)", async () => {
+		app = new App();
+		app.secretStorage.setSecret("bookstack-sync-token", TOKEN_SECRET);
+		plugin = new BookStackSyncPlugin(app as never, MANIFEST as never);
+		(plugin as unknown as { data: unknown }).data = settings({ apiTokenSecretName: "bookstack-sync-token" });
+		await plugin.onload();
+		expect(JSON.stringify((plugin as unknown as { data: unknown }).data)).not.toContain(TOKEN_SECRET);
+		expect(notices).toEqual([]);
+	});
+
 	it("reports configuration problems instead of crashing", async () => {
 		await start(settings({ apiTokenSecret: "" }));
 		await within(plugin.syncNow());

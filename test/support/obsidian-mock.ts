@@ -390,11 +390,27 @@ export class MetadataCache {
 	}
 }
 
+/** Obsidian's secret storage: per device and outside the vault (here: per App instance). */
+export class SecretStorage {
+	readonly secrets = new Map<string, string>();
+	setSecret(id: string, secret: string): void {
+		if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(id)) throw new Error(`invalid secret id ${id}`);
+		this.secrets.set(id, secret);
+	}
+	getSecret(id: string): string | null {
+		return this.secrets.get(id) ?? null;
+	}
+	listSecrets(): string[] {
+		return Array.from(this.secrets.keys());
+	}
+}
+
 export class App {
 	vault = new Vault();
 	metadataCache = new MetadataCache(this.vault);
 	workspace = new Workspace();
 	fileManager = new FileManager(this.vault);
+	secretStorage = new SecretStorage();
 	constructor() {
 		this.fileManager.metadataCache = this.metadataCache;
 	}
@@ -514,6 +530,20 @@ function chain(): any {
 export class Setting {
 	constructor(_el: unknown) {
 		return chain();
+	}
+}
+
+export class SecretComponent {
+	value = "";
+	changed?: (v: string | null) => unknown;
+	constructor(_app: unknown, _el: unknown) {}
+	setValue(v: string) {
+		this.value = v;
+		return this;
+	}
+	onChange(cb: (v: string | null) => unknown) {
+		this.changed = cb;
+		return this;
 	}
 }
 

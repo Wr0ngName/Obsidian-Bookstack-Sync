@@ -1,4 +1,4 @@
-import { App, Notice, PluginSettingTab, SettingDefinition, SettingDefinitionItem, TFolder } from "obsidian";
+import { App, Notice, PluginSettingTab, SecretComponent, SettingDefinition, SettingDefinitionItem, TFolder } from "obsidian";
 import { sanitizeName } from "../core/names";
 import { validateBaseUrl } from "../core/bookstack-api";
 import type BookStackSyncPlugin from "../main";
@@ -82,17 +82,15 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 					{ name: "API token ID", control: { type: "text", key: "apiTokenId" } },
 					{
 						name: "API token secret",
-						desc: 'Create a token in BookStack under your profile → API Tokens. The user needs the "Access system API" permission.',
-						aliases: ["password", "token"],
+						desc: `Kept in Obsidian's secret storage on this device, not in the vault: each device needs it once. Create a token in BookStack under your profile → API Tokens. The user needs the "Access system API" permission.`,
+						aliases: ["password", "token", "secret", "keychain"],
 						render: (setting) => {
-							setting.addText((t) => {
-								t.inputEl.type = "password";
-								t.inputEl.autocomplete = "off";
-								t.setValue(this.plugin.settings.apiTokenSecret).onChange((v) => {
-									this.plugin.settings.apiTokenSecret = v.trim();
+							setting.addComponent((el) =>
+								new SecretComponent(this.app, el).setValue(this.plugin.settings.apiTokenSecretName).onChange((name) => {
+									this.plugin.settings.apiTokenSecretName = name ?? "";
 									void this.plugin.saveSettings();
-								});
-							});
+								}),
+							);
 						},
 					},
 					{
@@ -101,6 +99,10 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 						render: (setting) => {
 							setting.addButton((b) =>
 								b.setButtonText("Test").onClick(() => {
+									if (!this.plugin.tokenSecret()) {
+										new Notice("BookStack: the API token secret is not set on this device — choose or create it with “Change” above.", 10000);
+										return;
+									}
 									b.setDisabled(true);
 									this.plugin
 										.makeClient()

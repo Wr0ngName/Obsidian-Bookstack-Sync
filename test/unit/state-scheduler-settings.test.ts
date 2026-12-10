@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SyncScheduler, Timers } from "../../src/core/scheduler";
 import { loadState, migrateV1, StateStore } from "../../src/core/state";
-import { DEFAULT_SETTINGS, isInTargets, normalizeSettings } from "../../src/settings";
+import { DEFAULT_SETTINGS, isInTargets, legacyTokenSecret, normalizeSettings } from "../../src/settings";
 
 describe("StateStore", () => {
 	const page = (id: number, path: string) => ({ type: "page" as const, id, path, syncedPath: path, name: String(id) });
@@ -202,6 +202,16 @@ describe("settings", () => {
 		expect(s.syncTargets).toEqual(["Writings", "Coding & Automation"]);
 		expect(s.conflictPolicy).toBe("ask");
 		expect(s.deletionGuard).toBe(DEFAULT_SETTINGS.deletionGuard);
+		// the plain-text secret never stays in the settings (it is moved to Obsidian's secret storage)
+		expect(s).not.toHaveProperty("apiTokenSecret");
+		expect(s.apiTokenSecretName).toBe("");
+	});
+
+	it("finds the plain-text token secret earlier versions stored", () => {
+		expect(legacyTokenSecret({ apiTokenSecret: " sec " })).toBe("sec");
+		expect(legacyTokenSecret({ apiTokenSecretName: "x" })).toBe("");
+		expect(legacyTokenSecret(null)).toBe("");
+		expect(legacyTokenSecret({ apiTokenSecret: 3 })).toBe("");
 	});
 
 	it("clamps numbers and rejects unknown enums", () => {

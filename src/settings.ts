@@ -9,7 +9,11 @@ export type ConflictPolicy = "ask" | "local" | "remote" | "skip";
 export interface BookStackSyncSettings {
 	baseUrl: string;
 	apiTokenId: string;
-	apiTokenSecret: string;
+	/**
+	 * Name of the API token secret in Obsidian's secret storage (per device, outside the vault).
+	 * The secret itself is never written to the plugin's data.json.
+	 */
+	apiTokenSecretName: string;
 	syncMode: SyncMode;
 	syncDirection: SyncDirection;
 	hasRunBefore: boolean;
@@ -36,7 +40,7 @@ export interface BookStackSyncSettings {
 export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	baseUrl: "",
 	apiTokenId: "",
-	apiTokenSecret: "",
+	apiTokenSecretName: "",
 	syncMode: "manual",
 	syncDirection: "none",
 	hasRunBefore: false,
@@ -89,7 +93,7 @@ export function normalizeSettings(raw: unknown): BookStackSyncSettings {
 	return {
 		baseUrl: typeof r.baseUrl === "string" ? r.baseUrl.trim() : d.baseUrl,
 		apiTokenId: typeof r.apiTokenId === "string" ? r.apiTokenId.trim() : d.apiTokenId,
-		apiTokenSecret: typeof r.apiTokenSecret === "string" ? r.apiTokenSecret.trim() : d.apiTokenSecret,
+		apiTokenSecretName: typeof r.apiTokenSecretName === "string" ? r.apiTokenSecretName.trim() : d.apiTokenSecretName,
 		syncMode: oneOf(r.syncMode, ["live", "manual"] as const, d.syncMode),
 		syncDirection: oneOf(direction, ["none", "pull", "push", "both"] as const, d.syncDirection),
 		hasRunBefore: r.hasRunBefore === true,
@@ -120,4 +124,13 @@ export function isInTargets(path: string, targets: string[]): boolean {
 	if (path.startsWith("/")) return false;
 	const top = path.split("/")[0];
 	return top !== "" && targets.includes(top);
+}
+
+/**
+ * The API token secret as earlier versions stored it: in plain text in data.json (synced with
+ * the vault). It is moved into Obsidian's secret storage on load; "" when there is none.
+ */
+export function legacyTokenSecret(raw: unknown): string {
+	const v = (raw as { apiTokenSecret?: unknown } | null)?.apiTokenSecret;
+	return typeof v === "string" ? v.trim() : "";
 }
