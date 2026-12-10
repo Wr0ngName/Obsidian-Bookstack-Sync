@@ -146,7 +146,9 @@ describe("from Obsidian", () => {
 
 describe("from BookStack", () => {
 	it("links and includes written in BookStack's editor become [[links]] and embeds", async () => {
-		const url = `http://localhost:6875/books/book-a/page/details`; // BookStack's own address (APP_URL)
+		// BookStack's own address (APP_URL), which its editor uses; may differ from the configured URL
+		const appUrl = (await admin.systemBaseUrl()) ?? BOOKSTACK_URL;
+		const url = `${appUrl}/books/book-a/page/details`;
 		await admin.updatePage(seed.p1.id, {
 			markdown: `Read [the details](${url}), [Details](/link/${seed.p2.id}) and\n\n{{@${seed.p2.id}}}\n\n[elsewhere](https://example.org/link/${seed.p2.id})`,
 		});
