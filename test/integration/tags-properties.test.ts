@@ -3,7 +3,7 @@
  * properties never sent and never lost, exact BookStack tags round-trip, legacy migration.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { hashText } from "../../src/core/content";
+import { hashText, remoteContentHash } from "../../src/core/content";
 import { changes, Ctx, makeClient, makeCtx, seedRemote, waitForBookStack, wipeBookStack } from "../support/harness";
 
 const admin = makeClient();
@@ -108,28 +108,67 @@ describe("tags ⇄ the tags property", () => {
 });
 
 describe("notes synced by earlier versions", () => {
-	/** what an earlier version left: the Tags: line, no remembered names */
-	async function legacy(text: string) {
-		await ctx.vault.put(INTRO, text);
+	/** what an earlier version left: the Tags: line, no remembered names, no link records */
+	async function legacy(text: string, path = INTRO) {
+		await ctx.vault.put(path, text);
 		const st = JSON.parse(ctx.saved!) as { entries: Record<string, unknown>[] };
-		const e = st.entries.find((x) => x.path === INTRO)!;
+		const e = st.entries.find((x) => x.path === path)!;
 		e.hash = hashText(text);
 		delete e.mtime;
-		delete e.fmt;
 		delete e.tagNames;
 		delete e.vhash;
+		delete e.links;
+		delete e.linkDeps;
 		ctx.saved = JSON.stringify(st);
 	}
 
-	it("the Tags: line moves into the tags property once; BookStack is not touched", async () => {
-		await legacy("# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n");
+	it("upgrading changes nothing: the Tags: line stays, BookStack is not touched", async () => {
+		const text = "# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n";
+		await legacy(text);
 		const rev = (await admin.getPage(seed.p1.id)).revision_count;
-		const r = await ctx.sync();
-		expect(r.errors).toEqual([]);
-		expect(r.pushed + r.pulled).toBe(0);
-		expect(await ctx.vault.read(INTRO)).toBe("---\ntags:\n  - topic/getting_started\n---\n# Hello\n\nSome **text**.\n");
+		for (let i = 0; i < 2; i++) {
+			const r = await ctx.sync();
+			expect(r.errors).toEqual([]);
+			expect(changes(r)).toBe(0);
+		}
+		expect(await ctx.vault.read(INTRO)).toBe(text);
 		expect((await admin.getPage(seed.p1.id)).revision_count).toBe(rev);
+	});
+
+	it("a BookStack edit is pulled in the note's own format (the Tags: line), not converted", async () => {
+		await legacy("# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n");
+		await admin.updatePage(seed.p1.id, {
+			markdown: "Edited in BookStack",
+			tags: [
+				{ name: "topic", value: "getting started" },
+				{ name: "new one", value: "" },
+			],
+		});
+		await ctx.sync();
+		expect(await ctx.vault.read(INTRO)).toBe("Edited in BookStack\n\nTags: #topic/getting_started #new_one\n");
 		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("upgrading does not rewrite pages an earlier version pushed with plain [[links]]", async () => {
+		// an earlier version sent [[links]] as text: the page and the note both have them
+		await ctx.vault.put(`Shelf/Book A/Linker.md`, "See [[Details]].\n");
+		await ctx.sync();
+		const linker = (await admin.listPages()).find((p) => p.name === "Linker")!;
+		await admin.updatePage(linker.id, { markdown: "See [[Details]]." });
+		const st = JSON.parse(ctx.saved!) as { entries: Record<string, unknown>[] };
+		const e = st.entries.find((x) => x.path === "Shelf/Book A/Linker.md")!;
+		const page = await admin.getPage(linker.id);
+		e.rev = `${page.updated_at}#${page.revision_count}`;
+		e.rhash = remoteContentHash("See [[Details]].", []);
+		delete e.links;
+		delete e.linkDeps;
+		delete e.vhash;
+		ctx.saved = JSON.stringify(st);
+		const rev = page.revision_count;
+		const r = await ctx.sync();
+		expect(changes(r)).toBe(0);
+		expect((await admin.getPage(linker.id)).revision_count).toBe(rev);
+		expect((await admin.getPageContent(linker.id)).markdown).toBe("See [[Details]]."); // converted only when the note is next edited
 	});
 
 	it("an edit before the names are known keeps BookStack's exact tags (getting started, not getting_started)", async () => {

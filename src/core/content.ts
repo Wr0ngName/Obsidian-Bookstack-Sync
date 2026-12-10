@@ -314,14 +314,22 @@ export function noteTags(note: ParsedNote, names: TagNames | undefined): ApiTag[
  * Local note text for BookStack content. `prefix`: the note's current frontmatter, kept as is
  * except for the tags property (other properties never go to BookStack, nor come from it).
  */
-export function renderNote(markdown: string, tags: ApiTag[], prefix = ""): string {
+export function renderNote(markdown: string, tags: ApiTag[], prefix = "", legacyFooter = false): string {
 	const body = normalizeText(markdown);
 	const inline = new Set(inlineTokens(body).map((t) => t.toLowerCase()));
-	const property = dedupeTags(tags)
+	const shown = dedupeTags(tags)
 		.map(tagText)
 		.filter((t) => !inline.has(t.toLowerCase()));
 	const fm = prefixFrontmatter(prefix);
-	const head = withPropertyTags(fm, property);
+	if (legacyFooter) {
+		// the note still uses the older "Tags:" last line: keep its format (the user converts
+		// it from the settings, if and when they want); its properties stay exactly as they are
+		const inProperty = new Set((fm ? (findTagsProperty(fm.lines)?.items ?? []) : []).map((t) => t.toLowerCase()));
+		const footer = shown.filter((t) => !inProperty.has(t.toLowerCase()));
+		const parts = [body, ...(footer.length ? [`Tags: ${footer.map((t) => `#${t}`).join(" ")}`] : [])].filter((p) => p !== "");
+		return prefix + (parts.length ? parts.join("\n\n") + "\n" : "");
+	}
+	const head = withPropertyTags(fm, shown);
 	if (body === "") return head;
 	return head + body + "\n";
 }

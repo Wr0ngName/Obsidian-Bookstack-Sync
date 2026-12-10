@@ -37,7 +37,6 @@ import {
 } from "./assets";
 import {
 	hashText,
-	migrateLegacyFooter,
 	noteTags,
 	parseNote,
 	rememberTags,
@@ -1248,7 +1247,7 @@ export class SyncEngine {
 		if (!localChanged && this.canPush && (await this.assetsDirty(e, localText))) localChanged = true;
 		const remoteChanged = r.rev !== e.rev;
 		if (!localChanged && !remoteChanged) {
-			await this.migrateTagLine(e, localText);
+			await this.rememberVisible(e, localText);
 			return;
 		}
 
@@ -1286,32 +1285,24 @@ export class SyncEngine {
 			reason: "both-modified",
 			localText,
 			// shown with the note's own properties, so only real differences stand out
-			remoteText: renderNote(remoteAsLocal, rc.tags, parseNote(localText).prefix),
+			remoteText: this.inLocalFormat(remoteAsLocal, rc.tags, localText),
 		});
 		await this.applyChoice(e, choice, rc, localHash, l.mtime);
 	}
 
+	/** BookStack content written as the local note: its own properties, and its tag format kept. */
+	private inLocalFormat(body: string, tags: PageContent["tags"], localText: string): string {
+		const n = parseNote(localText);
+		return renderNote(body, tags, n.prefix, n.legacyFooter);
+	}
+
 	/**
-	 * Once per note: the pre-1.0 `Tags:` last line becomes the tags property (same tags, text
-	 * otherwise untouched). Only when the note is in sync on both sides; otherwise next run.
+	 * Once per note synced by an earlier version: remember what it shows BookStack, so that
+	 * editing only its other properties never pushes. Reads the note; never writes it.
 	 */
-	private async migrateTagLine(e: Entry, knownText: string | undefined): Promise<void> {
-		if (e.fmt === 2 || !this.canPull) return;
-		const text = knownText ?? (await this.readText(e.path));
-		const migrated = migrateLegacyFooter(text);
-		if (migrated !== null) {
-			if (hashText(text) !== e.hash) return; // changed meanwhile: not now
-			await this.vault.write(e.path, migrated);
-			this.textCache.set(e.path, migrated);
-			const hash = hashText(migrated);
-			e.hash = hash;
-			e.mtime = await this.verifiedMtime(e.path, hash);
-			e.vhash = visibleHash(migrated);
-			this.log.info(`moved the tags of ${e.path} into its properties`);
-		} else if (e.vhash === undefined) {
-			e.vhash = visibleHash(text);
-		}
-		e.fmt = 2;
+	private async rememberVisible(e: Entry, knownText: string | undefined): Promise<void> {
+		if (e.vhash !== undefined) return;
+		e.vhash = visibleHash(knownText ?? (await this.readText(e.path)));
 		this.state.dirty = true;
 	}
 
@@ -1891,7 +1882,7 @@ export class SyncEngine {
 		e.assets = await this.localizeAssets(e.id, e.path, rc.markdown, e.assets);
 		const pulled = await this.localBody(e, rc, e.assets);
 		// the note's own properties (other than tags) are kept as they are
-		const text = renderNote(pulled.body, rc.tags, parseNote(current).prefix);
+		const text = this.inLocalFormat(pulled.body, rc.tags, current);
 		await this.vault.write(e.path, text);
 		this.textCache.set(e.path, text);
 		const hash = hashText(text);
@@ -2060,7 +2051,6 @@ export class SyncEngine {
 			e.assets = assets;
 			e.tagNames = rememberTags(rc.tags);
 			e.vhash = visibleHash(text);
-			e.fmt = 2;
 			await this.recordPulledLinks(e, pulled);
 		} else {
 			await this.vault.mkdir(target);
@@ -2105,7 +2095,7 @@ export class SyncEngine {
 			type: "page",
 			reason: "first-sync",
 			localText: text,
-			remoteText: renderNote(pulled.body, rc.tags, parseNote(text).prefix),
+			remoteText: this.inLocalFormat(pulled.body, rc.tags, text),
 		});
 		if (choice === "skip") {
 			this.report.conflicts++;
@@ -2225,7 +2215,6 @@ export class SyncEngine {
 			e.rhash = remoteContentHash(note.body, note.tags);
 			e.tagNames = rememberTags(note.tags);
 			e.vhash = visibleHash(text);
-			e.fmt = note.legacyFooter ? undefined : 2;
 			this.cacheHeadings(p.id, p);
 			if (findAssetRefs(note.body).length > 0 || findNoteLinks(note.body).length > 0) {
 				// the page must exist before files can be attached to it, or links point to its headings

@@ -144,6 +144,17 @@ describe("legacy Tags: line", () => {
 		expect(visibleHash(migrateLegacyFooter("Body\n\nTags: #y\n")!)).toBe(visibleHash("Body\n\nTags: #y\n"));
 	});
 
+	it("a note still using the Tags: line gets pulled tags in that same format", () => {
+		expect(renderNote("New body #x", [tag("x"), tag("getting started"), tag("k", "v")], "", true)).toBe(
+			"New body #x\n\nTags: #getting_started #k/v\n",
+		);
+		// its properties are left exactly as they are; tags already there are not repeated
+		expect(renderNote("Body", [tag("a"), tag("b")], "---\naliases: [z]\ntags: [a]\n---\n", true)).toBe(
+			"---\naliases: [z]\ntags: [a]\n---\nBody\n\nTags: #b\n",
+		);
+		expect(renderNote("Body", [], "", true)).toBe("Body\n");
+	});
+
 	it("a non-final Tags: line is text", () => {
 		expect(parseNote("Tags: #a\n\nmore text").body).toBe("Tags: #a\n\nmore text");
 	});

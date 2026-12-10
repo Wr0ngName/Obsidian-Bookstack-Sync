@@ -208,6 +208,14 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 						control: { type: "text", key: "ignorePatterns" },
 					},
 					{
+						name: 'Move old "Tags:" lines into properties',
+						desc: 'Notes synced by earlier versions may end with a "Tags: #…" line. They keep working as they are; this moves those tags into the tags property, after showing how many notes it concerns and asking. Nothing else in the notes changes; BookStack is not modified.',
+						aliases: ["tags", "properties", "frontmatter", "migrate"],
+						render: (setting) => {
+							setting.addButton((b) => b.setButtonText("Check and convert…").onClick(() => void this.plugin.convertTagLines()));
+						},
+					},
+					{
 						name: "Log level",
 						desc: "What the plugin writes to the developer console. Errors only by default; raise it to diagnose a problem.",
 						control: { type: "dropdown", key: "logLevel", options: { error: "Errors", warn: "Warnings", info: "Info", debug: "Debug" } },

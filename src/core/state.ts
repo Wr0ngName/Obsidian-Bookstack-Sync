@@ -41,8 +41,6 @@ export interface Entry {
 	tagNames?: Record<string, { name: string; value: string }>;
 	/** Pages: hash of what the note shows BookStack (text + tags) at last sync; other properties excluded. */
 	vhash?: string;
-	/** Pages: 2 once the note no longer has the pre-1.0 `Tags:` last line (checked once). */
-	fmt?: number;
 	/** Pages: note links converted at the last sync (local token ⇄ BookStack text), for exact round trips. */
 	links?: { local: string; remote: string }[];
 	/** Pages: what the note's links resolved to at the last sync (a change calls for a re-push). */

@@ -194,6 +194,15 @@ export class Vault {
 	cachedRead(f: TFile) {
 		return this.read(f);
 	}
+	getMarkdownFiles(): TFile[] {
+		return this.getFiles().filter((f) => f.extension === "md");
+	}
+	/** atomic read-modify-write, like Obsidian's Vault.process */
+	async process(f: TFile, fn: (data: string) => string): Promise<string> {
+		const next = fn(f.content);
+		if (next !== f.content) await this.modify(f, next);
+		return next;
+	}
 	async modify(f: TFile, content: string): Promise<void> {
 		if (this.items.get(f.path) !== f) throw new Error(`File gone: ${f.path}`);
 		f.content = content;
