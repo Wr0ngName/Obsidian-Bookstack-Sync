@@ -56,6 +56,16 @@ export interface RemoteAssetRef {
 	imagePath?: string;
 	/** files: attachment id */
 	attachmentId?: number;
+	/** an image shown as the label of a link, `[![alt](image)](target)` (BookStack's editor does this) */
+	inLink?: boolean;
+}
+
+/**
+ * BookStack shows resized copies (`…/gallery/2024-09/scaled-1680-/x.png`, `…/thumbs-150-150/x.png`);
+ * the image itself, the one BookStack knows by its path, is `…/gallery/2024-09/x.png`.
+ */
+function originalImagePath(path: string): string {
+	return path.replace(/\/(?:scaled|thumbs)-\d*-\d*\//, "/");
 }
 
 /** BookStack-hosted images and attachment links in remote markdown, outside code. */
@@ -75,7 +85,9 @@ export function findRemoteAssetRefs(markdown: string): RemoteAssetRef[] {
 			const i = clean.indexOf("/uploads/images/");
 			if (i === -1) continue;
 			seen.add(url);
-			out.push({ kind: "image", url, imagePath: clean.slice(i) });
+			const ref: RemoteAssetRef = { kind: "image", url, imagePath: originalImagePath(clean.slice(i)) };
+			if (m.index > 0 && masked[m.index - 1] === "[") ref.inLink = true;
+			out.push(ref);
 		} else {
 			const a = /\/attachments\/(\d+)$/.exec(clean);
 			if (!a) continue;
@@ -114,7 +126,9 @@ export function maskCode(body: string): string {
 
 const PATTERNS: RegExp[] = [
 	/!?\[\[([^\]\n]+?)\]\]/g, // wiki embed / link
-	/!?\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)/g, // markdown image / link
+	// markdown image / link; a link whose label is an image, `[![alt](img)](target)`, is not read
+	// as one link: the image inside it is found on its own (the link around it stays as it is)
+	/!?\[(?!!\[)([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)/g,
 ];
 
 /** All asset references outside code, in order of appearance (duplicates kept). */

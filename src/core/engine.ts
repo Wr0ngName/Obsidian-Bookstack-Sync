@@ -1479,7 +1479,7 @@ export class SyncEngine {
 			known.add(ref.url);
 			const shared = await this.sharedAsset(ref.url);
 			if (shared) {
-				records.push({ ...shared, ...(await this.localToken(shared.kind, shared.path)) });
+				records.push({ ...shared, ...(await this.localToken(shared.kind, shared.path, ref.inLink)) });
 				continue;
 			}
 			try {
@@ -1527,11 +1527,12 @@ export class SyncEngine {
 	/**
 	 * Links written for downloaded files use the full vault path: unambiguous from the start.
 	 * A path containing characters that break [[wikilinks]] (e.g. a book named "C# Guide")
-	 * is written as a percent-encoded markdown link instead.
+	 * is written as a percent-encoded markdown link instead — as is an image shown inside a link,
+	 * `[![x](image)](target)`: Obsidian does not display a ![[embed]] there.
 	 */
-	private async localToken(kind: "image" | "file", path: string): Promise<{ token: string; link: string }> {
+	private async localToken(kind: "image" | "file", path: string, inLink = false): Promise<{ token: string; link: string }> {
 		const link = await this.vault.fullLinkPath(path);
-		if (/[#^[\]|()]/.test(link)) {
+		if (inLink || /[#^[\]|()]/.test(link)) {
 			const encoded = link
 				.split("/")
 				.map((seg) => encodeURIComponent(seg).replace(/\(/g, "%28").replace(/\)/g, "%29"))
@@ -1587,7 +1588,7 @@ export class SyncEngine {
 			kind: ref.kind,
 			id,
 			url: ref.url,
-			...(await this.localToken(ref.kind, path)),
+			...(await this.localToken(ref.kind, path, ref.inLink)),
 			mtime: st?.mtime,
 			hash,
 			owned: false,

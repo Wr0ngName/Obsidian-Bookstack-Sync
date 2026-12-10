@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: images inserted with BookStack's editor were not downloaded. The editor shows a resized copy linked to the full image, `[![name](…/scaled-1680-/x.png)](…/x.png)`; the image is now downloaded (the original, not the resized copy) and shown from the vault, still clickable to the full image in BookStack. A page synced earlier gets its image the next time it changes in BookStack.
+- Fixed: a local image placed inside a link, `[![](pic.png)](https://…)`, was mistaken for a link to the picture when uploading.
+- Fixed (phones): the conflict dialog's buttons did not fit the screen and "Keep Obsidian version" was cut off; dialog buttons now wrap onto several lines, and the two versions of a conflict are shown one above the other.
+- More end-to-end tests in a real Obsidian, also in Obsidian's mobile mode: syncing (create, edit, rename and move with Obsidian updating links, delete), conflict and deletion dialogs from automatic syncs, the note status, the permissions dialog and the "Tags:" line conversion.
+
 ## 1.0.1
 
 - Fixed: "Test connection" in the settings froze Obsidian entirely (Obsidian 1.13+ opens Settings in its own window; a promise in the button handler resolved to an Obsidian component, which has a then() method, and waited on it forever). A lint rule now forbids the pattern.
