@@ -26,4 +26,21 @@ export default defineConfig([
 			},
 		},
 	},
+	{
+		files: ["src/**/*.ts"],
+		rules: {
+			// Obsidian UI components have a then() method: a promise callback that returns one (e.g.
+			// `.finally(() => button.setDisabled(false))`) makes the promise wait on it forever and
+			// freezes the whole app. Promise callbacks get a block body.
+			"no-restricted-syntax": [
+				"error",
+				{
+					selector:
+						"CallExpression[callee.property.name=/^(then|catch|finally)$/] > ArrowFunctionExpression[body.type='CallExpression'][body.callee.type='MemberExpression'][body.callee.property.name=/^(set|add|on)[A-Z]/]",
+					message:
+						"Returns an Obsidian component (a thenable) from a promise callback: that freezes Obsidian. Use a block body: () => { component.setX(); }",
+				},
+			],
+		},
+	},
 ]);

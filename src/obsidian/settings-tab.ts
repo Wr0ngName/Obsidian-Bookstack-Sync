@@ -111,7 +111,11 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 											this.update();
 										})
 										.catch((e: unknown) => new Notice(`BookStack: ${e instanceof Error ? e.message : String(e)}`, 10000))
-										.finally(() => b.setDisabled(false));
+										// a block, not `() => b.setDisabled(false)`: that returns the button, and Obsidian
+										// components have a then() method — a promise resolving to one loops forever (freeze)
+										.finally(() => {
+											b.setDisabled(false);
+										});
 								}),
 							);
 						},

@@ -142,6 +142,12 @@ BOOKSTACK_URL=http://localhost:6875 npm run test:integration
 
 On a Linux Docker host, `sh scripts/integration.sh` does all of the above (this is what CI runs).
 
+End-to-end tests run the plugin in a **real, throw-away Obsidian** (downloaded by [wdio-obsidian-service](https://github.com/jesse-r-s-hines/wdio-obsidian-service)) with a virtual display, against the same throw-away BookStack — everything inside Docker, nothing on the host's desktop:
+
+```sh
+sh scripts/integration.sh e2e      # tests in test/e2e/specs (also run in CI)
+```
+
 Layout:
 
 - `src/core/` — headless sync engine, BookStack API client, state store (no Obsidian dependency)
