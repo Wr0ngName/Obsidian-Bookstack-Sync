@@ -12,6 +12,7 @@ import {
 	isMobile,
 	modalText,
 	modify,
+	notices,
 	read,
 	setSetting,
 	startSyncNow,
@@ -54,7 +55,18 @@ describe("dialogs (real Obsidian)", () => {
 		await clickModalButton("Cancel (keep everything)");
 		await until(async () => (await modalText()) === "", "the dialog closes");
 		expect((await listPages()).map((p) => p.name).sort()).toEqual(["Details", "Intro"]);
-		if (!(await isMobile())) await until(async () => /⚠/.test(await statusBar()), "the status bar shows what waits");
+		if (!(await isMobile())) {
+			await until(async () => /⚠/.test(await statusBar()), "the status bar shows what waits");
+		} else {
+			// no status bar on phones: a notice says what now waits…
+			await until(async () => /nothing was deleted — \d+ deletion\(s\) wait for your confirmation/.test(await notices()), "the notice after Cancel");
+			// …and coming back to Obsidian later reminds of it (the 30-minute quiet time is skipped here)
+			await browser.executeObsidian(({ app }) => {
+				(app as any).plugins.plugins["bookstack-sync"].lastWaitingNotice = 0;
+				document.dispatchEvent(new Event("visibilitychange"));
+			});
+			await until(async () => /still waiting — \d+ deletion\(s\) waiting for your confirmation/.test(await notices()), "the reminder when coming back");
+		}
 		// the next automatic sync does not ask again
 		await backgroundSync();
 		await browser.pause(1000);

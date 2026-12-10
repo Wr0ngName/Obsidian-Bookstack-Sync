@@ -1,4 +1,4 @@
-import { Menu, normalizePath, Notice, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
+import { Menu, normalizePath, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import { ApiRole, BookStackClient, BookStackError, validateBaseUrl } from "./core/bookstack-api";
 import { PermissionsForm } from "./core/permissions";
 import { Conflict, PlannedDeletion, Resolution, runSync, SyncReport } from "./core/engine";
@@ -32,6 +32,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	private lastErrorShown = "";
 	/** problems already notified by a background sync (to notify only new ones) */
 	private lastProblemSig = "";
+	/** mobile (no status bar): when what is waiting was last shown in a notice */
+	private lastWaitingNotice = 0;
 
 	// Decisions asked for after an AUTOMATIC sync (the dialog opens once that sync is over, so
 	// syncing goes on meanwhile). An answer is applied by the follow-up sync only if it is still
@@ -71,6 +73,13 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.statusEl.setAttribute("aria-label", "BookStack sync — click to sync now");
 		this.registerDomEvent(this.statusEl, "click", () => void this.syncNow());
 		this.setStatus("idle");
+		// Mobile has no status bar: coming back to Obsidian repeats what is waiting (if anything).
+		const doc = typeof activeDocument !== "undefined" ? activeDocument : undefined; // (absent in headless tests)
+		if (doc) {
+			this.registerDomEvent(doc, "visibilitychange", () => {
+				if (doc.visibilityState === "visible") this.remindWaiting();
+			});
+		}
 
 		this.addCommand({ id: "batch-sync-notes", name: "Sync now", callback: () => void this.syncNow() });
 		this.addCommand({ id: "show-last-report", name: "Show last sync report", callback: () => this.showReport() });
@@ -464,12 +473,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (report.renamedOrMoved) parts.push(`${report.renamedOrMoved} moved/renamed`);
 		if (report.downloaded) parts.push(`${report.downloaded} file(s) downloaded`);
 		if (report.deletedLocal + report.deletedRemote) parts.push(`${report.deletedLocal + report.deletedRemote} deleted`);
-		const problems: string[] = [];
-		if (report.conflicts) problems.push(`${report.conflicts} conflict(s) waiting for your decision`);
-		if (report.skippedDeletions) problems.push(`${report.skippedDeletions} deletion(s) waiting for your confirmation`);
-		if (report.refused.length) problems.push(`${report.refused.length} refused by BookStack`);
-		if (report.notSynced.length) problems.push(`${report.notSynced.length} can't be synced where they are`);
-		if (report.errors.length) problems.push(`${report.errors.length} error(s)`);
+		const problems = this.problemsOf(report);
 		// background syncs repeat: only notify problems that are new since the last notice
 		const problemSig = JSON.stringify([
 			report.errors.map((e) => [e.path, e.message]),
@@ -484,7 +488,8 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (interactive || parts.length > 0 || newProblems) {
 			const all = [...parts, ...problems];
 			const msg = all.length ? all.join(", ") : "everything up to date";
-			new Notice(`BookStack Sync: ${msg}${problems.length ? ' — "Show last sync report" for details' : ""}`, problems.length ? 10000 : 4000);
+			new Notice(`BookStack Sync: ${msg}${problems.length ? this.problemHint(report) : ""}`, problems.length ? 10000 : 4000);
+			if (problems.length) this.lastWaitingNotice = Date.now();
 		}
 		const problemCount =
 			report.errors.length + report.refused.length + report.notSynced.length + report.conflicts + report.skippedDeletions;
@@ -494,6 +499,45 @@ export default class BookStackSyncPlugin extends Plugin {
 		// automatic sync: ask now (this sync is over, so syncing is not blocked while the dialog is open)
 		if (heldDeletion && !this.deletionDialogOpen) void this.askHeldDeletion(heldDeletion);
 		if (heldConflicts.length > 0 && !this.conflictDialogOpen) void this.askHeldConflicts(heldConflicts);
+	}
+
+	/** What the status bar's ⚠ stands for. */
+	private problemsOf(report: SyncReport): string[] {
+		const problems: string[] = [];
+		if (report.conflicts) problems.push(`${report.conflicts} conflict(s) waiting for your decision`);
+		if (report.skippedDeletions) problems.push(`${report.skippedDeletions} deletion(s) waiting for your confirmation`);
+		if (report.refused.length) problems.push(`${report.refused.length} refused by BookStack`);
+		if (report.notSynced.length) problems.push(`${report.notSynced.length} can't be synced where they are`);
+		if (report.errors.length) problems.push(`${report.errors.length} error(s)`);
+		return problems;
+	}
+
+	private problemHint(report: SyncReport): string {
+		const decide = report.conflicts || report.skippedDeletions ? '"Sync now" to decide, ' : "";
+		return ` — ${decide}"Show last sync report" for details`;
+	}
+
+	/** How long a reminder of what is waiting stays quiet after the previous one (mobile). */
+	static readonly WAITING_REMINDER_MS = 30 * 60 * 1000;
+
+	/**
+	 * Mobile has no status bar to keep showing what is waiting (a cancelled deletion, a skipped
+	 * conflict, refusals, errors): coming back to Obsidian shows it again in a notice, at most
+	 * every 30 minutes. Nothing waiting, nothing shown.
+	 */
+	remindWaiting(now = Date.now()): void {
+		if (!Platform.isMobile || !this.lastReport) return;
+		const problems = this.problemsOf(this.lastReport);
+		if (problems.length === 0 || now - this.lastWaitingNotice < BookStackSyncPlugin.WAITING_REMINDER_MS) return;
+		this.lastWaitingNotice = now;
+		new Notice(`BookStack Sync: still waiting — ${problems.join(", ")}${this.problemHint(this.lastReport)}`, 10000);
+	}
+
+	/** Mobile: right after "Cancel"/"Skip", say what now waits (the status bar does it on desktop). */
+	private noticeLeftWaiting(text: string): void {
+		if (!Platform.isMobile) return;
+		this.lastWaitingNotice = Date.now();
+		new Notice(`BookStack Sync: ${text}`, 10000);
 	}
 
 	private deletionReason(plan: PlannedDeletion[]): string {
@@ -508,6 +552,9 @@ export default class BookStackSyncPlugin extends Plugin {
 			const ok = await new ConfirmDeletionModal(this.app, d.plan, d.total, this.deletionReason(d.plan)).openAndWait();
 			if (!ok) {
 				this.dismissedDeletionSig = d.sig;
+				this.noticeLeftWaiting(
+					`nothing was deleted — ${d.total} deletion(s) wait for your confirmation; everything else keeps syncing. "Sync now" asks again.`,
+				);
 				return;
 			}
 			this.approvedDeletionSig = d.sig;
@@ -521,6 +568,7 @@ export default class BookStackSyncPlugin extends Plugin {
 	private async askHeldConflicts(list: Conflict[]): Promise<void> {
 		this.conflictDialogOpen = true;
 		let decided = false;
+		let skipped = 0;
 		try {
 			let applyAll: Resolution | null = null;
 			for (let i = 0; i < list.length; i++) {
@@ -532,14 +580,21 @@ export default class BookStackSyncPlugin extends Plugin {
 					if (ans.applyToAll) applyAll = ans.resolution;
 				}
 				const key = conflictKey(c);
-				if (res === "skip") this.dismissedConflicts.add(key);
-				else {
+				if (res === "skip") {
+					this.dismissedConflicts.add(key);
+					skipped++;
+				} else {
 					this.conflictAnswers.set(key, res);
 					decided = true;
 				}
 			}
 		} finally {
 			this.conflictDialogOpen = false;
+		}
+		if (skipped > 0) {
+			this.noticeLeftWaiting(
+				`${skipped} conflict(s) skipped — those notes stay as they are on both sides and are not synced until you choose. "Sync now" asks again.`,
+			);
 		}
 		if (decided) await this.scheduler.runNow(); // applies the answers (only to unchanged conflicts)
 	}

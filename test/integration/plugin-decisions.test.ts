@@ -7,7 +7,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import BookStackSyncPlugin from "../../src/main";
 import { BOOKSTACK_URL, makeClient, seedRemote, TOKEN_ID, TOKEN_SECRET, waitForBookStack, wipeBookStack } from "../support/harness";
-import { App, notices, openedModals, TFile } from "../support/obsidian-mock";
+import { App, notices, openedModals, Platform, TFile } from "../support/obsidian-mock";
 
 const api = makeClient();
 let app: App;
@@ -62,6 +62,7 @@ beforeEach(async () => {
 	openedModals.length = 0;
 });
 afterEach(() => {
+	Platform.isMobile = false;
 	plugin?.onunload();
 	(plugin as unknown as { unloadComponent(): void })?.unloadComponent();
 });
@@ -117,6 +118,56 @@ describe("mass deletion found by an automatic sync", () => {
 		expect(await pageNames()).toEqual(["Details", "Intro", "Keep"]);
 	});
 
+	it("mobile (no status bar): Cancel says what now waits, and coming back to Obsidian reminds of it (at most every 30 min)", async () => {
+		Platform.isMobile = true;
+		await massDelete();
+		await auto();
+		await until(() => openModal() !== undefined);
+		notices.length = 0;
+		openModal()!.settle(false);
+		await until(() => notices.length > 0);
+		expect(notices).toEqual([
+			'BookStack Sync: nothing was deleted — 3 deletion(s) wait for your confirmation; everything else keeps syncing. "Sync now" asks again.',
+		]);
+		// automatic syncs do not repeat it; coming back right away does not either
+		notices.length = 0;
+		await auto();
+		await quiet();
+		plugin.remindWaiting();
+		expect(notices).toEqual([]);
+		// coming back later: reminded, then quiet again for 30 minutes
+		const later = Date.now() + 31 * 60 * 1000;
+		plugin.remindWaiting(later);
+		expect(notices).toEqual([
+			'BookStack Sync: still waiting — 3 deletion(s) waiting for your confirmation — "Sync now" to decide, "Show last sync report" for details',
+		]);
+		plugin.remindWaiting(later + 60 * 1000);
+		expect(notices).toHaveLength(1);
+	});
+
+	it("desktop: no extra notices (the status bar shows what waits); mobile with nothing waiting: no reminder", async () => {
+		await massDelete();
+		await auto();
+		await until(() => openModal() !== undefined);
+		notices.length = 0;
+		openModal()!.settle(false);
+		await quiet();
+		plugin.remindWaiting(Date.now() + 60 * 60 * 1000);
+		expect(notices).toEqual([]);
+		expect(statusBar()).toMatch(/⚠ 3/);
+
+		Platform.isMobile = true;
+		const run = plugin.syncNow(); // asks again: Delete
+		await until(() => openModal() !== undefined);
+		openModal()!.settle(true);
+		await run;
+		await until(async () => (await pageNames()).join() === "Keep");
+		await auto();
+		notices.length = 0;
+		plugin.remindWaiting(Date.now() + 60 * 60 * 1000);
+		expect(notices).toEqual([]);
+	});
+
 	it("after Cancel, a different deletion list is asked about again", async () => {
 		await massDelete();
 		await auto();
@@ -167,6 +218,19 @@ describe("conflict found by an automatic sync", () => {
 		await until(() => modals().length === 2);
 		openModal()!.settle({ resolution: "local", applyToAll: false });
 		await until(async () => (await api.getPageContent(seed.p1.id)).markdown === "local side, edited again");
+	});
+
+	it("mobile (no status bar): Skip says what now waits", async () => {
+		Platform.isMobile = true;
+		await conflict();
+		await auto();
+		await until(() => openModal() !== undefined);
+		notices.length = 0;
+		openModal()!.settle({ resolution: "skip", applyToAll: false });
+		await until(() => notices.length > 0);
+		expect(notices).toEqual([
+			'BookStack Sync: 1 conflict(s) skipped — those notes stay as they are on both sides and are not synced until you choose. "Sync now" asks again.',
+		]);
 	});
 
 	it("an answer is not applied if the note changed while the dialog was open: asked again", async () => {

@@ -5,6 +5,7 @@
 - Fixed: images inserted with BookStack's editor were not downloaded. The editor shows a resized copy linked to the full image, `[![name](…/scaled-1680-/x.png)](…/x.png)`; the image is now downloaded (the original, not the resized copy) and shown from the vault, still clickable to the full image in BookStack. A page synced earlier gets its image the next time it changes in BookStack.
 - Fixed: a local image placed inside a link, `[![](pic.png)](https://…)`, was mistaken for a link to the picture when uploading.
 - Fixed (phones): the conflict dialog's buttons did not fit the screen and "Keep Obsidian version" was cut off; dialog buttons now wrap onto several lines, and the two versions of a conflict are shown one above the other.
+- Phones and tablets (no status bar): after "Cancel" on a deletion dialog or "Skip" on a conflict, a notice says what now waits and that "Sync now" asks again; while something waits (deletions, conflicts, refusals, errors), coming back to Obsidian shows it again in a notice, at most every 30 minutes. Nothing waiting, nothing shown.
 - More end-to-end tests in a real Obsidian, also in Obsidian's mobile mode: syncing (create, edit, rename and move with Obsidian updating links, delete), conflict and deletion dialogs from automatic syncs, the note status, the permissions dialog and the "Tags:" line conversion.
 
 ## 1.0.1
