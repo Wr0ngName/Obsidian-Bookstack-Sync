@@ -1,2 +1,4 @@
 .obsidian-cache/
 node_modules/
+# the test vaults' plugin settings (throw-away test token only) are fixtures
+!vaults/**/data.json

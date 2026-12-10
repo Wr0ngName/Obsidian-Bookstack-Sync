@@ -1,0 +1,11 @@
+{
+	"baseUrl": "http://bookstack",
+	"apiTokenId": "integrationtesttokenid",
+	"apiTokenSecret": "integrationtesttokensecret",
+	"syncMode": "manual",
+	"syncDirection": "both",
+	"hasRunBefore": true,
+	"logLevel": "info",
+	"syncTargets": ["Shelf"],
+	"syncRoot": ""
+}
