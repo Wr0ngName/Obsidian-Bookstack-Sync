@@ -128,6 +128,7 @@ describe("SyncScheduler", () => {
 				running--;
 			},
 			() => undefined,
+			{ setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms), clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>) },
 		);
 		const first = s.runNow();
 		const second = s.runNow();
@@ -149,6 +150,7 @@ describe("SyncScheduler", () => {
 				if (n === 1) throw new Error("boom");
 			},
 			(e) => errors.push(e),
+			{ setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms), clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>) },
 		);
 		await s.runNow();
 		expect(s.busy).toBe(false);

@@ -194,6 +194,15 @@ export class Vault {
 	cachedRead(f: TFile) {
 		return this.read(f);
 	}
+	getMarkdownFiles(): TFile[] {
+		return this.getFiles().filter((f) => f.extension === "md");
+	}
+	/** atomic read-modify-write, like Obsidian's Vault.process */
+	async process(f: TFile, fn: (data: string) => string): Promise<string> {
+		const next = fn(f.content);
+		if (next !== f.content) await this.modify(f, next);
+		return next;
+	}
 	async modify(f: TFile, content: string): Promise<void> {
 		if (this.items.get(f.path) !== f) throw new Error(`File gone: ${f.path}`);
 		f.content = content;
@@ -290,6 +299,21 @@ export class FileManager {
 	renameFile(f: TAbstractFile, newPath: string) {
 		return this.vault.rename(f, newPath);
 	}
+	/** default settings: wikilinks, shortest path; `useMarkdownLinks` switches like the user setting */
+	useMarkdownLinks = false;
+	metadataCache: MetadataCache | null = null;
+	generateMarkdownLink(file: TFile, source: string, subpath = "", alias = ""): string {
+		const text = this.metadataCache ? this.metadataCache.fileToLinktext(file, source, true) : file.path.replace(/\.md$/, "");
+		if (this.useMarkdownLinks) return `[${alias || file.basename}](${encodeURI(file.path)}${subpath ? `#${encodeURI(subpath.slice(1))}` : ""})`;
+		return `[[${text}${subpath}${alias ? `|${alias}` : ""}]]`;
+	}
+	/** Obsidian: follows the user's "Deleted files" setting; here it just records and deletes. */
+	trashed: string[] = [];
+	async trashFile(f: TAbstractFile): Promise<boolean> {
+		this.trashed.push(f.path);
+		await this.vault.trash(f, true);
+		return true;
+	}
 }
 
 export class MenuItem {
@@ -368,6 +392,9 @@ export class App {
 	metadataCache = new MetadataCache(this.vault);
 	workspace = new Workspace();
 	fileManager = new FileManager(this.vault);
+	constructor() {
+		this.fileManager.metadataCache = this.metadataCache;
+	}
 }
 
 // --------------------------------------------------------------- components
@@ -440,11 +467,30 @@ export class Modal {
 
 export class PluginSettingTab {
 	containerEl = el();
+	settingItems: unknown[] = [];
+	updates = 0;
+	domRefreshes = 0;
 	constructor(
 		public app: App,
 		public plugin: unknown,
 	) {}
 	display(): void {}
+	getSettingDefinitions(): unknown[] {
+		return [];
+	}
+	update(): void {
+		this.updates++;
+		this.settingItems = this.getSettingDefinitions();
+	}
+	refreshDomState(): void {
+		this.domRefreshes++;
+	}
+	getControlValue(key: string): unknown {
+		return (this.plugin as { settings: Record<string, unknown> }).settings[key];
+	}
+	setControlValue(key: string, value: unknown): void | Promise<void> {
+		(this.plugin as { settings: Record<string, unknown> }).settings[key] = value;
+	}
 }
 
 function chain(): any {

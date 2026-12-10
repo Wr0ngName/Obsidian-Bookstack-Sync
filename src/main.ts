@@ -2,12 +2,12 @@ import { Menu, normalizePath, Notice, Plugin, TAbstractFile, TFile, TFolder } fr
 import { ApiRole, BookStackClient, BookStackError, validateBaseUrl } from "./core/bookstack-api";
 import { PermissionsForm } from "./core/permissions";
 import { Conflict, PlannedDeletion, Resolution, runSync, SyncReport } from "./core/engine";
-import { hashText } from "./core/content";
+import { hashText, migrateLegacyFooter, visibleHash } from "./core/content";
 import { ConsoleLogger } from "./core/logger";
 import { SyncScheduler } from "./core/scheduler";
 import { loadState, StateStore } from "./core/state";
 import { ObsidianVault, obsidianTransport, SelfOps } from "./obsidian/adapters";
-import { ConfirmDeletionModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
+import { ConfirmDeletionModal, ConfirmModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
 import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
 import { normalizeRoot, RootedVault, rootAfterRename, toEnginePath } from "./core/rooted-vault";
@@ -26,6 +26,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	private intervalId: number | null = null;
 	private layoutReady = false;
 	private interactiveRequested = false;
+	/** the tag-line conversion is running: syncs wait for it */
+	private converting = false;
 	private lastReport: SyncReport | null = null;
 	private lastErrorShown = "";
 	/** problems already notified by a background sync (to notify only new ones) */
@@ -55,6 +57,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.scheduler = new SyncScheduler(
 			() => this.syncOnce(),
 			(e) => this.handleError(e),
+			{ setTimeout: (fn, ms) => window.setTimeout(fn, ms), clearTimeout: (h) => window.clearTimeout(h as number) },
 		);
 
 		this.noteStatusEl = this.addStatusBarItem();
@@ -112,8 +115,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	}
 
 	override onunload(): void {
-		if (this.unsyncableTimer !== null) clearTimeout(this.unsyncableTimer);
-		this.scheduler?.dispose();
+		if (this.unsyncableTimer !== null) window.clearTimeout(this.unsyncableTimer);
+		void this.scheduler?.dispose();
 		this.clearInterval();
 		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
 		void this.saveStateNow();
@@ -157,6 +160,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			tokenSecret: this.settings.apiTokenSecret,
 			transport: obsidianTransport,
 			logger: this.logger,
+			sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
 		});
 	}
 
@@ -293,11 +297,11 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (st?.kind !== "unsyncable") return;
 		// a folder move renames every note inside it: one notice for the lot, not one each
 		this.unsyncableQueue.push({ name: vaultPath.split("/").pop() ?? vaultPath, detail: st.detail });
-		if (this.unsyncableTimer === null) this.unsyncableTimer = setTimeout(() => this.flushUnsyncable(), 300);
+		if (this.unsyncableTimer === null) this.unsyncableTimer = window.setTimeout(() => this.flushUnsyncable(), 300);
 	}
 
 	private unsyncableQueue: { name: string; detail: string }[] = [];
-	private unsyncableTimer: ReturnType<typeof setTimeout> | null = null;
+	private unsyncableTimer: number | null = null;
 
 	private flushUnsyncable(): void {
 		this.unsyncableTimer = null;
@@ -351,6 +355,10 @@ export default class BookStackSyncPlugin extends Plugin {
 	}
 
 	private async syncOnce(): Promise<void> {
+		if (this.converting) {
+			this.scheduler.request(3000); // after the conversion (a "Sync now" stays requested)
+			return;
+		}
 		const interactive = this.interactiveRequested;
 		this.interactiveRequested = false;
 		const s = this.settings;
@@ -671,6 +679,61 @@ export default class BookStackSyncPlugin extends Plugin {
 			this.stateSaveTimer = null;
 			void this.saveStateNow();
 		}, 1000);
+	}
+
+	/**
+	 * Settings → "Move old Tags: lines into properties". Only on request: counts the notes that
+	 * still end with the pre-1.0 "Tags: #…" line, asks, then moves just those tags into the
+	 * tags property. Nothing else in the notes changes; BookStack is not modified.
+	 */
+	async convertTagLines(): Promise<void> {
+		if (this.scheduler.busy || this.converting) {
+			new Notice("BookStack Sync: a sync is running, try again when it has finished.");
+			return;
+		}
+		this.converting = true; // no sync starts meanwhile
+		try {
+			const root = this.settings.syncRoot;
+			const files = this.app.vault.getMarkdownFiles().filter((f) => root === "" || f.path.startsWith(`${root}/`));
+			const todo: TFile[] = [];
+			for (const f of files) if (migrateLegacyFooter(await this.app.vault.cachedRead(f)) !== null) todo.push(f);
+			if (todo.length === 0) {
+				new Notice('BookStack Sync: no note uses the old "Tags:" line.');
+				return;
+			}
+			const ok = await new ConfirmModal(
+				this.app,
+				"Move tags into properties?",
+				`${todo.length} note(s) end with the older "Tags: #…" line. Their tags will be moved into the tags property; nothing else in these notes changes, and BookStack is not modified.`,
+				"Move tags",
+			).openAndWait();
+			if (!ok) return;
+			let done = 0;
+			for (const f of todo) {
+				let before = "";
+				let after = "";
+				this.selfOps.expectChange(f.path);
+				await this.app.vault.process(f, (data) => {
+					before = data;
+					after = migrateLegacyFooter(data) ?? data;
+					return after;
+				});
+				if (after === before) continue;
+				done++;
+				// same tags, same text: the note stays in sync (no push, no revision in BookStack)
+				const e = this.syncState.getByPath(this.rel(f.path));
+				if (e && e.hash === hashText(before)) {
+					e.hash = hashText(after);
+					e.mtime = f.stat.mtime;
+					e.vhash = visibleHash(after);
+					this.syncState.dirty = true;
+				}
+			}
+			await this.saveStateNow();
+			new Notice(`BookStack Sync: tags moved into properties in ${done} note(s).`);
+		} finally {
+			this.converting = false;
+		}
 	}
 
 	async resetState(): Promise<void> {

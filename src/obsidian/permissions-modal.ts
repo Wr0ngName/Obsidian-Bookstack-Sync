@@ -78,7 +78,7 @@ export class PermissionsModal extends Modal {
 			tr.createEl("td", { text: name });
 			for (const a of actions) {
 				const td = tr.createEl("td", { cls: "bsync-center" });
-				const cb = td.createEl("input", { type: "checkbox" }) as HTMLInputElement;
+				const cb = td.createEl("input", { type: "checkbox" });
 				cb.checked = flags[a];
 				cb.disabled = disabled;
 				cb.setAttribute("aria-label", `${name}: ${LABEL[a]}`);

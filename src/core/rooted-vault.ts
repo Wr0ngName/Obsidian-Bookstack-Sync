@@ -154,4 +154,7 @@ export class RootedVault implements VaultAdapter {
 		const r = await this.inner.resolveLink(linkpath, this.v(fromPath));
 		return r === null ? null : this.e(r);
 	}
+	noteLink(path: string, fromPath: string, subpath: string, alias: string): Promise<string> {
+		return this.inner.noteLink(this.v(path), this.v(fromPath), subpath, alias);
+	}
 }

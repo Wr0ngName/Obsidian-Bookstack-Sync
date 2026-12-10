@@ -1,6 +1,6 @@
 # BookStack Sync — CI/CD
 #
-#   test        typecheck + unit tests                         (docker runner)
+#   test        typecheck + Obsidian review lint + unit tests                        (docker runner)
 #   integration full suite against a throw-away BookStack      (shell runner: needs `docker exec`)
 #   build       main.js + manifest.json artifacts              (docker runner)
 #   release     on tags: package registry upload + GitLab release with a ready-to-extract zip;
@@ -52,6 +52,8 @@ typecheck-and-unit:
   stage: test
   script:
     - npm run typecheck
+    # the same rules as Obsidian's community plugin review (eslint-plugin-obsidianmd)
+    - npm run lint
     - npx vitest run --project unit --reporter=default --reporter=junit --outputFile.junit=junit-unit.xml
   artifacts:
     when: always

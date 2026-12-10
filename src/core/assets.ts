@@ -66,7 +66,7 @@ export function findRemoteAssetRefs(markdown: string): RemoteAssetRef[] {
 	const re = PATTERNS[1];
 	re.lastIndex = 0;
 	for (const m of masked.matchAll(re)) {
-		let url = markdown.slice(m.index!, m.index! + m[0].length).match(/\]\(\s*<?([^)\s>]+)/)?.[1] ?? "";
+		let url = markdown.slice(m.index, m.index + m[0].length).match(/\]\(\s*<?([^)\s>]+)/)?.[1] ?? "";
 		url = url.trim();
 		if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
 		const isImage = m[0].startsWith("!");
@@ -96,7 +96,7 @@ export function assetKind(path: string): "image" | "file" {
 	return IMAGE_EXTENSIONS.has(extensionOf(path)) ? "image" : "file";
 }
 
-function isExternal(target: string): boolean {
+export function isExternal(target: string): boolean {
 	return /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("#") || target.startsWith("//");
 }
 
@@ -107,7 +107,7 @@ function isAssetTarget(linkpath: string): boolean {
 }
 
 /** Replace fenced code and inline code with same-length blanks so offsets stay valid. */
-function maskCode(body: string): string {
+export function maskCode(body: string): string {
 	const blank = (m: string) => m.replace(/[^\n]/g, " ");
 	return body.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, blank).replace(/`[^`\n]*`/g, blank);
 }
@@ -124,7 +124,7 @@ export function findAssetRefs(body: string): AssetRef[] {
 	for (const re of PATTERNS) {
 		re.lastIndex = 0;
 		for (const m of masked.matchAll(re)) {
-			const token = body.slice(m.index!, m.index! + m[0].length);
+			const token = body.slice(m.index, m.index + m[0].length);
 			let linkpath: string;
 			let label: string;
 			if (m[0].includes("[[")) {
@@ -150,7 +150,7 @@ export function findAssetRefs(body: string): AssetRef[] {
 				label = m[1] || (linkpath.split("/").pop() ?? linkpath);
 			}
 			if (!linkpath || !isAssetTarget(linkpath)) continue;
-			found.push({ index: m.index!, ref: { token, linkpath, label } });
+			found.push({ index: m.index, ref: { token, linkpath, label } });
 		}
 	}
 	return found.sort((a, b) => a.index - b.index).map((f) => f.ref);
@@ -174,9 +174,9 @@ export function toRemoteMarkdown(body: string, replacements: Map<string, string>
 	const hits: { start: number; end: number; text: string }[] = [];
 	for (const re of PATTERNS) {
 		for (const m of masked.matchAll(re)) {
-			const token = body.slice(m.index!, m.index! + m[0].length);
+			const token = body.slice(m.index, m.index + m[0].length);
 			const rep = replacements.get(token);
-			if (rep !== undefined) hits.push({ start: m.index!, end: m.index! + m[0].length, text: rep });
+			if (rep !== undefined) hits.push({ start: m.index, end: m.index + m[0].length, text: rep });
 		}
 	}
 	hits.sort((a, b) => a.start - b.start);
@@ -199,8 +199,12 @@ export function toLocalMarkdown(markdown: string, assets: AssetRecord[] | undefi
 	for (const a of assets) {
 		if (isMarker(a) || a.id === 0) continue;
 		const url = escapeRe(a.url);
-		const re = a.kind === "image" ? new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g") : new RegExp(`(?<!!)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g");
-		out = out.replace(re, () => a.token);
+		if (a.kind === "image") {
+			out = out.replace(new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g"), () => a.token);
+		} else {
+			// a link, not an image embed (no lookbehind: older iOS cannot run it)
+			out = out.replace(new RegExp(`(!?)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g"), (m: string, bang: string) => (bang ? m : a.token));
+		}
 	}
 	return out;
 }

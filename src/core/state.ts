@@ -37,6 +37,16 @@ export interface Entry {
 	rhash?: string;
 	/** Pages: files embedded/linked by the note and uploaded to BookStack. */
 	assets?: AssetRecord[];
+	/** Pages: exact BookStack tags by their Obsidian spelling (lower-case), so they round-trip unchanged. */
+	tagNames?: Record<string, { name: string; value: string }>;
+	/** Pages: hash of what the note shows BookStack (text + tags) at last sync; other properties excluded. */
+	vhash?: string;
+	/** Pages: note links converted at the last sync (local token ⇄ BookStack text), for exact round trips. */
+	links?: { local: string; remote: string }[];
+	/** Pages: what the note's links resolved to at the last sync (a change calls for a re-push). */
+	linkDeps?: { linkpath: string; path: string | null; id: number | null }[];
+	/** Pages: pages the BookStack text links to that were not synced at the last pull. */
+	remoteUnresolved?: number[];
 	/** A case-only rename in progress (via a temporary name): finished by the next run if interrupted. */
 	pendingRename?: { tmp: string; to: string };
 	/** Books: created by us, not yet confirmed on their shelf (`parent`). Retried every run. */

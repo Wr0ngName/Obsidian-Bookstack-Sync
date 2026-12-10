@@ -13,7 +13,7 @@ const PNG2 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQV
 const admin = makeClient();
 const EDITOR_ROLE = 2; // BookStack's default Editor role
 const INTRO = "Shelf/Book A/Intro.md";
-const INTRO_TEXT = "# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n";
+const INTRO_TEXT = "---\ntags:\n  - topic/getting_started\n---\n# Hello\n\nSome **text**.\n";
 let ctx: Ctx;
 let seed: Awaited<ReturnType<typeof seedRemote>>;
 

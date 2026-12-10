@@ -1,7 +1,7 @@
 /** Path / name helpers. Vault paths are always '/'-separated and relative (no leading '/'). */
 
 const INVALID = /[\\/*"<>:|?]/g; // kept identical to v1 so existing files keep matching
-// eslint-disable-next-line no-control-regex
+// eslint-disable-next-line no-control-regex -- matching control characters is the point: they are invalid in file names
 const CONTROL = /[\u0000-\u001f\u007f]/g;
 const MAX_SEGMENT = 200;
 
@@ -29,7 +29,7 @@ export function normalizePath(p: string): string {
  * the sync folder, and losing it would make an outside path look like an inside one.
  */
 export function normalizeEnginePath(p: string): string {
-	const outside = /^[\/]/.test(p);
+	const outside = p.startsWith("/");
 	const inner = normalizePath(p);
 	return outside && inner !== "" ? "/" + inner : inner;
 }

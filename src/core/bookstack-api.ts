@@ -62,10 +62,14 @@ export interface ApiPage {
 	updated_at: string;
 	revision_count?: number;
 	editor?: string;
+	slug?: string;
+	book_slug?: string;
 }
 export interface ApiPageDetail extends ApiPage {
 	markdown?: string;
 	html?: string;
+	/** the HTML as stored (heading anchors, includes not expanded) */
+	raw_html?: string;
 	tags?: { name: string; value: string; order?: number }[];
 }
 
@@ -124,6 +128,8 @@ export interface PageContent {
 	markdown: string;
 	tags: ApiTag[];
 	rev: string;
+	/** stored HTML: BookStack's heading anchors */
+	rawHtml: string;
 }
 
 export interface ClientOptions {
@@ -135,7 +141,8 @@ export interface ClientOptions {
 	/** Retries for 429 / 5xx / network failures. */
 	maxRetries?: number;
 	/** Injected for tests. */
-	sleep?: (ms: number) => Promise<void>;
+	/** Waits between retries. Supplied by the host (Obsidian: window timers; tests: Node timers). */
+	sleep: (ms: number) => Promise<void>;
 	/** Upper bound for a single back-off wait. */
 	maxBackoffMs?: number;
 }
@@ -183,7 +190,7 @@ export class BookStackClient {
 		this.transport = opts.transport;
 		this.log = opts.logger ?? silentLogger;
 		this.maxRetries = opts.maxRetries ?? 4;
-		this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+		this.sleep = opts.sleep;
 		this.maxBackoffMs = opts.maxBackoffMs ?? 60000;
 	}
 
@@ -260,8 +267,8 @@ export class BookStackClient {
 			let message = `HTTP ${status}`;
 			let details: unknown;
 			try {
-				const parsed = JSON.parse(res.text);
-				if (parsed?.error?.message) message = parsed.error.message;
+				const parsed = JSON.parse(res.text) as { error?: { message?: unknown; validation?: unknown } } | null;
+				if (typeof parsed?.error?.message === "string" && parsed.error.message) message = parsed.error.message;
 				details = parsed?.error?.validation;
 			} catch {
 				/* not JSON */
@@ -357,7 +364,19 @@ export class BookStackClient {
 			markdown,
 			tags: (page.tags ?? []).map((t) => ({ name: t.name, value: t.value ?? "" })),
 			rev: pageRev(page),
+			rawHtml: page.raw_html ?? page.html ?? "",
 		};
+	}
+
+	/** BookStack's own address (APP_URL), if this version tells it (GET /api/system). */
+	async systemBaseUrl(): Promise<string | undefined> {
+		try {
+			const s = await this.request<{ base_url?: string }>("GET", "system");
+			return typeof s?.base_url === "string" && s.base_url !== "" ? s.base_url.replace(/\/+$/, "") : undefined;
+		} catch (err) {
+			if (err instanceof BookStackError && err.fatal) throw err;
+			return undefined; // older BookStack: only the configured address is recognised
+		}
 	}
 
 	// --------------------------------------------------------------- writing

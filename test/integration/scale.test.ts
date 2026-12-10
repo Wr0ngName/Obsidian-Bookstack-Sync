@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { BookStackClient } from "../../src/core/bookstack-api";
-import { createFetchTransport } from "../../src/core/http";
+import { createFetchTransport } from "../support/fetch-transport";
 import { BOOKSTACK_URL, changes, Ctx, makeClient, makeCtx, TOKEN_ID, TOKEN_SECRET, waitForBookStack, wipeBookStack } from "../support/harness";
 
 let ctx: Ctx;
@@ -44,6 +44,7 @@ describe("scale (≈ the size of a real vault)", () => {
 			baseUrl: BOOKSTACK_URL,
 			tokenId: TOKEN_ID,
 			tokenSecret: TOKEN_SECRET,
+			sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 			transport: (req) => {
 				requests++;
 				return fetchT(req);

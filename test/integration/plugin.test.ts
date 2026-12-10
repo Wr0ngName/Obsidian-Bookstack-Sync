@@ -5,6 +5,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { App, Menu, notices, openedModals, TFile } from "../support/obsidian-mock";
 import BookStackSyncPlugin from "../../src/main";
+import { hashText } from "../../src/core/content";
 import { BOOKSTACK_URL, makeClient, seedRemote, TOKEN_ID, TOKEN_SECRET, waitForBookStack, wipeBookStack } from "../support/harness";
 
 const MANIFEST = { id: "bookstack-sync", dir: ".obsidian/plugins/bookstack-sync", version: "test" };
@@ -124,6 +125,72 @@ describe("plugin end-to-end", () => {
 		expect(notices.some((n) => /run "Sync now"/.test(n))).toBe(false);
 		(openedModals[0] as { settle(v: unknown): void }).settle({ resolution: "remote", applyToAll: false });
 		await until(() => app.vault.text("Shelf/Book A/Chapter 1/Details.md") === "remote side\n");
+	});
+
+	it("links pulled from BookStack follow the user's link settings (wikilinks on or off)", async () => {
+		const { p1, p2 } = await seedRemote(api, "Shelf");
+		await api.updatePage(p1.id, { markdown: `See [the details](/link/${p2.id}).` });
+		await start(settings());
+		await within(plugin.syncNow());
+		expect(app.vault.text("Shelf/Book A/Intro.md")).toContain("See [[Details|the details]].");
+
+		// "Use [[Wikilinks]]" turned off: a NEW link from BookStack is written as a markdown link;
+		// the link already in the note is never rewritten
+		await api.updatePage(p1.id, { markdown: `See [the details](/link/${p2.id}), [more](/link/${p2.id}).` });
+		app.fileManager.useMarkdownLinks = true;
+		await within(plugin.syncNow());
+		expect(app.vault.text("Shelf/Book A/Intro.md")).toContain(
+			"See [[Details|the details]], [more](Shelf/Book%20A/Chapter%201/Details.md).",
+		);
+		// a local edit: both go back to BookStack exactly as BookStack had them
+		const f = app.vault.getAbstractFileByPath("Shelf/Book A/Intro.md") as TFile;
+		await app.vault.modify(f, app.vault.text("Shelf/Book A/Intro.md")!.replace("See", "Please see"));
+		await within(plugin.syncNow());
+		expect((await api.getPageContent(p1.id)).markdown).toBe(`Please see [the details](/link/${p2.id}), [more](/link/${p2.id}).`);
+	});
+
+	it('old "Tags:" lines are converted only from the settings, after showing the count and asking', async () => {
+		const { p1 } = await seedRemote(api, "Shelf");
+		await start(settings());
+		await within(plugin.syncNow());
+		// what an earlier version left: the Tags: line, recorded as in sync
+		const path = "Shelf/Book A/Intro.md";
+		const legacy = "# Hello\n\nSome **text**.\n\nTags: #topic/getting_started\n";
+		const f = app.vault.getAbstractFileByPath(path) as TFile;
+		await app.vault.modify(f, legacy);
+		const st = (plugin as unknown as { syncState: { getByPath(p: string): Record<string, unknown> } }).syncState;
+		const e = st.getByPath(path);
+		e.hash = hashText(legacy);
+		e.mtime = f.stat.mtime;
+		delete e.vhash;
+		const rev = (await api.getPage(p1.id)).revision_count;
+
+		await within(plugin.syncNow());
+		expect(app.vault.text(path)).toBe(legacy); // a sync never converts it
+		expect((await api.getPage(p1.id)).revision_count).toBe(rev);
+
+		openedModals.length = 0;
+		const declined = plugin.convertTagLines();
+		await until(() => openedModals.length > 0);
+		expect(openedModals[0].constructor.name).toBe("ConfirmModal");
+		(openedModals[0] as { close(): void }).close(); // Cancel / Esc
+		await within(declined);
+		expect(app.vault.text(path)).toBe(legacy);
+
+		openedModals.length = 0;
+		notices.length = 0;
+		const confirmed = plugin.convertTagLines();
+		await until(() => openedModals.length > 0);
+		(openedModals[0] as { settle(v: boolean): void }).settle(true);
+		await within(confirmed);
+		expect(app.vault.text(path)).toBe("---\ntags:\n  - topic/getting_started\n---\n# Hello\n\nSome **text**.\n");
+		expect(notices.join("\n")).toMatch(/tags moved into properties in 1 note/);
+		await within(plugin.syncNow());
+		expect((await api.getPage(p1.id)).revision_count).toBe(rev); // BookStack not modified
+
+		notices.length = 0;
+		await within(plugin.convertTagLines());
+		expect(notices.join("\n")).toMatch(/no note uses the old "Tags:" line/);
 	});
 
 	it("closing the conflict dialog with Esc skips instead of hanging", async () => {

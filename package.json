@@ -1,6 +1,6 @@
 {
 	"name": "bookstack-sync",
-	"version": "2.0.1",
+	"version": "1.0.0",
 	"description": "Two-way sync between an Obsidian vault and a BookStack instance",
 	"main": "main.js",
 	"author": "Wr0ng.Name",
@@ -11,18 +11,22 @@
 		"dev": "node esbuild.config.mjs",
 		"build": "npm run typecheck && node esbuild.config.mjs production",
 		"typecheck": "tsc --noEmit",
+		"lint": "eslint --max-warnings 0 .",
 		"test": "vitest run --project unit",
 		"test:integration": "vitest run --project integration",
 		"test:all": "vitest run",
 		"version": "node version-bump.mjs && git add manifest.json versions.json"
 	},
 	"devDependencies": {
+		"@eslint/js": "^9.39.5",
 		"@types/node": "^22.10.0",
-		"builtin-modules": "^4.0.0",
 		"esbuild": "^0.25.0",
-		"obsidian": "^1.8.7",
+		"eslint": "^9.39.5",
+		"eslint-plugin-obsidianmd": "^0.6.0",
+		"obsidian": "^1.16.0",
 		"tslib": "^2.8.1",
 		"typescript": "^5.7.2",
+		"typescript-eslint": "^8.75.0",
 		"vitest": "^3.0.0"
 	}
 }
