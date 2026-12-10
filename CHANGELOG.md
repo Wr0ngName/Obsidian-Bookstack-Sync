@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Fixed: "Test connection" in the settings froze Obsidian entirely (Obsidian 1.13+ opens Settings in its own window; a promise in the button handler resolved to an Obsidian component, which has a then() method, and waited on it forever). A lint rule now forbids the pattern.
+- The plugin is now also tested in a real Obsidian (end-to-end tests in a throw-away Obsidian, in CI).
+
 ## 1.0.0
 
 First public release, listed in Obsidian's community plugins directory. Requires Obsidian 1.13 or later.

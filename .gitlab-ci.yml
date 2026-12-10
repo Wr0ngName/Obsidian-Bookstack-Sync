@@ -87,6 +87,27 @@ integration:
     max: 1
     when: [runner_system_failure, job_execution_timeout]
 
+# The plugin in a REAL, throw-away Obsidian (wdio-obsidian-service, virtual display) against
+# its own throw-away BookStack: what the in-memory Obsidian mock cannot show (settings
+# window, real UI events). Obsidian downloads are cached in a docker volume on the runner.
+e2e:
+  stage: integration
+  tags: [shell]
+  resource_group: bookstack-integration
+  variables:
+    GIT_CLEAN_FLAGS: none
+  before_script:
+    - docker run --rm -v "$CI_PROJECT_DIR:/app" alpine chown -R "$(id -u):$(id -g)" /app || true
+    - git clean -ffdx -e .npm/ || true
+  script:
+    - sh scripts/integration.sh e2e
+  after_script:
+    - docker rm -f "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
+    - docker network rm "bsync-net-$CI_JOB_ID" >/dev/null 2>&1 || true
+  retry:
+    max: 1
+    when: [runner_system_failure]
+
 build:
   extends: .node
   stage: build

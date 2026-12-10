@@ -2,6 +2,7 @@
 # Run the integration suite against a throw-away BookStack (plain docker, no compose).
 #
 #   sh scripts/integration.sh            # from the repo root, on a Linux docker host
+#   sh scripts/integration.sh e2e        # same BookStack, tests in a real Obsidian (test/e2e)
 #
 # Containers/network are suffixed with $CI_JOB_ID so concurrent jobs on a shared
 # shell runner never collide, and are always removed on exit.
@@ -14,6 +15,7 @@ BS="bsync-bs-$ID"
 BOOKSTACK_IMAGE="${BOOKSTACK_IMAGE:-lscr.io/linuxserver/bookstack:v26.09.3-ls302}"
 MARIADB_IMAGE="${MARIADB_IMAGE:-mariadb:11.8}"
 NODE_IMAGE="${NODE_IMAGE:-node:22-bookworm-slim}"
+E2E_IMAGE="${E2E_IMAGE:-node:22-bookworm}"
 
 cleanup() {
 	status=$?
@@ -68,6 +70,27 @@ done
 docker cp docker/bootstrap-roles.php "$BS":/tmp/bootstrap-roles.php
 docker exec "$BS" php /app/www/artisan tinker /tmp/bootstrap-roles.php | grep -q ROLES_READY
 echo "BookStack ready, API tokens created."
+
+if [ "${1:-}" = "e2e" ]; then
+	# The plugin in a REAL, throw-away Obsidian (downloaded by wdio-obsidian-service) with a
+	# virtual display, against this BookStack. Nothing runs on the host's desktop.
+	# Obsidian downloads are kept in a docker volume between runs.
+	docker run --rm --network "$NET" --shm-size=1g \
+		-e OBSIDIAN_CACHE=/cache -v bsync-obsidian-cache:/cache \
+		-e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+		-v "$PWD:/app" -w /app \
+		"$E2E_IMAGE" \
+		sh -c '
+			set -e
+			trap "chown -R \$HOST_UID:\$HOST_GID /app" EXIT  # no root-owned files left in the checkout
+			apt-get update -qq >/dev/null
+			apt-get install -y -qq --no-install-recommends xvfb xauth libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libgtk-3-0 libasound2 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libxss1 libxtst6 libsecret-1-0 libnotify4 >/dev/null
+			npm ci --no-audit --no-fund >/dev/null && npm run build
+			cd test/e2e && npm install --no-audit --no-fund >/dev/null
+			xvfb-run -a npx wdio run ./wdio.conf.mts
+		'
+	exit 0
+fi
 
 # Run as the invoking user so no root-owned files are left in the checkout.
 docker run --rm --network "$NET" \
