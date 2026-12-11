@@ -61,7 +61,25 @@ describe("inline tags", () => {
 			"#in_fence",
 			"```",
 		].join("\n");
-		expect(inlineTags(body).map(encodeTag)).toEqual(["#idea", "#multi/level", "#paren"]);
+		// "(#paren)" is not a tag for Obsidian (its own parser, see test/e2e/specs/tags.e2e.ts)
+		expect(inlineTags(body).map(encodeTag)).toEqual(["#idea", "#multi/level"]);
+	});
+
+	it("follows Obsidian: after formatting marks yes, after other punctuation no; emoji; not in HTML comments", () => {
+		const body =
+			"**#bold** _#italic_ __#strong__ #under_score ==#high== ~~#strike~~ #🚀rocket [#inbracket] (#paren) {#brace} ,#comma #trail/ <!-- #hidden --> %% #shown %%";
+		expect(inlineTags(body).map(encodeTag)).toEqual([
+			"#bold",
+			"#italic",
+			"#strong",
+			"#under_score",
+			"#high",
+			"#strike",
+			"#🚀rocket",
+			"#inbracket",
+			"#trail",
+			"#shown",
+		]);
 	});
 });
 

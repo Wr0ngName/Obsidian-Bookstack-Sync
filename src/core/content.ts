@@ -15,10 +15,15 @@
 import type { ApiTag } from "./bookstack-api";
 
 const FOOTER_RE = /^Tags:((?:\s+#\S+)*)\s*$/;
-// Obsidian-style inline tag: preceded by start/space/punctuation, at least one non-digit.
-const INLINE_TAG_RE = /(^|[\s,;(])#([\p{L}\p{N}_\-/]+)/gu;
+// What Obsidian itself takes as a tag (verified against its own parser, getAllTags, in
+// test/e2e/specs/tags.e2e.ts): letters, digits, marks, emoji, "_", "-", "/"; the "#" at the
+// start of a line, after a space, after "[" or right after formatting marks (**#bold**, _#i_,
+// ==#h==, ~~#s~~) — not after other punctuation ("(#x", ",#x", "{#x" are not tags). At least
+// one non-digit.
+const TAG_CHARS = "\\p{L}\\p{N}\\p{M}\\p{Extended_Pictographic}_\\-/";
+const INLINE_TAG_RE = new RegExp(`(^|[\\s*_=~[])#([${TAG_CHARS}]+)`, "gu");
 const TAG_KEY_RE = /^(tags|tag)\s*:(.*)$/;
-const PLAIN_TAG_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_\-/]*$/u;
+const PLAIN_TAG_RE = new RegExp(`^[${TAG_CHARS.replace("\\-/", "")}][${TAG_CHARS}]*$`, "u");
 
 /** Canonical text form used for every comparison and hash. */
 export function normalizeText(text: string): string {
@@ -34,7 +39,7 @@ export function tagText(tag: ApiTag): string {
 		s
 			.trim()
 			.replace(/\s+/g, "_")
-			.replace(keepSlash ? /[^\p{L}\p{N}_\-/]/gu : /[^\p{L}\p{N}_-]/gu, "_");
+			.replace(new RegExp(`[^${keepSlash ? TAG_CHARS : TAG_CHARS.replace("/", "")}]`, "gu"), "_");
 	const name = enc(tag.name, false);
 	const value = enc(tag.value ?? "", true);
 	return value ? `${name}/${value}` : name;
@@ -109,13 +114,22 @@ function stripCode(body: string): string {
 	return body
 		.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, "")
 		.replace(/`[^`\n]*`/g, "")
+		.replace(/<!--[\s\S]*?-->/g, "") // Obsidian ignores tags in HTML comments (not in %% comments)
 		.replace(/\]\([^)\n]*\)/g, "]"); // [text](#heading) is a link, not a tag
 }
 
 function inlineTokens(body: string): string[] {
 	const out: string[] = [];
-	for (const m of stripCode(body).matchAll(INLINE_TAG_RE)) {
-		const raw = m[2].replace(/\/+$/, "");
+	const text = stripCode(body);
+	for (const m of text.matchAll(INLINE_TAG_RE)) {
+		let raw = m[2];
+		if (m[1] === "_") {
+			// _#italic_ / __#strong__: the closing underscores end the emphasis, not the tag
+			let open = 0;
+			for (let k = m.index + m[1].length - 1; k >= 0 && text[k] === "_"; k--) open++;
+			raw = raw.replace(new RegExp(`_{1,${open}}$`), "");
+		}
+		raw = raw.replace(/\/+$/, "");
 		if (!/[^\d/]/.test(raw)) continue; // purely numeric is not a tag (#123)
 		out.push(raw);
 	}

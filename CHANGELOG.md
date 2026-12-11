@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Tags written in the text now follow Obsidian's own rules exactly (checked against Obsidian's tag parser in a real Obsidian): tags right after formatting marks (`**#bold**`, `_#italic_`, `==#highlight==`, `~~#strike~~`), after `[`, and emoji tags (`#🚀rocket`) are now sent to BookStack; `(#x)`, `,#x`, `;#x` and tags inside HTML comments, which Obsidian does not count, no longer are. Upgrading changes no note: a note is sent with its corrected tags the next time you edit it, and a BookStack tag Obsidian no longer sees in the text appears in the note's `tags` property at the next download, so nothing is lost.
+
 ## 1.0.3
 
 - Fixed: an image downloaded into a folder whose name has "&" (e.g. a book "DIY & Handcrafting") was "not found" in Obsidian. Markdown links to downloaded files were fully percent-encoded ("&" as "%26"), which Obsidian does not read back. They are now written the way Obsidian follows (verified in a real Obsidian: spaces, "%", brackets, parentheses and accents encoded; "&" and the like kept). Links written that way by earlier versions are repaired in the notes by the next sync — only those exact links, BookStack unchanged — and the sync notice says how many.
