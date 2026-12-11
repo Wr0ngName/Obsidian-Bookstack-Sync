@@ -3,13 +3,14 @@
  * a note that cannot sync, the permissions dialog, and the settings' "Move old Tags: lines".
  */
 import { $, browser, expect } from "@wdio/globals";
-import { seed, wipe } from "../support/bookstack";
+import { bs, seed, wipe } from "../support/bookstack";
 import { buttonsOffScreen, clickModalButton, clickWhenStill, create, isMobile, modalText, notices, openNote, read, statusBar, syncNow, until } from "../support/obsidian";
 
 describe("what the user sees (real Obsidian)", () => {
+	let introId = 0;
 	before(async () => {
 		await wipe();
-		await seed();
+		introId = (await seed()).intro.id;
 		await syncNow();
 	});
 
@@ -38,6 +39,48 @@ describe("what the user sees (real Obsidian)", () => {
 		expect(await buttonsOffScreen()).toEqual([]);
 		await clickModalButton("Cancel");
 		await until(async () => (await modalText()) === "", "the dialog closes");
+	});
+
+	/** what BookStack says about the page's permissions (admin token) */
+	const inheriting = async () => (await bs<{ fallback_permissions: { inheriting: boolean } }>("GET", `content-permissions/page/${introId}`)).fallback_permissions.inheriting;
+
+	/** Open the dialog from the command, turn "Everyone else: inherit" over, save, wait for BookStack. */
+	async function flipInheritAndSave(expectInheriting: boolean): Promise<string> {
+		await openNote("Shelf/Book A/Intro.md");
+		await browser.executeObsidian(({ app }) => (app as any).commands.executeCommandById("bookstack-sync:bookstack-permissions"));
+		await until(async () => (await modalText()).includes("BookStack permissions"), "the permissions dialog");
+		const text = await modalText();
+		await clickWhenStill($(".modal .checkbox-container"));
+		await clickModalButton("Save");
+		await until(async () => (await inheriting()) === expectInheriting, "BookStack has the saved permissions");
+		await until(async () => (await modalText()) === "", "the dialog closes after saving");
+		return text;
+	}
+
+	it('permissions with a NON-admin token (may manage permissions, not "Manage roles"): the dialog opens, says why other roles cannot be added, and saves', async () => {
+		await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins["bookstack-sync"];
+			(app as any).secretStorage.setSecret(p.settings.apiTokenSecretName, "permmanagertokensecret");
+			p.settings.apiTokenId = "permmanagertokenid";
+			await p.saveSettings();
+		});
+		try {
+			expect(await inheriting()).toBe(true);
+			const text = await flipInheritAndSave(false);
+			expect(text).toContain(`Adding other roles requires the API token's user to have the "Manage roles" permission`);
+		} finally {
+			await browser.executeObsidian(async ({ app }) => {
+				const p = (app as any).plugins.plugins["bookstack-sync"];
+				(app as any).secretStorage.setSecret(p.settings.apiTokenSecretName, "integrationtesttokensecret");
+				p.settings.apiTokenId = "integrationtesttokenid";
+				await p.saveSettings();
+			});
+		}
+	});
+
+	it("permissions: changed in the dialog and saved, BookStack has them (admin token)", async () => {
+		expect(await inheriting()).toBe(false); // as the previous test left it
+		await flipInheritAndSave(true);
 	});
 
 	it('"Move old Tags: lines into properties" asks with the count, then converts', async () => {

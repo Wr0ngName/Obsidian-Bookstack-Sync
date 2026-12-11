@@ -734,22 +734,34 @@ export default class BookStackSyncPlugin extends Plugin {
 		const api = this.makeClient();
 		try {
 			const current = await api.getPermissions(entry.type, entry.id);
+			// Listing ALL roles needs BookStack's "Manage roles" permission, which a user who may
+			// manage an item's permissions often lacks: then the dialog shows the roles already set
+			// on the item (and says why others cannot be added) — it must still open.
 			let roles: ApiRole[] | null = null;
 			try {
 				roles = await api.listRoles();
 			} catch (e) {
-				if (!(e instanceof BookStackError && e.kind === "auth")) throw e;
+				if (!(e instanceof BookStackError && (e.kind === "auth" || e.kind === "forbidden"))) throw e;
 			}
 			const form = new PermissionsForm(entry.type, current, roles);
 			const modal = new PermissionsModal(this.app, form, entry.name, async (f) => {
-				await api.setPermissions(entry.type, entry.id, f.toPayload());
+				try {
+					await api.setPermissions(entry.type, entry.id, f.toPayload());
+				} catch (e) {
+					if (e instanceof BookStackError && e.kind === "forbidden") {
+						throw new Error("BookStack refused the change: the API token's user may not change the permissions of this item.");
+					}
+					throw e;
+				}
 			});
 			modal.open();
 			return modal;
 		} catch (e) {
+			// "forbidden" here: reading THIS item's permissions was refused; "auth": the token itself
+			// (wrong, missing on this device, or no API access) — its message says which
 			const msg =
-				e instanceof BookStackError && (e.kind === "auth" || e.kind === "forbidden")
-					? "the API token's user is not allowed to manage permissions of this item"
+				e instanceof BookStackError && e.kind === "forbidden"
+					? `the API token's user may not manage the permissions of this ${entry.type === "bookshelf" ? "shelf" : entry.type} (in BookStack, that needs the "Manage all … permissions" role permission, or "Manage own" on items they own)`
 					: (e as Error).message;
 			new Notice(`BookStack: cannot open permissions — ${msg}`, 10000);
 			return null;

@@ -22,6 +22,8 @@ $profiles = [
     'noupdate' => ['T No Update', array_values(array_filter($editorPerms, fn($p) => !str_contains($p, '-update-')))],
     // may create books but neither put them on a shelf nor delete them again
     'noshelfnodelete' => ['T No Shelf No Delete', array_values(array_filter($editorPerms, fn($p) => !str_starts_with($p, 'bookshelf-update') && !str_contains($p, '-delete-')))],
+    // may manage item permissions, but not "Manage roles" (so cannot list all roles) — a usual non-admin manager
+    'permmanager' => ['T Permission Manager', array_values(array_unique(array_merge($editorPerms, ['restrictions-manage-all', 'restrictions-manage-own'])))],
 ];
 
 foreach ($profiles as $key => [$roleName, $perms]) {
