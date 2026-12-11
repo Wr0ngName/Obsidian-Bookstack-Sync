@@ -18,6 +18,9 @@ export async function bs<T = any>(method: string, path: string, body?: unknown):
 export async function wipe(): Promise<void> {
 	for (const b of (await bs<{ data: { id: number }[] }>("GET", "books?count=500")).data) await bs("DELETE", `books/${b.id}`);
 	for (const s of (await bs<{ data: { id: number }[] }>("GET", "shelves?count=500")).data) await bs("DELETE", `shelves/${s.id}`);
+	// chapters/pages left without a book by an interrupted run would show up in every later test
+	for (const c of (await bs<{ data: { id: number }[] }>("GET", "chapters?count=500")).data) await bs("DELETE", `chapters/${c.id}`);
+	for (const p of (await bs<{ data: { id: number }[] }>("GET", "pages?count=500")).data) await bs("DELETE", `pages/${p.id}`);
 }
 
 /** Shelf / Book A / (Intro, Chapter 1 / Details) — the same layout as the integration tests. */
@@ -51,6 +54,17 @@ export const pageByName = async (name: string) => {
 	return p ? getPage(p.id) : undefined;
 };
 export const updatePage = (id: number, data: Record<string, unknown>) => bs("PUT", `pages/${id}`, data);
+
+export const createShelf = (name: string, books: number[]) => bs<{ id: number }>("POST", "shelves", { name, books });
+export const createBook = (name: string) => bs<{ id: number }>("POST", "books", { name });
+export const createChapter = (bookId: number, name: string) => bs<{ id: number }>("POST", "chapters", { book_id: bookId, name });
+export const createPage = (where: { book_id: number } | { chapter_id: number }, name: string, markdown: string) =>
+	bs<{ id: number; slug: string; book_slug: string }>("POST", "pages", { ...where, name, markdown });
+/** The anchor BookStack gave the first heading of a page (what its editor links to). */
+export async function firstHeadingAnchor(pageId: number): Promise<string> {
+	const html = (await bs<{ html: string }>("GET", `pages/${pageId}`)).html;
+	return /id="(bkmrk-[^"]+)"/.exec(html)?.[1] ?? "";
+}
 
 /** a 1×1 PNG */
 export const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64");

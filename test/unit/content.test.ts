@@ -15,7 +15,7 @@ import {
 	tagText,
 	visibleHash,
 } from "../../src/core/content";
-import { basename, dirname, rebase, sanitizeName, stripMd, uniquePath } from "../../src/core/names";
+import { basename, dirname, legacySanitizeName, rebase, remoteNameOf, sanitizeName, stripMd, uniquePath } from "../../src/core/names";
 
 const tag = (name: string, value = "") => ({ name, value });
 
@@ -205,6 +205,16 @@ describe("names", () => {
 		expect(sanitizeName("tab\there")).toBe("tabhere");
 		expect(sanitizeName("Ünïcødé & co")).toBe("Ünïcødé & co");
 		expect(Array.from(sanitizeName("é".repeat(300))).length).toBe(200);
+	});
+
+	it('"#" becomes the linkable "＃" in Obsidian and "#" again in BookStack; the old name is still recognised', () => {
+		expect(sanitizeName("C# Guide")).toBe("C＃ Guide");
+		expect(sanitizeName("Q&A #2")).toBe("Q&A ＃2");
+		expect(remoteNameOf("C＃ Guide")).toBe("C# Guide");
+		expect(remoteNameOf(sanitizeName("Ch. #1 & more (5)"))).toBe("Ch. #1 & more (5)");
+		expect(legacySanitizeName("C# Guide")).toBe("C# Guide");
+		// everything else Obsidian links fine (verified in a real Obsidian): unchanged
+		expect(sanitizeName("DIY & Handcrafting (old) [beta] 50% a^b + c, d's 🚀")).toBe("DIY & Handcrafting (old) [beta] 50% a^b + c, d's 🚀");
 	});
 
 	it("path helpers", () => {

@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { base64ToBytes, findAssetRefs, findRemoteAssetRefs, hashBytes, remoteToken, toLocalMarkdown, toRemoteMarkdown } from "../../src/core/assets";
-import { resolveLinkAmong } from "../../src/core/vault";
+import {
+	base64ToBytes,
+	findAssetRefs,
+	fileToken,
+	findRemoteAssetRefs,
+	hashBytes,
+	isMarkdownToken,
+	markdownFileToken,
+	obsidianLinkPath,
+	remoteToken,
+	toLocalMarkdown,
+	toRemoteMarkdown,
+} from "../../src/core/assets";
+import { attachmentFolderFor, resolveLinkAmong } from "../../src/core/vault";
 
 describe("findAssetRefs", () => {
 	it("finds wiki and markdown embeds/links to non-note files, outside code", () => {
@@ -50,6 +62,18 @@ describe("rewriting", () => {
 	it("maps remote markup by URL even if BookStack changed the label", () => {
 		expect(toLocalMarkdown(`![edited alt](${url} "t") [x](${att})`, assets)).toBe("![[radar.png]] [[manual.pdf]]");
 		expect(toLocalMarkdown("![other](https://elsewhere/a.png)", assets)).toBe("![other](https://elsewhere/a.png)");
+	});
+});
+
+describe("attachmentFolderFor (Obsidian's 'Default location for new attachments')", () => {
+	it("applies the setting from the note's folder, even before the note exists", () => {
+		const note = "bookstack/DIY & Handcrafting/NodeMCU/Resources/Page.md";
+		expect(attachmentFolderFor("/", note)).toBe("");
+		expect(attachmentFolderFor("", note)).toBe("");
+		expect(attachmentFolderFor("./", note)).toBe("bookstack/DIY & Handcrafting/NodeMCU/Resources");
+		expect(attachmentFolderFor("./_attachments", note)).toBe("bookstack/DIY & Handcrafting/NodeMCU/Resources/_attachments");
+		expect(attachmentFolderFor("Files/Images/", note)).toBe("Files/Images");
+		expect(attachmentFolderFor("./_attachments", "Top.md")).toBe("_attachments");
 	});
 });
 
@@ -122,6 +146,39 @@ describe("findRemoteAssetRefs", () => {
 
 	it("decodes base64", () => {
 		expect(Array.from(base64ToBytes("AAH/"))).toEqual([0, 1, 255]);
+	});
+});
+
+describe("obsidianLinkPath (what a real Obsidian 1.15 follows in a markdown link)", () => {
+	it("keeps & and the like, encodes spaces, %, brackets, parentheses and non-ASCII", () => {
+		// "%26" is NOT read back as "&" by Obsidian: that link was "not found"
+		expect(obsidianLinkPath("bookstack/DIY & Handcrafting/_attachments/pin.webp")).toBe("bookstack/DIY%20&%20Handcrafting/_attachments/pin.webp");
+		expect(obsidianLinkPath("Tools (old)/a.png")).toBe("Tools%20%28old%29/a.png");
+		expect(obsidianLinkPath("50% done/a.png")).toBe("50%25%20done/a.png");
+		expect(obsidianLinkPath("Brackets [x]/a^b.png")).toBe("Brackets%20%5Bx%5D/a%5Eb.png");
+		expect(obsidianLinkPath("Café/é.png")).toBe("Caf%C3%A9/%C3%A9.png");
+		expect(markdownFileToken("image", "DIY & X/p.png")).toBe("![p.png](DIY%20&%20X/p.png)");
+		expect(markdownFileToken("file", "a/[b].pdf")).toBe("[b.pdf](a/%5Bb%5D.pdf)");
+		expect(isMarkdownToken("![p.png](x.png)")).toBe(true);
+		expect(isMarkdownToken("![[x.png]]")).toBe(false);
+		expect(isMarkdownToken("[[x.pdf]]")).toBe(false);
+	});
+
+	it("fileToken: the link form for a downloaded file", () => {
+		expect(fileToken("image", "bookstack/Book/_attachments/a b.png", false)).toBe("![[bookstack/Book/_attachments/a b.png]]");
+		expect(fileToken("image", "bookstack/Book/_attachments/a b.png", true)).toBe("![a b.png](bookstack/Book/_attachments/a%20b.png)");
+		expect(fileToken("image", "bookstack/DIY & X/_attachments/p.png", true)).toBe("![p.png](bookstack/DIY%20&%20X/_attachments/p.png)");
+		expect(fileToken("image", "Tools (old)/p.png", false)).toBe("![p.png](Tools%20%28old%29/p.png)");
+		// "#" in the path: no path works in Obsidian, the name does (kept unique by the plugin)
+		expect(fileToken("image", "bookstack/C# Guide/_attachments/pin out.png", false)).toBe("![[pin out.png]]");
+		expect(fileToken("image", "bookstack/C# Guide/_attachments/pin out.png", true)).toBe("![pin out.png](pin%20out.png)");
+		expect(fileToken("file", "bookstack/C# Guide/manual (v2).pdf", false)).toBe("[manual (v2).pdf](manual%20%28v2%29.pdf)");
+	});
+
+	it("our own parser reads both the new and the old (1.0.2) forms back to the same file", () => {
+		for (const t of ["![p](DIY%20&%20X/p.png)", "![p](DIY%20%26%20X/p.png)"]) {
+			expect(findAssetRefs(t)[0].linkpath).toBe("DIY & X/p.png");
+		}
 	});
 });
 

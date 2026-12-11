@@ -5,8 +5,29 @@ const INVALID = /[\\/*"<>:|?]/g; // kept identical to v1 so existing files keep 
 const CONTROL = /[\u0000-\u001f\u007f]/g;
 const MAX_SEGMENT = 200;
 
-/** Turn a BookStack name into a safe file/folder name (no extension). */
+/**
+ * "#" cannot be part of a name Obsidian can link to: in a link it always starts a heading,
+ * encoded or not (verified in Obsidian 1.15 — even the links Obsidian writes itself break).
+ * Names created from BookStack use the full-width "＃" instead, which looks the same;
+ * BookStack keeps "#" (see remoteNameOf).
+ */
+const FULLWIDTH_HASH = "＃";
+
+/** Turn a BookStack name into a safe, linkable file/folder name (no extension). */
 export function sanitizeName(name: string | undefined | null): string {
+	return legacySanitizeName(String(name ?? "").replace(/#/g, FULLWIDTH_HASH));
+}
+
+/** The BookStack name for a local file/folder name ("＃" back to "#"). */
+export function remoteNameOf(localName: string): string {
+	return localName.replace(new RegExp(FULLWIDTH_HASH, "g"), "#");
+}
+
+/**
+ * The name earlier versions (up to 1.0.2) gave a BookStack item, "#" kept: an existing note or
+ * folder named that way is the same item (it is renamed once to the linkable name).
+ */
+export function legacySanitizeName(name: string | undefined | null): string {
 	let n = String(name ?? "")
 		.replace(CONTROL, "")
 		.replace(INVALID, "_")

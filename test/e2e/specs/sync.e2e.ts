@@ -5,7 +5,7 @@
 import { expect } from "@wdio/globals";
 import { BOOKSTACK_LINK, bs, getPage, listPages, pageByName, seed, updatePage, uploadImage, wipe } from "../support/bookstack";
 import { browser } from "@wdio/globals";
-import { create, exists, modify, read, rename, syncNow, trash, until } from "../support/obsidian";
+import { create, exists, modify, notices, read, rename, syncNow, trash, until } from "../support/obsidian";
 
 let ids: Awaited<ReturnType<typeof seed>>;
 
@@ -59,23 +59,52 @@ describe("syncing (real Obsidian)", () => {
 		expect((await pageByName("Linker"))!.markdown).toBe("See [[Renamed]].");
 	});
 
-	it("an image inserted by BookStack's editor (resized, linked to the full image) is downloaded and shown", async () => {
-		const page = await bs<{ id: number }>("POST", "pages", { book_id: ids.book.id, name: "Pinout", markdown: "placeholder" });
+	it("an image inserted by BookStack's editor (resized, linked to the full image), in a book named with & and ( ): Obsidian finds it", async () => {
+		// a book named like a real one ("DIY & Handcrafting"), attachments next to the note
+		const book = await bs<{ id: number }>("POST", "books", { name: "DIY & Tools (old)" });
+		await bs("PUT", `shelves/${ids.shelf.id}`, { books: [ids.book.id, book.id] });
+		await browser.executeObsidian(({ app }) => (app.vault as any).setConfig("attachmentFolderPath", "./_attachments"));
+		const page = await bs<{ id: number }>("POST", "pages", { book_id: book.id, name: "Pinout", markdown: "placeholder" });
 		const img = await uploadImage(page.id, "pinout.png");
 		const scaled = img.url.replace(/\/([^/]+)$/, "/scaled-1680-/$1");
 		await updatePage(page.id, { markdown: `[![pinout.png](${scaled})](${img.url})` });
 		await syncNow();
-		const note = "Shelf/Book A/Pinout.md";
-		const text = await read(note);
-		const local = /^\[!\[pinout\.png\]\(([^)]+)\)\]\((.+)\)\n$/.exec(text);
+		const note = "Shelf/DIY & Tools (old)/Pinout.md";
+		const local = /^\[!\[pinout\.png\]\(([^)]+)\)\]\((.+)\)\n$/.exec(await read(note));
 		expect(local?.[2]).toBe(img.url); // still clickable to the full image
-		// Obsidian itself resolves the embed to the downloaded file
-		const target = await browser.executeObsidian(({ app }, p) => {
-			const embed = app.metadataCache.getCache(p)?.embeds?.[0];
-			return embed ? app.metadataCache.getFirstLinkpathDest(decodeURIComponent(embed.link), p)?.path : undefined;
-		}, note);
-		expect(target).toMatch(/pinout\.png$/);
-		expect(await exists(target!)).toBe(true);
+		expect(await exists("Shelf/DIY & Tools (old)/_attachments/pinout.png")).toBe(true);
+		// Obsidian's OWN link resolution (nothing decoded by the test): found, nothing unresolved
+		await until(async () => {
+			const links = await browser.executeObsidian(({ app }, p) => app.metadataCache.resolvedLinks[p] ?? {}, note);
+			return Object.keys(links).includes("Shelf/DIY & Tools (old)/_attachments/pinout.png");
+		}, "Obsidian resolves the image link");
+		expect(await browser.executeObsidian(({ app }, p) => app.metadataCache.unresolvedLinks[p] ?? {}, note)).toEqual({});
+
+		// a note as 1.0.2 wrote it ("&" as "%26": Obsidian could not find the image) is repaired by the next sync
+		const oldTarget = "Shelf/DIY%20%26%20Tools%20%28old%29/_attachments/pinout.png";
+		await browser.executeObsidian(
+			async ({ app }, p, target, full) => {
+				const e = (app as any).plugins.plugins["bookstack-sync"].syncState.getByPath(p);
+				e.assets[0].token = `![pinout.png](${target})`;
+				await app.vault.modify(app.vault.getFileByPath(p)!, `[![pinout.png](${target})](${full})\n`);
+			},
+			note,
+			oldTarget,
+			img.url,
+		);
+		await until(async () => {
+			const u = await browser.executeObsidian(({ app }, p) => app.metadataCache.unresolvedLinks[p] ?? {}, note);
+			return Object.keys(u).length === 1;
+		}, "the old link is unresolved in Obsidian (the bug)");
+		const remoteBefore = (await getPage(page.id)).markdown;
+		await syncNow();
+		expect(await read(note)).toBe(`[![pinout.png](Shelf/DIY%20&%20Tools%20%28old%29/_attachments/pinout.png)](${img.url})\n`);
+		await until(async () => {
+			const links = await browser.executeObsidian(({ app }, p) => app.metadataCache.resolvedLinks[p] ?? {}, note);
+			return Object.keys(links).includes("Shelf/DIY & Tools (old)/_attachments/pinout.png");
+		}, "Obsidian finds the image again");
+		expect((await getPage(page.id)).markdown).toBe(remoteBefore); // BookStack unchanged
+		expect(await notices()).toMatch(/1 image\/file link\(s\) repaired/);
 	});
 
 	it("BookStack edits are pulled; the note's own properties are kept", async () => {

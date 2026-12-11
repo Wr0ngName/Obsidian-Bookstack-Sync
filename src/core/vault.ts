@@ -39,6 +39,32 @@ export interface VaultAdapter {
 }
 
 /** Shared resolution rules: relative paths, exact vault path, then unique-ish suffix match. */
+/**
+ * The folder Obsidian's "Default location for new attachments" means for a note:
+ * "/" (or "") vault root, "./" same folder as the note, "./sub" subfolder of the note's folder,
+ * anything else that folder of the vault.
+ */
+export function attachmentFolderFor(setting: string, notePath: string): string {
+	const noteDir = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
+	const s = setting.trim().replace(/\/+$/, "");
+	if (s === "" || s === "/") return "";
+	if (s === ".") return noteDir;
+	if (s.startsWith("./")) return [noteDir, s.slice(2)].filter(Boolean).join("/");
+	return s.replace(/^\/+/, "");
+}
+
+/**
+ * Obsidian writes markdown links with only spaces encoded: a "%" in a name stays as it is
+ * ("50% Done" → "50%%20Done"), which Obsidian itself then cannot follow (verified in Obsidian
+ * 1.15). A literal "%" — one not starting Obsidian's own "%20" — becomes "%25". Wikilinks unchanged.
+ */
+export function fixMarkdownLinkPercent(link: string): string {
+	if (link.startsWith("[[") || link.startsWith("![[") || !link.endsWith(")")) return link;
+	const i = link.lastIndexOf("](");
+	if (i < 0) return link;
+	return link.slice(0, i + 2) + link.slice(i + 2, -1).replace(/%(?!20)/g, "%25") + ")";
+}
+
 export function resolveLinkAmong(linkpath: string, fromPath: string, files: string[]): string | null {
 	const dir = fromPath.includes("/") ? fromPath.slice(0, fromPath.lastIndexOf("/")) : "";
 	const norm = (p: string): string => {

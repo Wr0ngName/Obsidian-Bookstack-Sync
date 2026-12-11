@@ -31,10 +31,16 @@ export function roleClient(key: string): BookStackClient {
 	return key === "admin" ? makeClient() : makeClient(`${key}tokenid`, `${key}tokensecret`);
 }
 
-/** Delete every shelf and book (cascades to chapters/pages). */
+/**
+ * Delete every shelf and book (cascades to chapters/pages), then any chapter or page left
+ * without a book (created in a book while it was being deleted, e.g. by an interrupted run):
+ * left over, they would show up in every later test.
+ */
 export async function wipeBookStack(api: BookStackClient): Promise<void> {
 	for (const b of await api.listBooks()) await api.deleteBook(b.id);
 	for (const s of await api.listShelves()) await api.deleteShelf(s.id);
+	for (const c of await api.listChapters()) await api.deleteChapter(c.id);
+	for (const p of await api.listPages()) await api.deletePage(p.id);
 }
 
 export async function waitForBookStack(timeoutMs = 180000): Promise<void> {

@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { changes, Ctx, makeClient, makeCtx, waitForBookStack, wipeBookStack } from "../support/harness";
+import { hashText } from "../../src/core/content";
 
 const PNG1 = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
@@ -101,6 +102,96 @@ describe("downloading BookStack images and attachments", () => {
 		await ctx.vault.put("Shelf/Book/Pinout.md", (await ctx.vault.read("Shelf/Book/Pinout.md")).replace("Intro", "Intro, edited"));
 		expect((await ctx.sync()).pushed).toBe(1);
 		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(markdown.replace("Intro", "Intro, edited"));
+		expect(await gallery(page.id)).toHaveLength(1);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it("a book named with & and parentheses: the link is written the way Obsidian follows; links 1.0.2 wrote with %26 are repaired", async () => {
+		const shelf = (await ctx.api.listShelves()).find((s) => s.name === "Shelf")!;
+		const book = await ctx.api.createBook("DIY & Tools (old)");
+		await ctx.api.setShelfBooks(shelf.id, [bookId, book.id]);
+		const page = await ctx.api.createPage({ book_id: book.id }, "Pinout", "placeholder", []);
+		const img = await ctx.api.uploadImage(page.id, "pinout.png", new Uint8Array(PNG1));
+		const scaled = img.url.replace(/\/([^/]+)$/, "/scaled-1680-/$1");
+		await ctx.api.updatePage(page.id, { markdown: `[![pinout.png](${scaled})](${img.url})` });
+		ctx.vault.attachmentFolder = "./_attachments"; // next to the note, as in a real vault
+		await ctx.sync();
+		const note = "Shelf/DIY & Tools (old)/Pinout.md";
+		const good = `[![pinout.png](Shelf/DIY%20&%20Tools%20%28old%29/_attachments/pinout.png)](${img.url})\n`;
+		// "&" stays "&" (Obsidian reads link targets like decodeURI: "%26" would not be found)
+		expect(await ctx.vault.read(note)).toBe(good);
+
+		// as 1.0.2 wrote it (fully percent-encoded), in a book folder with "&"
+		const st = ctx.state();
+		const e = st.all().find((x) => x.path === note)!;
+		const rec = e.assets!.find((a) => a.id === img.id)!;
+		rec.link = "Shelf/DIY & Tools (old)/_attachments/pinout.png";
+		rec.token = "![pinout.png](Shelf/DIY%20%26%20Tools%20%28old%29/_attachments/pinout.png)";
+		const old = `[![pinout.png](Shelf/DIY%20%26%20Tools%20%28old%29/_attachments/pinout.png)](${img.url})\n`;
+		await ctx.vault.put(note, old);
+		e.hash = hashText(old);
+		e.mtime = (await ctx.vault.stat(note))!.mtime;
+		ctx.saved = JSON.stringify(st.toJSON());
+		const before = (await ctx.api.getPageContent(page.id)).markdown;
+
+		const r = await ctx.sync();
+		expect(r.repairedLinks).toBe(1);
+		expect(await ctx.vault.read(note)).toBe(`[![pinout.png](Shelf/DIY%20&%20Tools%20%28old%29/_attachments/pinout.png)](${img.url})\n`);
+		expect(changes(r)).toBe(0); // nothing sent to BookStack: its markup is the same
+		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(before);
+		expect((await ctx.sync()).repairedLinks).toBe(0);
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
+	it(`in the user's own folder named with "#" (a sync folder "Notes #2"): linked by a name Obsidian finds (unique), old links repaired, a later same-named file does not take its place`, async () => {
+		// the plugin never creates "#" names (they become "＃"), but the user's own folders may have it
+		await ctx.cleanup();
+		ctx = await makeCtx(["Shelf"], { root: "Notes #2" });
+		await ctx.vault.mkdir("Notes #2");
+		const shelf = (await ctx.api.listShelves()).find((s) => s.name === "Shelf")!;
+		const book = await ctx.api.createBook("Guide");
+		await ctx.api.setShelfBooks(shelf.id, [bookId, book.id]);
+		const page = await ctx.api.createPage({ book_id: book.id }, "Pinout", "placeholder", []);
+		const img = await ctx.api.uploadImage(page.id, "pinout.png", new Uint8Array(PNG1));
+		await ctx.api.updatePage(page.id, { markdown: `Wiring: ![pinout.png](${img.url})` });
+		ctx.vault.attachmentFolder = "./_attachments";
+		await ctx.vault.put("Elsewhere/pinout.png", PNG2); // the user's own file with that name
+		await ctx.sync();
+		const note = "Notes #2/Shelf/Guide/Pinout.md";
+		// "pinout.png" is taken elsewhere: Obsidian would show that one, so the download gets a free name
+		expect(Buffer.from(await ctx.vault.readBinary("Notes #2/Shelf/Guide/_attachments/pinout 1.png")).equals(PNG1)).toBe(true);
+		expect(await ctx.vault.read(note)).toBe("Wiring: ![[pinout 1.png]]\n");
+		expect(await ctx.vault.resolveLink("pinout 1.png", note)).toBe("Notes #2/Shelf/Guide/_attachments/pinout 1.png");
+		expect(changes(await ctx.sync())).toBe(0);
+
+		// as 1.0.2 wrote it (a path with "%23": never found by Obsidian) → repaired by the next sync
+		const st = ctx.state();
+		const e = st.all().find((x) => x.path === "Shelf/Guide/Pinout.md")!;
+		const rec = e.assets!.find((a) => a.id === img.id)!;
+		rec.token = "![pinout 1.png](Notes%20%232/Shelf/Guide/_attachments/pinout%201.png)";
+		const old = "Wiring: ![pinout 1.png](Notes%20%232/Shelf/Guide/_attachments/pinout%201.png)\n";
+		await ctx.vault.put(note, old);
+		e.hash = hashText(old);
+		e.mtime = (await ctx.vault.stat(note))!.mtime;
+		ctx.saved = JSON.stringify(st.toJSON());
+		const r = await ctx.sync();
+		expect(r.repairedLinks).toBe(1);
+		expect(await ctx.vault.read(note)).toBe("Wiring: ![pinout 1.png](pinout%201.png)\n");
+		expect(changes(r)).toBe(0);
+
+		// the user adds another "pinout 1.png" that Obsidian would pick: the downloaded file is renamed
+		await ctx.vault.put("Elsewhere/pinout 1.png", PNG2);
+		const r2 = await ctx.sync();
+		expect(r2.repairedLinks).toBe(1);
+		expect(await ctx.vault.read(note)).toBe("Wiring: ![pinout 2.png](pinout%202.png)\n");
+		expect(await ctx.vault.resolveLink("pinout 2.png", note)).toBe("Notes #2/Shelf/Guide/_attachments/pinout 2.png");
+		expect(Buffer.from(await ctx.vault.readBinary("Notes #2/Shelf/Guide/_attachments/pinout 2.png")).equals(PNG1)).toBe(true);
+		expect(Buffer.from(await ctx.vault.readBinary("Elsewhere/pinout 1.png")).equals(PNG2)).toBe(true); // the user's file untouched
+
+		// editing the note sends BookStack its image (same one, not re-uploaded)
+		await ctx.vault.put(note, (await ctx.vault.read(note)).replace("Wiring:", "Wiring (edited):"));
+		expect((await ctx.sync()).pushed).toBe(1);
+		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(`Wiring (edited): ![pinout 2.png](${img.url})`);
 		expect(await gallery(page.id)).toHaveLength(1);
 		expect(changes(await ctx.sync())).toBe(0);
 	});

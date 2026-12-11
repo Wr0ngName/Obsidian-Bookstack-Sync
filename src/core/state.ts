@@ -8,7 +8,7 @@
  *   remote changed ⇔ page rev (updated_at#revision_count) ≠ entry.rev
  *                    remote name/parent ≠ entry.name/parent
  */
-import type { AssetRecord } from "./assets";
+import { AssetRecord, fileToken, isMarkdownToken } from "./assets";
 import { basename, dirname, normalizeEnginePath, normalizePath, rebase } from "./names";
 
 export type ItemType = "bookshelf" | "book" | "chapter" | "page";
@@ -229,7 +229,13 @@ export class StateStore {
 				if (p !== null) {
 					const oldName = a.path.split("/").pop() ?? "";
 					const newName = p.split("/").pop() ?? "";
-					if (oldName !== newName && oldName !== "") {
+					// a.link is the full vault path of a downloaded file: same path, other prefix (sync folder)
+					const inVault = (x: string) => x.replace(/^\/+/, "");
+					if (a.owned === false && a.link !== undefined && a.link.endsWith(inVault(a.path))) {
+						// a file we downloaded (linked by its full path): its link follows the move
+						a.link = a.link.slice(0, a.link.length - inVault(a.path).length) + inVault(p);
+						a.token = fileToken(a.kind, a.link, isMarkdownToken(a.token));
+					} else if (oldName !== newName && oldName !== "") {
 						// Obsidian rewrites links to a renamed file: so does the record (pull mapping)
 						a.token = a.token.split(oldName).join(newName);
 						if (a.link !== undefined) a.link = a.link.split(oldName).join(newName);
