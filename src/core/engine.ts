@@ -42,10 +42,12 @@ import {
 	noteTags,
 	parseNote,
 	rememberTags,
+	noteIdOf,
 	remoteContentHash,
 	renderNote,
 	sameContent,
 	visibleHash,
+	withNoteId,
 } from "./content";
 import { Logger, silentLogger } from "./logger";
 import {
@@ -103,6 +105,8 @@ export interface SyncReport {
 	repairedLinks: number;
 	/** Notes/folders renamed once so Obsidian can link to them ("#" in the name). */
 	renamedForLinks: number;
+	/** Notes that got their `bookstack` ID property (setting "Keep the BookStack ID in each note"). */
+	idsWritten: number;
 	conflicts: number;
 	skippedDeletions: number;
 	warnings: string[];
@@ -119,6 +123,12 @@ export interface EngineOptions {
 	 * BookStack has no room for it is kept (not synced there, never deleted).
 	 */
 	hasSyncFolder?: boolean;
+	/**
+	 * Setting "Keep the BookStack ID in each note": every synced note carries `bookstack: page/<id>`,
+	 * which recognises it for certain when the sync data is lost or it was moved outside Obsidian
+	 * and edited; a copy (same ID) becomes a new page.
+	 */
+	idProperty?: boolean;
 	/** Top-level vault folders that mirror BookStack shelves. */
 	targets: string[];
 	direction: Direction;
@@ -176,6 +186,7 @@ function emptyReport(): SyncReport {
 		downloaded: 0,
 		repairedLinks: 0,
 		renamedForLinks: 0,
+		idsWritten: 0,
 		conflicts: 0,
 		skippedDeletions: 0,
 		warnings: [],
@@ -302,6 +313,7 @@ export class SyncEngine {
 			// once everything is paired and created: names with "#" renamed to the linkable "＃"
 			await this.renameForLinks();
 			await this.relink();
+			await this.stampIds();
 			this.pruneRefusals();
 
 			if (this.report.errors.length === 0) this.state.lastSuccess = new Date(this.now()).toISOString();
@@ -741,6 +753,39 @@ export class SyncEngine {
 		}
 	}
 
+	/**
+	 * Setting "Keep the BookStack ID in each note": every synced note carries
+	 * `bookstack: page/<id>` among its properties (written when missing or wrong — a copy gets its
+	 * own page's ID). Properties never go to BookStack, so nothing is sent; a note that was
+	 * unchanged since the last sync stays unchanged for the sync. Checked again only when the
+	 * note changed.
+	 */
+	private async stampIds(): Promise<void> {
+		if (!this.opts.idProperty) return;
+		for (const e of this.state.all()) {
+			if (e.type !== "page" || !this.inTargets(e.path)) continue;
+			const st = await this.vault.stat(e.path);
+			if (st?.kind !== "file" || e.idChecked === st.mtime) continue;
+			const text = await this.vault.read(e.path);
+			if (noteIdOf(text) === e.id) {
+				e.idChecked = st.mtime;
+			} else {
+				const fixed = withNoteId(text, e.id);
+				const wasSynced = e.hash === hashText(text);
+				await this.vault.write(e.path, fixed);
+				const after = await this.vault.stat(e.path);
+				if (wasSynced) {
+					e.hash = hashText(fixed);
+					e.mtime = after?.mtime;
+					e.vhash = visibleHash(fixed);
+				}
+				e.idChecked = after?.mtime;
+				this.report.idsWritten++;
+			}
+			this.state.dirty = true;
+		}
+	}
+
 	/** One-time baseline for entries migrated from the v1 database. */
 	private initLegacyEntries(): void {
 		for (const e of this.state.all()) {
@@ -782,13 +827,32 @@ export class SyncEngine {
 		if (missingPages.length === 0) return;
 
 		const unlinked = Array.from(this.local.values()).filter((n) => n.role === "page" && !this.state.getByPath(n.path));
+		const oldPaths = new Map<Entry, string>();
+		const claimed = new Set<string>();
+		if (this.opts.idProperty) {
+			// a note carrying the missing page's ID is that note, wherever it went and however edited
+			const byId = new Map<number, string[]>();
+			for (const n of unlinked) {
+				const id = noteIdOf(await this.readText(n.path));
+				if (id !== null) byId.set(id, [...(byId.get(id) ?? []), n.path]);
+			}
+			for (const e of missingPages) {
+				const candidates = byId.get(e.id);
+				if (!candidates || candidates.length !== 1) continue;
+				oldPaths.set(e, e.path);
+				this.state.setPath(e, candidates[0]);
+				claimed.add(candidates[0]);
+				this.log.info(`detected move ${oldPaths.get(e)} → ${e.path} (by its BookStack ID)`);
+			}
+		}
 		const byHash = new Map<string, string[]>();
 		for (const n of unlinked) {
+			if (claimed.has(n.path)) continue;
 			const h = hashText(await this.readText(n.path));
 			byHash.set(h, [...(byHash.get(h) ?? []), n.path]);
 		}
-		const oldPaths = new Map<Entry, string>();
 		for (const e of missingPages) {
+			if (oldPaths.has(e)) continue;
 			const candidates = byHash.get(e.hash!);
 			if (!candidates || candidates.length !== 1) continue;
 			oldPaths.set(e, e.path);
@@ -2145,7 +2209,42 @@ export class SyncEngine {
 		}
 	}
 
+	/** Unlinked notes by the page ID their `bookstack` property names (setting on), built once per run. */
+	private unlinkedById: Map<number, string[]> | null = null;
+
+	private async noteCarrying(id: number): Promise<LocalNode | undefined> {
+		if (!this.unlinkedById) {
+			this.unlinkedById = new Map();
+			for (const n of this.local.values()) {
+				if (n.role !== "page" || this.state.getByPath(n.path)) continue;
+				const nid = noteIdOf(await this.readText(n.path));
+				if (nid !== null) this.unlinkedById.set(nid, [...(this.unlinkedById.get(nid) ?? []), n.path]);
+			}
+		}
+		const paths = (this.unlinkedById.get(id) ?? []).filter((p) => !this.state.getByPath(p) && !this.blocked.has(p));
+		return paths.length === 1 ? this.local.get(paths[0]) : undefined;
+	}
+
 	private async pairOrPull(r: RemoteNode, parentPath: string, name: string, projected: string): Promise<void> {
+		if (r.type === "page" && this.opts.idProperty) {
+			// the sync data does not know this page, but a note says it is that page: certain pairing
+			const carrying = await this.noteCarrying(r.id);
+			if (carrying) {
+				await this.pair(r, carrying);
+				const e = this.state.get(r.key);
+				if (e && e.path !== projected) {
+					// found elsewhere or under another name: where the user keeps the note wins
+					// (renamed/moved there outside Obsidian) — BookStack follows, in this same sync
+					e.syncedPath = projected;
+					e.parent = r.parent;
+					this.state.dirty = true;
+					await this.guarded(e.path, async () => {
+						await this.reconcileStructure(e, r);
+					});
+				}
+				return;
+			}
+		}
 		// the same item under the name earlier versions gave it ("#" kept): paired, renamed later
 		const legacy = joinPath(parentPath, legacySanitizeName(r.name) + extOf(r.type));
 		const existingPath = this.localLower.get(projected.toLowerCase()) ?? (legacy !== projected ? this.localLower.get(legacy.toLowerCase()) : undefined);
@@ -2326,6 +2425,14 @@ export class SyncEngine {
 		} else {
 			const text = await this.readText(n.path);
 			const note = parseNote(text);
+			if (this.opts.idProperty) {
+				const claimedId = noteIdOf(text);
+				const owner = claimedId !== null ? this.state.get(keyOf("page", claimedId)) : undefined;
+				if (owner && owner.path !== n.path) {
+					// a copy of a synced note: it becomes its own page (its property gets the new ID)
+					this.report.warnings.push(`${n.path}: has the BookStack ID of "${owner.path}" (a copy?) — created as a new page`);
+				}
+			}
 			const where = parent!.type === "chapter" ? { chapter_id: parent!.id } : { book_id: parent!.id };
 			const created = await this.attempt("create-page", n.path, hashText(text), () =>
 				this.api.createPage(where, name, note.body, note.tags),

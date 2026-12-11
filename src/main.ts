@@ -445,6 +445,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			// a manual "Sync now" retries what BookStack refused before (permissions may have changed)
 			retryRefused: interactive,
 			hasSyncFolder: s.syncRoot !== "",
+			idProperty: s.idProperty,
 			ignore: s.ignorePatterns,
 			maxDownloadBytes: s.maxDownloadMB * 1024 * 1024,
 			logger: this.logger,
@@ -508,6 +509,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (report.renamedOrMoved) parts.push(`${report.renamedOrMoved} moved/renamed`);
 		if (report.downloaded) parts.push(`${report.downloaded} file(s) downloaded`);
 		if (report.repairedLinks) parts.push(`${report.repairedLinks} image/file link(s) repaired so Obsidian finds the file`);
+		if (report.idsWritten) parts.push(`${report.idsWritten} note(s) got their BookStack ID property`);
 		if (report.renamedForLinks) {
 			parts.push(`${report.renamedForLinks} note(s)/folder(s) with "#" renamed to "＃" so Obsidian can link to them (BookStack unchanged)`);
 		}

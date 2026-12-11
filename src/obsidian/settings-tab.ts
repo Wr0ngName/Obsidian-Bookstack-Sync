@@ -163,6 +163,12 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 						"Images and attachments used by BookStack pages are downloaded into your attachment folder when pulling. Larger files stay BookStack links (0 = never download).",
 						"maxDownloadMB",
 					),
+					{
+						name: "Keep the BookStack ID in each note",
+						desc: `Adds one property to every synced note, "bookstack: page/123", written once. With it, a note is recognised for certain even when it was moved outside Obsidian and edited, or when the plugin's sync data is lost (reinstall, a new device): it is linked back to its page instead of being matched by name and content. A copy of a note (same ID twice) becomes a new page, and is reported. The property never goes to BookStack and nothing else in your notes changes. Off: notes carry no plugin data; turning it off leaves existing properties in place (harmless, you can delete them).`,
+						aliases: ["id", "frontmatter", "property", "metadata", "recover"],
+						control: { type: "toggle", key: "idProperty" },
+					},
 				],
 			},
 			{

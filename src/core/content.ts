@@ -277,6 +277,42 @@ export interface ParsedNote {
 	tags: ApiTag[];
 }
 
+/**
+ * The optional BookStack ID property of a synced note, `bookstack: page/123` (setting "Keep the
+ * BookStack ID in each note"). Written once; it lets a note be recognised even when the plugin's
+ * sync data is lost, or when it was moved outside Obsidian and edited.
+ */
+export const ID_PROPERTY = "bookstack";
+const ID_LINE_RE = /^bookstack\s*:\s*["']?page\/(\d+)["']?\s*$/;
+
+/** The page ID a note's `bookstack` property names, or null. */
+export function noteIdOf(text: string): number | null {
+	const { fm } = splitFrontmatter(text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n"));
+	for (const l of fm?.lines ?? []) {
+		const m = ID_LINE_RE.exec(l);
+		if (m) return Number(m[1]);
+	}
+	return null;
+}
+
+/** The note with `bookstack: page/<id>` among its properties; nothing else in it changes. */
+export function withNoteId(text: string, id: number): string {
+	const line = `${ID_PROPERTY}: page/${id}`;
+	const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+	const crlf = text.includes("\r\n");
+	const norm = text.slice(bom.length).replace(/\r\n?/g, "\n");
+	const { fm, rest } = splitFrontmatter(norm);
+	let out: string;
+	if (!fm) {
+		out = `---\n${line}\n---\n${norm}`;
+	} else {
+		const i = fm.lines.findIndex((l) => /^bookstack\s*:/.test(l));
+		const lines = i >= 0 ? fm.lines.map((l, k) => (k === i ? line : l)) : [...fm.lines, line];
+		out = `---\n${lines.join("\n")}\n---\n${fm.gap}${rest}`;
+	}
+	return bom + (crlf ? out.replace(/\n/g, "\r\n") : out);
+}
+
 export function parseNote(text: string): ParsedNote {
 	const norm = normalizeText(text);
 	const { fm, rest } = splitFrontmatter(norm);

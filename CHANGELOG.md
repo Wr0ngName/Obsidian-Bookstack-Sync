@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New setting *Keep the BookStack ID in each note* (off by default): every synced note carries one property, `bookstack: page/123`, written once. A note is then recognised for certain even when it was moved outside Obsidian and edited, or when the plugin's sync data is lost (reinstall, new device): it is linked back to its page instead of being matched by name and content, and BookStack follows the note's current name and place. A copy of a note (same ID twice) becomes a new page, and is reported. The property never goes to BookStack; turning the setting off leaves existing properties in place.
 - Tags written in the text now follow Obsidian's own rules exactly (checked against Obsidian's tag parser in a real Obsidian): tags right after formatting marks (`**#bold**`, `_#italic_`, `==#highlight==`, `~~#strike~~`), after `[`, and emoji tags (`#🚀rocket`) are now sent to BookStack; `(#x)`, `,#x`, `;#x` and tags inside HTML comments, which Obsidian does not count, no longer are. Upgrading changes no note: a note is sent with its corrected tags the next time you edit it, and a BookStack tag Obsidian no longer sees in the text appears in the note's `tags` property at the next download, so nothing is lost.
 
 ## 1.0.3
