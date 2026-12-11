@@ -72,6 +72,8 @@ export interface Ctx {
 	guard: number;
 	ignore: string[];
 	maxDownloadBytes?: number;
+	/** setting "Keep the BookStack ID in each note" */
+	idProperty?: boolean;
 	/** Sync folder ("" = vault root). Test code uses real vault paths via `vault`. */
 	root: string;
 	/** like a manual "Sync now": retry actions BookStack refused before */
@@ -121,6 +123,7 @@ export async function makeCtx(targets: string[], opts: { root?: string; dir?: st
 				deletionGuard: ctx.guard,
 				ignore: ctx.ignore,
 				maxDownloadBytes: ctx.maxDownloadBytes,
+				idProperty: ctx.idProperty,
 				retryRefused: ctx.retryRefused,
 				hasSyncFolder: ctx.root !== "",
 				resolveConflict: async (c) => {

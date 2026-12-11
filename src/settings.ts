@@ -35,6 +35,8 @@ export interface BookStackSyncSettings {
 	syncRoot: string;
 	/** Set when the sync folder was changed by hand: the next sync confirms every deletion. */
 	confirmNextDeletions: boolean;
+	/** Write `bookstack: page/<id>` into each synced note (recovery anchor; off by default). */
+	idProperty: boolean;
 }
 
 export const DEFAULT_SETTINGS: BookStackSyncSettings = {
@@ -54,6 +56,7 @@ export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	maxDownloadMB: 20,
 	syncRoot: "",
 	confirmNextDeletions: false,
+	idProperty: false,
 };
 
 export const LIMITS = {
@@ -116,6 +119,7 @@ export function normalizeSettings(raw: unknown): BookStackSyncSettings {
 		maxDownloadMB: clampInt(r.maxDownloadMB, LIMITS.maxDownloadMB.min, LIMITS.maxDownloadMB.max, d.maxDownloadMB),
 		syncRoot: (typeof r.syncRoot === "string" ? normalizeRoot(r.syncRoot) : null) ?? d.syncRoot,
 		confirmNextDeletions: r.confirmNextDeletions === true,
+		idProperty: r.idProperty === true,
 	};
 }
 

@@ -49,7 +49,8 @@ export function el(): any {
 			node.children.push(c);
 			return c;
 		},
-		createDiv: () => node.createEl("div"),
+		createDiv: (o?: { text?: string }) => node.createEl("div", o),
+		createSpan: (o?: { text?: string }) => node.createEl("span", o),
 		empty: () => (node.children = []),
 		setText: (t: string) => (node.text = t),
 		addClass: () => undefined,

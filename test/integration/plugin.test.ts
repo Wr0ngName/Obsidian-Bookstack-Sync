@@ -397,6 +397,24 @@ describe("plugin end-to-end", () => {
 		expect(notices).toEqual([]);
 	});
 
+	it("a shelf deleted on both sides leaves the selected shelves, with a notice", async () => {
+		const seed = await seedRemote(api, "Shelf");
+		await start(settings({ syncTargets: ["Shelf", "Old shelf"] })); // "Old shelf": deleted long ago
+		await within(plugin.syncNow());
+		expect(plugin.settings.syncTargets).toEqual(["Shelf"]);
+		expect(notices.join("\n")).toMatch(/shelf "Old shelf" no longer exists in the vault or in BookStack — removed from the synced shelves/);
+		await api.deleteShelf(seed.shelf.id);
+		for (const b of await api.listBooks()) await api.deleteBook(b.id);
+		// a whole shelf deleted: asked first (Delete), then the selection goes
+		const run = plugin.syncNow();
+		await until(() => openedModals.some((m) => (m as { isOpen: boolean }).isOpen));
+		(openedModals.find((m) => (m as { isOpen: boolean }).isOpen) as { settle(v: boolean): void }).settle(true);
+		await within(run);
+		expect(await app.vault.adapter.exists("Shelf")).toBe(false);
+		expect(plugin.settings.syncTargets).toEqual([]);
+		expect((plugin as unknown as { data: { syncTargets: string[] } }).data.syncTargets).toEqual([]); // saved
+	});
+
 	it("reports configuration problems instead of crashing", async () => {
 		await start(settings({ apiTokenSecret: "" }));
 		await within(plugin.syncNow());

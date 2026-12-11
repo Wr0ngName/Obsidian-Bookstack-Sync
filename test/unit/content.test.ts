@@ -6,6 +6,7 @@ import {
 	inlineTags,
 	migrateLegacyFooter,
 	normalizeText,
+	noteIdOf,
 	noteTags,
 	parseNote,
 	rememberTags,
@@ -14,6 +15,7 @@ import {
 	sameContent,
 	tagText,
 	visibleHash,
+	withNoteId,
 } from "../../src/core/content";
 import { basename, dirname, legacySanitizeName, rebase, remoteNameOf, sanitizeName, stripMd, uniquePath } from "../../src/core/names";
 
@@ -61,7 +63,25 @@ describe("inline tags", () => {
 			"#in_fence",
 			"```",
 		].join("\n");
-		expect(inlineTags(body).map(encodeTag)).toEqual(["#idea", "#multi/level", "#paren"]);
+		// "(#paren)" is not a tag for Obsidian (its own parser, see test/e2e/specs/tags.e2e.ts)
+		expect(inlineTags(body).map(encodeTag)).toEqual(["#idea", "#multi/level"]);
+	});
+
+	it("follows Obsidian: after formatting marks yes, after other punctuation no; emoji; not in HTML comments", () => {
+		const body =
+			"**#bold** _#italic_ __#strong__ #under_score ==#high== ~~#strike~~ #🚀rocket [#inbracket] (#paren) {#brace} ,#comma #trail/ <!-- #hidden --> %% #shown %%";
+		expect(inlineTags(body).map(encodeTag)).toEqual([
+			"#bold",
+			"#italic",
+			"#strong",
+			"#under_score",
+			"#high",
+			"#strike",
+			"#🚀rocket",
+			"#inbracket",
+			"#trail",
+			"#shown",
+		]);
 	});
 });
 
@@ -231,3 +251,19 @@ describe("names", () => {
 		expect(uniquePath("s/b", "Intro", ".md", (p) => taken.has(p))).toBe("s/b/Intro (3).md");
 	});
 });
+
+describe("the BookStack ID property (optional setting)", () => {
+	it("is added among the properties, replaced when wrong, and nothing else changes", () => {
+		expect(withNoteId("Body\n", 7)).toBe("---\nbookstack: page/7\n---\nBody\n");
+		expect(withNoteId("---\ntags:\n  - a\naliases: [x]\n---\n\nBody\n", 7)).toBe("---\ntags:\n  - a\naliases: [x]\nbookstack: page/7\n---\n\nBody\n");
+		expect(withNoteId("---\nbookstack: page/3\ntitle: t\n---\nBody", 7)).toBe("---\nbookstack: page/7\ntitle: t\n---\nBody");
+		expect(withNoteId("---\r\ntitle: t\r\n---\r\nBody\r\n", 7)).toBe("---\r\ntitle: t\r\nbookstack: page/7\r\n---\r\nBody\r\n");
+		expect(noteIdOf("---\ntitle: t\nbookstack: page/42\n---\nBody")).toBe(42);
+		expect(noteIdOf('---\nbookstack: "page/42"\n---\n')).toBe(42);
+		expect(noteIdOf("Body with bookstack: page/42")).toBeNull(); // only in the properties
+		expect(noteIdOf("---\nbookstack: something else\n---\n")).toBeNull();
+		// it never counts as content: what BookStack gets is unchanged
+		expect(visibleHash(withNoteId("---\ntags: [a]\n---\nBody\n", 7))).toBe(visibleHash("---\ntags: [a]\n---\nBody\n"));
+	});
+});
+

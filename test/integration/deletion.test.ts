@@ -104,6 +104,24 @@ describe("deletions", () => {
 		expect(r.errors).toEqual([]);
 		expect(await ctx.api.listShelves()).toEqual([]);
 		expect(await ctx.api.listBooks()).toEqual([]);
+		// gone on both sides: no longer selected (reported, so the plugin drops it from its settings)
+		expect(r.goneTargets).toEqual(["Shelf"]);
+	});
+
+	it("a shelf deleted in BookStack (and so locally) leaves the selection; one that still exists on either side stays", async () => {
+		await ctx.api.deleteShelf(seed.shelf.id);
+		for (const b of await ctx.api.listBooks()) await ctx.api.deleteBook(b.id);
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(await ctx.vault.exists("Shelf")).toBe(false);
+		expect(r.goneTargets).toEqual(["Shelf"]);
+	});
+
+	it("a selected shelf that exists on one side only stays selected; one gone from both (an earlier version left it) is reported", async () => {
+		ctx.targets = ["Shelf", "Only here", "Long gone"];
+		await ctx.vault.mkdir("Only here");
+		const r = await ctx.sync();
+		expect(r.goneTargets).toEqual(["Long gone"]);
 	});
 
 	it("never deletes anything when a target is deselected", async () => {

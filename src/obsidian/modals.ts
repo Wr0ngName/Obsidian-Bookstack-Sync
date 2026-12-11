@@ -1,4 +1,5 @@
 import { App, Modal, Setting } from "obsidian";
+import { changedLines, diffLines } from "../core/diff";
 import type { Conflict, PlannedDeletion, Resolution } from "../core/engine";
 import type { SyncDirection } from "../settings";
 
@@ -71,9 +72,37 @@ export interface ConflictAnswer {
 	applyToAll: boolean;
 }
 
-function preview(text: string, max = 600): string {
-	const t = text.length > max ? text.slice(0, max) + "\n…" : text;
-	return t === "" ? "(empty)" : t;
+/**
+ * Side-by-side diff of the two versions: Obsidian on the left, BookStack on the right, lines
+ * aligned; changed lines with the differing words marked, lines on one side only coloured,
+ * long unchanged stretches folded. On phones the two sides are stacked per line.
+ */
+function renderDiff(parent: HTMLElement, localText: string, remoteText: string): void {
+	const rows = diffLines(localText, remoteText);
+	const n = changedLines(rows);
+	parent.createEl("p", {
+		text: n === 0 ? "The two versions differ only in spaces or line endings." : `${n} line(s) differ — marked below.`,
+		cls: "setting-item-description",
+	});
+	const table = parent.createDiv({ cls: "bsync-diff" });
+	const head = table.createDiv({ cls: "bsync-diff-row bsync-diff-head" });
+	head.createDiv({ text: "Obsidian", cls: "bsync-diff-cell" });
+	head.createDiv({ text: "BookStack", cls: "bsync-diff-cell" });
+	for (const r of rows) {
+		if (r.kind === "fold") {
+			table.createDiv({ text: `… ${r.hidden} unchanged line(s) …`, cls: "bsync-diff-fold" });
+			continue;
+		}
+		const row = table.createDiv({ cls: `bsync-diff-row bsync-diff-${r.kind}` });
+		for (const [side, label] of [
+			[r.left, "Obsidian"],
+			[r.right, "BookStack"],
+		] as const) {
+			const cell = row.createDiv({ cls: side ? "bsync-diff-cell" : "bsync-diff-cell bsync-diff-empty" });
+			cell.setAttribute("data-side", label);
+			for (const s of side ?? []) cell.createSpan({ text: s.text, cls: s.diff && r.kind === "change" ? "bsync-diff-mark" : "" });
+		}
+	}
 }
 
 export class ConflictModal extends PromiseModal<ConflictAnswer> {
@@ -97,15 +126,7 @@ export class ConflictModal extends PromiseModal<ConflictAnswer> {
 					? `"${c.path}" exists in Obsidian and in BookStack with different content. Which version should be kept?`
 					: `"${c.path}" was modified both in Obsidian and in BookStack since the last sync. Which version should be kept?`,
 		});
-		const grid = contentEl.createDiv({ cls: "bsync-conflict-grid" });
-		for (const [title, text] of [
-			["Obsidian", c.localText],
-			["BookStack", c.remoteText],
-		] as const) {
-			const col = grid.createDiv();
-			col.createEl("strong", { text: title });
-			col.createEl("pre", { text: preview(text), cls: "bsync-conflict-preview" });
-		}
+		renderDiff(contentEl, c.localText, c.remoteText);
 		if (this.remaining > 0) {
 			new Setting(contentEl)
 				.setName("Apply to all remaining conflicts of this sync")
