@@ -36,6 +36,7 @@ export default class BookStackSyncPlugin extends Plugin {
 	private lastProblemSig = "";
 	/** the configuration problem last shown in a notice (shown again only when it changes) */
 	private lastConfigNotice = "";
+	private settingTab: BookStackSyncSettingTab | null = null;
 	/** mobile (no status bar): when what is waiting was last shown in a notice */
 	private lastWaitingNotice = 0;
 
@@ -110,7 +111,8 @@ export default class BookStackSyncPlugin extends Plugin {
 			}),
 		);
 
-		this.addSettingTab(new BookStackSyncSettingTab(this.app, this));
+		this.settingTab = new BookStackSyncSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		this.registerEvent(this.app.vault.on("rename", (f, oldPath) => this.onRename(f, oldPath)));
 		this.registerEvent(this.app.vault.on("modify", (f) => this.onLocalChange(f.path)));
@@ -490,6 +492,19 @@ export default class BookStackSyncPlugin extends Plugin {
 			},
 		});
 		this.lastReport = report;
+		if (report.goneTargets.length > 0) {
+			// deleted on both sides: no longer selected (a same-named folder or shelf created later
+			// must not start syncing by itself)
+			const gone = new Set(report.goneTargets);
+			this.settings.syncTargets = this.settings.syncTargets.filter((t) => !gone.has(t));
+			await this.saveSettings();
+			this.settingTab?.update();
+			const names = report.goneTargets.map((t) => `"${t}"`).join(", ");
+			new Notice(
+				`BookStack Sync: shelf ${names} no longer exists in the vault or in BookStack — removed from the synced shelves.`,
+				10000,
+			);
+		}
 		this.lastErrorShown = "";
 		// a dismissed decision that no longer comes up is forgotten (asked again if it returns)
 		if (!sawDeletionPlan) this.dismissedDeletionSig = null;

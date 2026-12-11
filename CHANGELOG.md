@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
+- Conflicts are shown side by side: Obsidian's version on the left, BookStack's on the right, lines aligned, the words that differ marked, lines on one side only coloured, unchanged stretches folded. On phones, the two versions of each changed line are stacked.
 - New setting *Keep the BookStack ID in each note* (off by default): every synced note carries one property, `bookstack: page/123`, written once. A note is then recognised for certain even when it was moved outside Obsidian and edited, or when the plugin's sync data is lost (reinstall, new device): it is linked back to its page instead of being matched by name and content, and BookStack follows the note's current name and place. A copy of a note (same ID twice) becomes a new page, and is reported. The property never goes to BookStack; turning the setting off leaves existing properties in place.
 - Tags written in the text now follow Obsidian's own rules exactly (checked against Obsidian's tag parser in a real Obsidian): tags right after formatting marks (`**#bold**`, `_#italic_`, `==#highlight==`, `~~#strike~~`), after `[`, and emoji tags (`#🚀rocket`) are now sent to BookStack; `(#x)`, `,#x`, `;#x` and tags inside HTML comments, which Obsidian does not count, no longer are. Upgrading changes no note: a note is sent with its corrected tags the next time you edit it, and a BookStack tag Obsidian no longer sees in the text appears in the note's `tags` property at the next download, so nothing is lost.
+- Fixed: a shelf deleted on both sides (its folder and its BookStack shelf) stayed selected in the settings, and a folder or shelf of the same name created later would have started syncing by itself. The next sync removes it from the synced shelves, with a notice; the settings mark a selected shelf that exists nowhere.
+- README rewritten for users (what it does, quick start, screenshots, limitations, FAQ); the complete behaviour reference moved to `docs/REFERENCE.md`, development notes to `CONTRIBUTING.md`.
 
 ## 1.0.3
 

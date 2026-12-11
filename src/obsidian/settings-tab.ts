@@ -275,9 +275,16 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 			const where = [local.includes(name) ? "vault" : null, this.remoteShelves?.includes(name) ? "BookStack" : null]
 				.filter(Boolean)
 				.join(" + ");
+			const selectedButGone = !where && s.syncTargets.includes(name);
 			return {
 				name,
-				desc: where ? `Shelf folder — exists in: ${where}` : "Shelf folder",
+				desc: where
+					? `Shelf folder — exists in: ${where}`
+					: selectedButGone
+						? this.remoteShelves === null
+							? 'Selected, but not in the vault (use "Test connection" to check BookStack). If it no longer exists anywhere, the next sync removes it from this list.'
+							: "Selected, but exists neither in the vault nor in BookStack: the next sync removes it from this list."
+						: "Shelf folder",
 				aliases: ["shelf", "target"],
 				control: { type: "toggle", key: `${SHELF}${name}` },
 			};

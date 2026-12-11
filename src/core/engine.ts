@@ -107,6 +107,8 @@ export interface SyncReport {
 	renamedForLinks: number;
 	/** Notes that got their `bookstack` ID property (setting "Keep the BookStack ID in each note"). */
 	idsWritten: number;
+	/** Selected shelves that exist neither in the vault nor in BookStack any more: to drop from the selection. */
+	goneTargets: string[];
 	conflicts: number;
 	skippedDeletions: number;
 	warnings: string[];
@@ -187,6 +189,7 @@ function emptyReport(): SyncReport {
 		repairedLinks: 0,
 		renamedForLinks: 0,
 		idsWritten: 0,
+		goneTargets: [],
 		conflicts: 0,
 		skippedDeletions: 0,
 		warnings: [],
@@ -314,6 +317,7 @@ export class SyncEngine {
 			await this.renameForLinks();
 			await this.relink();
 			await this.stampIds();
+			await this.findGoneTargets();
 			this.pruneRefusals();
 
 			if (this.report.errors.length === 0) this.state.lastSuccess = new Date(this.now()).toISOString();
@@ -783,6 +787,24 @@ export class SyncEngine {
 				this.report.idsWritten++;
 			}
 			this.state.dirty = true;
+		}
+	}
+
+	/**
+	 * A selected shelf whose folder and BookStack shelf are both gone (deleted on one side and
+	 * the deletion synced, or deleted on both): it is reported, so the selection can be dropped —
+	 * a folder or shelf of the same name created later must not start syncing by itself.
+	 */
+	private async findGoneTargets(): Promise<void> {
+		const remoteNames = new Set<string>();
+		for (const r of this.remote.values()) {
+			if (r.type !== "bookshelf") continue;
+			remoteNames.add(sanitizeName(r.name).toLowerCase());
+			remoteNames.add(legacySanitizeName(r.name).toLowerCase());
+		}
+		for (const t of this.targets) {
+			if ((await this.vault.stat(t)) || this.state.getByPath(t) || remoteNames.has(t.toLowerCase())) continue;
+			this.report.goneTargets.push(t);
 		}
 	}
 
