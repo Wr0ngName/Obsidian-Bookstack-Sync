@@ -507,6 +507,10 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (report.pulled + report.createdLocal) parts.push(`↓ ${report.pulled + report.createdLocal}`);
 		if (report.renamedOrMoved) parts.push(`${report.renamedOrMoved} moved/renamed`);
 		if (report.downloaded) parts.push(`${report.downloaded} file(s) downloaded`);
+		if (report.repairedLinks) parts.push(`${report.repairedLinks} image/file link(s) repaired so Obsidian finds the file`);
+		if (report.renamedForLinks) {
+			parts.push(`${report.renamedForLinks} note(s)/folder(s) with "#" renamed to "＃" so Obsidian can link to them (BookStack unchanged)`);
+		}
 		if (report.deletedLocal + report.deletedRemote) parts.push(`${report.deletedLocal + report.deletedRemote} deleted`);
 		const problems = this.problemsOf(report);
 		// background syncs repeat: only notify problems that are new since the last notice

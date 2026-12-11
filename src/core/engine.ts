@@ -29,6 +29,8 @@ import {
 	findAssetRefs,
 	findRemoteAssetRefs,
 	hashBytes,
+	fileToken,
+	isMarkdownToken,
 	isMarker,
 	RemoteAssetRef,
 	remoteToken,
@@ -53,7 +55,9 @@ import {
 	isMarkdown,
 	isSameOrUnder,
 	joinPath,
+	legacySanitizeName,
 	rebase,
+	remoteNameOf,
 	sanitizeName,
 	stripMd,
 	uniquePath,
@@ -95,6 +99,10 @@ export interface SyncReport {
 	notSynced: { path: string; reason: string }[];
 	/** Images/attachments downloaded from BookStack into the vault. */
 	downloaded: number;
+	/** Links to downloaded files rewritten in a form Obsidian can follow (written wrongly before). */
+	repairedLinks: number;
+	/** Notes/folders renamed once so Obsidian can link to them ("#" in the name). */
+	renamedForLinks: number;
 	conflicts: number;
 	skippedDeletions: number;
 	warnings: string[];
@@ -166,6 +174,8 @@ function emptyReport(): SyncReport {
 		refused: [],
 		notSynced: [],
 		downloaded: 0,
+		repairedLinks: 0,
+		renamedForLinks: 0,
 		conflicts: 0,
 		skippedDeletions: 0,
 		warnings: [],
@@ -266,6 +276,7 @@ export class SyncEngine {
 		try {
 			await this.finishPendingRenames();
 			this.state.applyHints();
+			await this.repairFileLinks();
 			await this.snapshotLocal();
 			// absorb renames that happened while we were listing
 			if (this.state.applyHints() > 0) await this.snapshotLocal();
@@ -288,6 +299,8 @@ export class SyncEngine {
 			await this.createFromLocal();
 			for (const e of this.deferred) await this.guarded(e.path, () => this.retryDeferred(e));
 			await this.retryPostponedDeletions();
+			// once everything is paired and created: names with "#" renamed to the linkable "＃"
+			await this.renameForLinks();
 			await this.relink();
 			this.pruneRefusals();
 
@@ -485,9 +498,14 @@ export class SyncEngine {
 		);
 		for (const s of ordered) {
 			const linked = linkedFolder(s.id);
-			const named = this.targets.has(sanitizeName(s.name));
-			if (linked === undefined && !named) continue;
-			const local = linked ?? sanitizeName(s.name);
+			// a shelf selected under the folder name earlier versions gave it ("#" kept) is the same shelf
+			const folderName = this.targets.has(sanitizeName(s.name))
+				? sanitizeName(s.name)
+				: this.targets.has(legacySanitizeName(s.name))
+					? legacySanitizeName(s.name)
+					: undefined;
+			if (linked === undefined && folderName === undefined) continue;
+			const local = linked ?? folderName!;
 			if (byName.has(local.toLowerCase())) {
 				this.report.warnings.push(
 					`Several BookStack shelves map to folder "${local}" — only shelf #${byName.get(local.toLowerCase())} is synced`,
@@ -695,6 +713,34 @@ export class SyncEngine {
 
 	// ================================================================ legacy
 
+	/**
+	 * A synced note or folder whose name has "#" cannot be linked in Obsidian ("#" always starts
+	 * a heading in a link). Each one is renamed once to the linkable name — "＃", which looks
+	 * the same; BookStack keeps "#" — through Obsidian, which updates every link to it. Reported.
+	 */
+	private async renameForLinks(): Promise<void> {
+		for (const e of this.sortedEntries()) {
+			const name = localNameOf(e.path);
+			if (!name.includes("#") || !this.local.has(e.path) || this.isBlocked(e.path) || !this.remote.get(keyOf(e.type, e.id))) continue;
+			const fixed = name.replace(/#/g, "＃");
+			const target = joinPath(dirname(e.path), fixed + extOf(e.type));
+			if (this.takenLower(target.toLowerCase())) {
+				this.report.warnings.push(`${e.path}: not renamed to "${fixed}" (that name is taken) — Obsidian cannot link to a name with "#"`);
+				continue;
+			}
+			const from = e.path;
+			await this.renameOnDisk(from, target);
+			this.report.renamedOrMoved--; // counted as renamedForLinks instead
+			if (e.type === "bookshelf") {
+				this.targets.delete(from);
+				this.targets.add(target);
+				this.opts.onTargetRenamed?.(from, target);
+			}
+			this.report.renamedForLinks++;
+			this.log.info(`renamed ${from} to ${target}: "#" cannot be linked in Obsidian`);
+		}
+	}
+
 	/** One-time baseline for entries migrated from the v1 database. */
 	private initLegacyEntries(): void {
 		for (const e of this.state.all()) {
@@ -707,7 +753,7 @@ export class SyncEngine {
 				this.state.remove(e);
 				continue;
 			}
-			if (sanitizeName(r.name) === localNameOf(e.path)) e.name = r.name;
+			if (sanitizeName(r.name) === localNameOf(e.path) || legacySanitizeName(r.name) === localNameOf(e.path)) e.name = r.name;
 			else if (e.name !== r.name) e.name = LEGACY_NAME;
 			const lp = this.parentEntryOfPath(e.path);
 			const localParent = lp === undefined ? undefined : lp === null ? null : keyOf(lp.type, lp.id);
@@ -1135,7 +1181,7 @@ export class SyncEngine {
 		let pushedName: string | undefined;
 		let renamed = false;
 		if (pushName) {
-			const wanted = localNameOf(e.path);
+			const wanted = remoteNameOf(localNameOf(e.path));
 			const res = await this.attempt("rename", e.path, e.path, async () => {
 				if (e.type === "bookshelf") return (await this.api.renameShelf(e.id, wanted)).name;
 				if (e.type === "book") return (await this.api.renameBook(e.id, wanted)).name;
@@ -1527,20 +1573,94 @@ export class SyncEngine {
 	/**
 	 * Links written for downloaded files use the full vault path: unambiguous from the start.
 	 * A path containing characters that break [[wikilinks]] (e.g. a book named "C# Guide")
-	 * is written as a percent-encoded markdown link instead — as is an image shown inside a link,
-	 * `[![x](image)](target)`: Obsidian does not display a ![[embed]] there.
+	 * is written as a markdown link instead (encoded the way Obsidian reads it back) — as is an
+	 * image shown inside a link, `[![x](image)](target)`: Obsidian does not display a ![[embed]] there.
 	 */
 	private async localToken(kind: "image" | "file", path: string, inLink = false): Promise<{ token: string; link: string }> {
 		const link = await this.vault.fullLinkPath(path);
-		if (inLink || /[#^[\]|()]/.test(link)) {
-			const encoded = link
-				.split("/")
-				.map((seg) => encodeURIComponent(seg).replace(/\(/g, "%28").replace(/\)/g, "%29"))
-				.join("/");
-			const label = (link.split("/").pop() ?? link).replace(/[[\]]/g, "");
-			return { token: kind === "image" ? `![${label}](${encoded})` : `[${label}](${encoded})`, link };
+		return { token: fileToken(kind, link, inLink), link };
+	}
+
+	/**
+	 * A downloaded file under a folder whose path has "#" is linked by its name only (no link
+	 * with that path can work in Obsidian), so the name must be the one Obsidian finds: if
+	 * another file of the vault has it, a free "name 1.ext" in the same folder is used instead.
+	 */
+	private async nameObsidianFinds(path: string, fromPath: string): Promise<string> {
+		if (!(await this.vault.fullLinkPath(path)).includes("#")) return path;
+		const dir = path.slice(0, path.lastIndexOf("/") + 1);
+		const name = path.slice(dir.length);
+		const dot = name.lastIndexOf(".");
+		const fullStem = dot > 0 ? name.slice(0, dot) : name;
+		const ext = dot > 0 ? name.slice(dot) : "";
+		// "pinout 1" continues as "pinout 2", not "pinout 1 1"
+		const numbered = /^(.*\S) (\d+)$/.exec(fullStem);
+		const stem = numbered ? numbered[1] : fullStem;
+		const first = numbered ? Number(numbered[2]) : 0;
+		for (let i = first; ; i++) {
+			const candidate = `${dir}${i === 0 ? stem : `${stem} ${i}`}${ext}`;
+			const candidateName = candidate.slice(dir.length);
+			const found = await this.vault.resolveLink(candidateName, fromPath);
+			if ((found === null || found === path) && (candidate === path || !(await this.vault.stat(candidate)))) return candidate;
 		}
-		return { token: kind === "image" ? `![[${link}]]` : `[[${link}]]`, link };
+	}
+
+	/**
+	 * Links the plugin wrote for files it DOWNLOADED, in a form Obsidian cannot follow, are
+	 * rewritten in the form it follows (fileToken):
+	 * - up to 1.0.2, markdown links were fully percent-encoded ("DIY%20%26%20Handcrafting/…"):
+	 *   Obsidian does not read "%26" back as "&", so the file was "not found";
+	 * - a path with "#" cannot be linked at all: linked by name — and if Obsidian would pick
+	 *   another file of that name, the downloaded file is renamed to a name it finds.
+	 * Only that exact link text is replaced, in the note only (BookStack keeps the same markup);
+	 * links to files the user uploaded are never touched. A note unchanged since the last sync
+	 * stays unchanged for the sync.
+	 */
+	private async repairFileLinks(): Promise<void> {
+		for (const e of this.state.all()) {
+			if (e.type !== "page" || !e.assets?.length) continue;
+			const fixes = new Map<string, string>();
+			for (const a of e.assets) {
+				if (isMarker(a) || a.id === 0 || a.owned !== false || !a.link) continue;
+				if (a.link.includes("#") && (await this.vault.stat(a.path))?.kind === "file") {
+					const name = a.path.slice(a.path.lastIndexOf("/") + 1);
+					if ((await this.vault.resolveLink(name, e.path)) !== a.path) {
+						const free = await this.nameObsidianFinds(a.path, e.path);
+						if (free !== a.path) {
+							await this.vault.rename(a.path, free);
+							this.log.info(`renamed ${a.path} to ${free}: Obsidian found another file of that name`);
+							a.path = free;
+							a.link = await this.vault.fullLinkPath(free);
+							this.state.dirty = true;
+						}
+					}
+				}
+				const good = fileToken(a.kind, a.link, isMarkdownToken(a.token));
+				if (a.token === good) continue;
+				fixes.set(a.token, good);
+				a.token = good;
+				this.state.dirty = true;
+			}
+			if (fixes.size === 0 || (await this.vault.stat(e.path))?.kind !== "file") continue;
+			const text = await this.vault.read(e.path);
+			let fixed = text;
+			let count = 0;
+			for (const [bad, good] of fixes) {
+				const parts = fixed.split(bad);
+				count += parts.length - 1;
+				fixed = parts.join(good);
+			}
+			if (count === 0) continue;
+			const wasSynced = e.hash === hashText(text);
+			await this.vault.write(e.path, fixed);
+			if (wasSynced) {
+				e.hash = hashText(fixed);
+				e.mtime = (await this.vault.stat(e.path))?.mtime;
+				e.vhash = visibleHash(fixed);
+			}
+			this.report.repairedLinks += count;
+			this.log.info(`repaired ${count} file link(s) in ${e.path}`);
+		}
 	}
 
 	private async download(pageId: number, notePath: string, ref: RemoteAssetRef, limit: number): Promise<AssetRecord> {
@@ -1579,6 +1699,7 @@ export class SyncEngine {
 		if (existing?.kind === "file" && hashBytes(await this.vault.readBinary(plain)) === hash) {
 			path = plain;
 		} else {
+			path = await this.nameObsidianFinds(path, notePath);
 			await this.vault.createBinary(path, data);
 		}
 		const st = await this.vault.stat(path);
@@ -2025,7 +2146,9 @@ export class SyncEngine {
 	}
 
 	private async pairOrPull(r: RemoteNode, parentPath: string, name: string, projected: string): Promise<void> {
-		const existingPath = this.localLower.get(projected.toLowerCase());
+		// the same item under the name earlier versions gave it ("#" kept): paired, renamed later
+		const legacy = joinPath(parentPath, legacySanitizeName(r.name) + extOf(r.type));
+		const existingPath = this.localLower.get(projected.toLowerCase()) ?? (legacy !== projected ? this.localLower.get(legacy.toLowerCase()) : undefined);
 		const existing = existingPath ? this.local.get(existingPath) : undefined;
 		if (existing && !this.state.getByPath(existing.path) && existing.role === r.type && !this.blocked.has(existing.path)) {
 			await this.pair(r, existing);
@@ -2143,7 +2266,7 @@ export class SyncEngine {
 
 	private async pushNew(n: LocalNode): Promise<void> {
 		const type = n.role as ItemType;
-		const name = localNameOf(n.path);
+		const name = remoteNameOf(localNameOf(n.path));
 		let parent: Entry | undefined;
 		if (type !== "bookshelf") {
 			const pe = this.parentEntryOfPath(n.path);

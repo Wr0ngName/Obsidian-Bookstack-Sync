@@ -125,10 +125,11 @@ export function maskCode(body: string): string {
 }
 
 const PATTERNS: RegExp[] = [
-	/!?\[\[([^\]\n]+?)\]\]/g, // wiki embed / link
+	/!?\[\[([^\n]+?)\]\](?!\])/g, // wiki embed / link (a name may contain "]": ends at the last "]]")
 	// markdown image / link; a link whose label is an image, `[![alt](img)](target)`, is not read
 	// as one link: the image inside it is found on its own (the link around it stays as it is)
-	/!?\[(?!!\[)([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)/g,
+	// (the target may hold balanced parentheses, as Obsidian writes them: "Tools%20(old)/a.png")
+	/!?\[(?!!\[)([^\]\n]*)\]\(\s*(<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\)/g,
 ];
 
 /** All asset references outside code, in order of appearance (duplicates kept). */
@@ -168,6 +169,46 @@ export function findAssetRefs(body: string): AssetRef[] {
 		}
 	}
 	return found.sort((a, b) => a.index - b.index).map((f) => f.ref);
+}
+
+/**
+ * A vault path as the target of a markdown link, in the form Obsidian follows: it decodes link
+ * targets like decodeURI, so spaces, "%", brackets and non-ASCII are percent-encoded, while "&",
+ * "+", "," … must stay as they are ("%26" is NOT read back as "&" — verified in a real Obsidian).
+ * Parentheses are encoded so an unbalanced one cannot end the link. A "#" cannot be linked at
+ * all (Obsidian reads it as a heading, encoded or not).
+ */
+export function obsidianLinkPath(path: string): string {
+	return path
+		.split("/")
+		.map((seg) => encodeURI(seg).replace(/\(/g, "%28").replace(/\)/g, "%29"))
+		.join("/");
+}
+
+/** The markdown form of a link/embed to a vault file: `![name](path)` / `[name](path)`. */
+export function markdownFileToken(kind: "image" | "file", path: string): string {
+	const label = (path.split("/").pop() ?? path).replace(/[[\]]/g, "");
+	return kind === "image" ? `![${label}](${obsidianLinkPath(path)})` : `[${label}](${obsidianLinkPath(path)})`;
+}
+
+/**
+ * The link the plugin writes for a file it downloaded at vault path `link`, in a form a real
+ * Obsidian follows (all verified in Obsidian 1.15):
+ * - a path containing "#" cannot be linked (Obsidian reads "#" as a heading, encoded or not):
+ *   the file is linked by its name only, which the plugin keeps unique in the vault;
+ * - `markdown` (an image inside a link, where ![[…]] is not displayed) or a name with
+ *   characters that break [[wikilinks]]: `![name](encoded path)`;
+ * - otherwise `![[path]]`.
+ */
+export function fileToken(kind: "image" | "file", link: string, markdown: boolean): string {
+	const target = link.includes("#") ? (link.split("/").pop() ?? link) : link;
+	if (markdown || /[#^[\]|()]/.test(target)) return markdownFileToken(kind, target);
+	return kind === "image" ? `![[${target}]]` : `[[${target}]]`;
+}
+
+/** True for a token in markdown form (`![x](…)`, `[x](…)`), not a [[wikilink]]. */
+export function isMarkdownToken(token: string): boolean {
+	return /^!?\[(?!\[)[^\]\n]*\]\(/.test(token);
 }
 
 function escapeLabel(s: string): string {

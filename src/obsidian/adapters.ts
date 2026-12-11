@@ -1,6 +1,6 @@
 import { App, normalizePath, requestUrl, TAbstractFile, TFile, TFolder } from "obsidian";
 import { lowerCaseHeaders, Transport } from "../core/http";
-import { resolveLinkAmong, VaultAdapter, VaultEntry } from "../core/vault";
+import { attachmentFolderFor, fixMarkdownLinkPercent, resolveLinkAmong, VaultAdapter, VaultEntry } from "../core/vault";
 
 /** HTTP through Obsidian's requestUrl: no CORS restrictions, works on desktop and mobile. */
 export const obsidianTransport: Transport = async (req) => {
@@ -190,8 +190,25 @@ export class ObsidianVault implements VaultAdapter {
 	}
 
 	async attachmentPath(filename: string, notePath: string): Promise<string> {
+		const note = normalizePath(notePath);
 		// "Default location for new attachments" + de-duplicated file name, like a paste in Obsidian
-		return normalizePath(await this.app.fileManager.getAvailablePathForAttachment(filename, notePath));
+		if (this.app.vault.getAbstractFileByPath(note) instanceof TFile) {
+			return normalizePath(await this.app.fileManager.getAvailablePathForAttachment(filename, note));
+		}
+		// First download of a page: its note is created after its files, and for a note that does
+		// not exist Obsidian puts "next to the note" attachments at the vault root. Apply the
+		// setting from the folder the note is being created in.
+		const vault = this.app.vault as unknown as { getConfig?(key: string): unknown };
+		const setting = vault.getConfig?.("attachmentFolderPath");
+		if (typeof setting !== "string") return normalizePath(await this.app.fileManager.getAvailablePathForAttachment(filename, note));
+		const folder = attachmentFolderFor(setting, note);
+		const dot = filename.lastIndexOf(".");
+		const stem = dot > 0 ? filename.slice(0, dot) : filename;
+		const ext = dot > 0 ? filename.slice(dot) : "";
+		for (let i = 0; ; i++) {
+			const p = normalizePath(`${folder ? folder + "/" : ""}${i === 0 ? stem : `${stem} ${i}`}${ext}`);
+			if (!this.app.vault.getAbstractFileByPath(p)) return p;
+		}
 	}
 
 	async fullLinkPath(path: string): Promise<string> {
@@ -211,7 +228,7 @@ export class ObsidianVault implements VaultAdapter {
 	async noteLink(path: string, fromPath: string, subpath: string, alias: string): Promise<string> {
 		const f = this.app.vault.getAbstractFileByPath(normalizePath(path));
 		// Obsidian writes it: wikilinks or markdown links, and the "New link format", as the user set them
-		if (f instanceof TFile) return this.app.fileManager.generateMarkdownLink(f, fromPath, subpath, alias);
+		if (f instanceof TFile) return fixMarkdownLinkPercent(this.app.fileManager.generateMarkdownLink(f, fromPath, subpath, alias));
 		const target = normalizePath(path).replace(/\.md$/i, "");
 		return `[[${target}${subpath}${alias ? `|${alias}` : ""}]]`;
 	}

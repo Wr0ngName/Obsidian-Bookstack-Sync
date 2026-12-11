@@ -16,6 +16,7 @@
  * Anchors are BookStack's real heading ids, read from the target page's HTML.
  */
 import { maskCode } from "./assets";
+import { remoteNameOf } from "./names";
 
 export interface NoteLink {
 	token: string;
@@ -38,8 +39,11 @@ export interface LinkRecord {
 	remote: string;
 }
 
-const WIKI = /(!?)\[\[([^\]\n]+?)\]\]/g;
-const MD = /(!?)\[((?:\\.|[^\]\n\\])*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)/g;
+// a name may contain "]" ("Notes [draft]", "Café [beta]/…"): the link ends at the LAST "]]" of a run
+// of brackets (Obsidian reads [[Notes [draft]]] as "Notes [draft]"); no lookbehind (older iOS)
+const WIKI = /(!?)\[\[([^\n]+?)\]\](?!\])/g;
+// the target may hold balanced parentheses: Obsidian writes "Tools%20(old)/Page.md" unencoded
+const MD = /(!?)\[((?:\\.|[^\]\n\\])*)\]\(\s*(<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\)/g;
 
 function decodeSeg(s: string): string {
 	try {
@@ -239,7 +243,8 @@ export async function linksToRemote(body: string, ctx: ToRemoteContext): Promise
 					else {
 						const anchor = l.heading ? anchorOf(await ctx.headings(t.id), l.heading) : null;
 						// shown like Obsidian shows it: the link text as written ([[a/B]] reads "a/B")
-						const name = l.form === "wiki" ? l.linkpath.replace(/\.md$/i, "") : noteName(t.path);
+						// (a note named with "＃" — the linkable "#" — reads "#" in BookStack)
+						const name = remoteNameOf(l.form === "wiki" ? l.linkpath.replace(/\.md$/i, "") : noteName(t.path));
 						const label = l.alias || (l.heading ? `${name} > ${l.heading}` : name);
 						rep = `[${escapeLabel(label)}](${ctx.base}/link/${t.id}${anchor ? `#${anchor}` : ""})`;
 					}
@@ -302,8 +307,10 @@ function subpathOf(heading: string | null): string {
 /** A link to a note, with its own text only when it differs from what Obsidian shows anyway. */
 async function noteLink(ctx: ToLocalContext, path: string, heading: string | null, label: string | null, embed: boolean): Promise<string> {
 	const name = noteName(path);
-	// what Obsidian shows anyway: "Note", "Note > Heading" (or just "Heading" within the same note)
+	// what Obsidian shows anyway: "Note", "Note > Heading" (or just "Heading" within the same note);
+	// BookStack writes the name of a note named with "＃" with "#"
 	const shown = heading ? [`${name} > ${heading}`, ...(path === ctx.selfPath ? [heading] : [])] : [name];
+	shown.push(...shown.map(remoteNameOf));
 	const alias = !embed && label !== null && label !== "" && !shown.includes(label) ? label.replace(/[[\]|]/g, " ") : "";
 	return (embed ? "!" : "") + (await ctx.link(path, subpathOf(heading), alias));
 }

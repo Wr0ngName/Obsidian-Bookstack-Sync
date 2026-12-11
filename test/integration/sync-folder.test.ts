@@ -331,9 +331,9 @@ describe("embedded files inside folders the sync itself renames", () => {
 });
 
 describe("links to downloaded files in folders with special characters", () => {
-	it("uses an encoded markdown link when the path would break a [[wikilink]], and round-trips", async () => {
+	it('a path with "#" (no link with it works in Obsidian): linked by the file name, and round-trips', async () => {
 		const ctx = await newCtx(["Shelf"], { root: "Notes #2" });
-		ctx.vault.attachmentFolder = "./_attachments"; // next to the note: path contains "C# Guide"
+		ctx.vault.attachmentFolder = "./_attachments"; // next to the note: the path has "#" (the sync folder's name)
 		const shelf = await ctx.api.createShelf("Shelf");
 		const book = await ctx.api.createBook("C# Guide");
 		await ctx.api.setShelfBooks(shelf.id, [book.id]);
@@ -344,13 +344,15 @@ describe("links to downloaded files in folders with special characters", () => {
 		const r = await ctx.sync();
 		expect(r.errors).toEqual([]);
 		expect(r.downloaded).toBe(1);
-		const note = await ctx.vault.read("Notes #2/Shelf/C# Guide/Basics.md");
-		expect(note).toBe("See:\n\n![diagram.png](Notes%20%232/Shelf/C%23%20Guide/_attachments/diagram.png)\n");
-		expect(Buffer.from(await ctx.vault.readBinary("Notes #2/Shelf/C# Guide/_attachments/diagram.png")).equals(PNG1)).toBe(true);
+		const note = await ctx.vault.read("Notes #2/Shelf/C＃ Guide/Basics.md");
+		// was "![diagram.png](Notes%20%232/Shelf/C%23%20Guide/…)", which Obsidian never finds
+		expect(note).toBe("See:\n\n![[diagram.png]]\n");
+		expect(await ctx.vault.resolveLink("diagram.png", "Notes #2/Shelf/C＃ Guide/Basics.md")).toBe("Notes #2/Shelf/C＃ Guide/_attachments/diagram.png");
+		expect(Buffer.from(await ctx.vault.readBinary("Notes #2/Shelf/C＃ Guide/_attachments/diagram.png")).equals(PNG1)).toBe(true);
 		expect(changes(await ctx.sync())).toBe(0);
 
 		// editing the note keeps the BookStack image (no literal link text ends up in BookStack)
-		await ctx.vault.put("Notes #2/Shelf/C# Guide/Basics.md", note.replace("See:", "See this:"));
+		await ctx.vault.put("Notes #2/Shelf/C＃ Guide/Basics.md", note.replace("See:", "See this:"));
 		const r2 = await ctx.sync();
 		expect(r2.pushed).toBe(1);
 		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(`See this:\n\n![diagram.png](${img.url})`);
@@ -460,9 +462,9 @@ describe("second review regressions", () => {
 		const img = await ctx.api.uploadImage(page.id, "Screenshot (1).png", new Uint8Array(PNG1));
 		await ctx.api.updatePage(page.id, { markdown: `![s](${img.url})` });
 		await ctx.sync();
-		const note = await ctx.vault.read("BookStack/Shelf/C# Guide/Shots.md");
+		const note = await ctx.vault.read("BookStack/Shelf/C＃ Guide/Shots.md");
 		expect(note).toBe("![Screenshot (1).png](_attachments/Screenshot%20%281%29.png)\n");
-		await ctx.vault.put("BookStack/Shelf/C# Guide/Shots.md", note + "\nmore\n");
+		await ctx.vault.put("BookStack/Shelf/C＃ Guide/Shots.md", note + "\nmore\n");
 		await ctx.sync();
 		expect((await ctx.api.getPageContent(page.id)).markdown).toBe(`![Screenshot (1).png](${img.url})\n\nmore`);
 		expect((await gallery(ctx, page.id)).map((i) => i.id)).toEqual([img.id]);

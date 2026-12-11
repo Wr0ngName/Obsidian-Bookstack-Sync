@@ -9,6 +9,8 @@ import {
 	ToLocalContext,
 	ToRemoteContext,
 } from "../../src/core/links";
+import { fixMarkdownLinkPercent } from "../../src/core/vault";
+import { findAssetRefs } from "../../src/core/assets";
 
 // real HTML stored by BookStack v26 for these headings (paragraph "Setup steps" takes the first id)
 const TARGET_MD = [
@@ -80,6 +82,34 @@ describe("finding note links", () => {
 			["", "md", "Other note.md", "Intro", null, "l"],
 			["", "wiki", "Target", null, null, "in a table"],
 		]);
+	});
+
+	it('names with "]" (Obsidian writes [[…/Café [beta]/Notes [draft]|x]]): one link each, ending at the last "]]"', () => {
+		const body = "See [[bookstack/S/Café [beta]/Notes [draft]|the page]], [[Notes [draft]]] and [[A]] [[B]].";
+		expect(findNoteLinks(body).map((l) => [l.linkpath, l.alias])).toEqual([
+			["bookstack/S/Café [beta]/Notes [draft]", "the page"],
+			["Notes [draft]", null],
+			["A", null],
+			["B", null],
+		]);
+	});
+});
+
+describe("links Obsidian writes", () => {
+	it("markdown links with parentheses in the path, as Obsidian writes them (unencoded, balanced)", () => {
+		const body = "See [the page](bookstack/S/Ch.%20＃1%20&%20more%20(0)/Q&A%20＃2.md) and [h](a%20(b)/c.md#Heading%20(1)).";
+		expect(findNoteLinks(body).map((l) => [l.linkpath, l.heading, l.alias])).toEqual([
+			["bookstack/S/Ch. ＃1 & more (0)/Q&A ＃2.md", null, "the page"],
+			["a (b)/c.md", "Heading (1)", "h"],
+		]);
+		expect(findAssetRefs("![x](Tools%20(old)/a.png)").map((r) => r.linkpath)).toEqual(["Tools (old)/a.png"]);
+	});
+
+	it('a literal "%" becomes "%25" in markdown links (Obsidian writes "50%%20Done" and cannot follow it)', () => {
+		expect(fixMarkdownLinkPercent("[x](bookstack/50%%20Done/Page.md)")).toBe("[x](bookstack/50%25%20Done/Page.md)");
+		expect(fixMarkdownLinkPercent("[x](a%20b/c.md#Heading%20100%)")).toBe("[x](a%20b/c.md#Heading%20100%25)");
+		expect(fixMarkdownLinkPercent("[[50% Done/Page|x]]")).toBe("[[50% Done/Page|x]]"); // wikilinks: "%" is fine
+		expect(fixMarkdownLinkPercent("[x](Plain%20name.md)")).toBe("[x](Plain%20name.md)");
 	});
 });
 
