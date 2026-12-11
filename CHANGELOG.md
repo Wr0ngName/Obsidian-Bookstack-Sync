@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- Fixed: the **BookStack permissions** dialog did not open for a user who may manage permissions but does not have BookStack's "Manage roles" permission (a usual non-admin setup): listing all roles is refused to such a user, and since 1.0.0 that refusal aborted the dialog with a message wrongly saying the user may not manage the item's permissions. The dialog now opens with the roles already set on the item, says why other roles cannot be added, and saves. Error messages now say exactly what was refused (managing this item's permissions, or the token itself).
+- Tests: the dialog is now exercised in a real Obsidian with an admin token and with a non-admin permission manager, saving changes through its own controls and checking BookStack.
+
 ## 1.1.0
 
 - Conflicts are shown side by side: Obsidian's version on the left, BookStack's on the right, lines aligned, the words that differ marked, lines on one side only coloured, unchanged stretches folded. On phones, the two versions of each changed line are stacked.

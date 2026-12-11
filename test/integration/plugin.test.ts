@@ -335,6 +335,30 @@ describe("plugin end-to-end", () => {
 		expect(cmd.checkCallback!(true)).toBe(false);
 	});
 
+	it('permissions dialog with a NON-admin token: a user who may manage permissions but not "Manage roles" can open, edit and save', async () => {
+		const { book } = await seedRemote(api, "Shelf");
+		// restrict the book first (as admin), so it has a role row to edit
+		await api.setPermissions("book", book.id, { fallback_permissions: { inheriting: true }, role_permissions: [{ role_id: 3, view: true, create: false, update: false, delete: false }] });
+		await start(settings({ apiTokenId: "permmanagertokenid", apiTokenSecret: "permmanagertokensecret" }));
+		await within(plugin.syncNow());
+		const modal = (await plugin.openPermissions("Shelf/Book A"))!;
+		expect(modal).not.toBeNull(); // regression: listing ALL roles is refused to this user, the dialog used to give up
+		expect(modal.form.availableRoles).toBeNull(); // only the item's roles; the dialog says why
+		expect(modal.form.roles.map((r) => r.roleId)).toEqual([3]);
+		modal.form.setRole(3, "update", true);
+		expect(await modal.save()).toBe(true);
+		expect((await api.getPermissions("book", book.id)).role_permissions).toEqual([expect.objectContaining({ role_id: 3, view: true, update: true })]);
+	});
+
+	it("permissions dialog with a token whose user may not manage permissions: a precise message, no dialog", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings({ apiTokenId: "editortokenid", apiTokenSecret: "editortokensecret" }));
+		await within(plugin.syncNow());
+		notices.length = 0;
+		expect(await plugin.openPermissions("Shelf/Book A")).toBeNull();
+		expect(notices.join("\n")).toMatch(/may not manage the permissions of this book/);
+	});
+
 	it("moves the API token secret out of the vault (data.json) into Obsidian's secret storage on update", async () => {
 		await seedRemote(api, "Shelf");
 		await start(settings()); // data.json as earlier versions wrote it: the secret in plain text

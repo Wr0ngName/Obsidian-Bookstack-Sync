@@ -1,6 +1,6 @@
 {
 	"name": "bookstack-sync",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"description": "Two-way sync between an Obsidian vault and a BookStack instance",
 	"main": "main.js",
 	"author": "Wr0ng.Name",
