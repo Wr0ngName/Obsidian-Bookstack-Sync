@@ -88,9 +88,12 @@ if [ "${1:-}" = "e2e" ]; then
 			trap "chown -R \$HOST_UID:\$HOST_GID /app" EXIT  # no root-owned files left in the checkout
 			apt-get update -qq >/dev/null
 			apt-get install -y -qq --no-install-recommends xvfb xauth libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libgtk-3-0 libasound2 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libxss1 libxtst6 libsecret-1-0 libnotify4 >/dev/null
-			npm ci --no-audit --no-fund >/dev/null && npm run build
+			npm ci --no-audit --no-fund >/dev/null && npm run typecheck
+			# the plugin built with a source map and instrumented: what it runs inside Obsidian is
+			# counted (coverage/e2e, merged by the coverage job); release builds are never instrumented
+			COVERAGE=1 node esbuild.config.mjs production && node scripts/instrument-coverage.mjs
 			cd test/e2e && npm install --no-audit --no-fund >/dev/null
-			xvfb-run -a npx wdio run ./wdio.conf.mts
+			COVERAGE_DIR=/app/coverage/e2e xvfb-run -a npx wdio run ./wdio.conf.mts
 		'
 	exit 0
 fi
@@ -101,7 +104,7 @@ docker run --rm --name "$RUN" --network "$NET" \
 	-e BOOKSTACK_URL=http://bookstack \
 	-v "$PWD:/app" -w /app \
 	"$NODE_IMAGE" \
-	sh -c "npm ci --no-audit --no-fund && npx vitest run --project integration --reporter=default --reporter=junit --outputFile.junit=junit-integration.xml"
+	sh -c "npm ci --no-audit --no-fund && npx vitest run --project integration --coverage --coverage.reportsDirectory=coverage/integration --reporter=default --reporter=junit --outputFile.junit=junit-integration.xml"
 
 # Upgrade check: the previous release (its own engine) syncs a realistic vault, then this version
 # syncs it with that sync data and must change nothing (test/integration/upgrade.test.ts).

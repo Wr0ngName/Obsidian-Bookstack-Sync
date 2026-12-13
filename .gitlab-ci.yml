@@ -2,7 +2,9 @@
 #
 #   test        typecheck + Obsidian review lint + unit tests                        (docker runner)
 #   integration full suite against a throw-away BookStack      (shell runner: needs `docker exec`)
+#               + the real-Obsidian e2e suite; each test job records its code coverage
 #   build       main.js + manifest.json artifacts              (docker runner)
+#               + coverage: unit, integration and e2e merged (shown on the MR)
 #   release     on tags: package registry upload + GitLab release with a ready-to-extract zip;
 #               stable tags also go to GitHub: main + the tag, and a GitHub release
 #               (what Obsidian's community plugin directory reads and installs)
@@ -54,11 +56,12 @@ typecheck-and-unit:
     - npm run typecheck
     # the same rules as Obsidian's community plugin review (eslint-plugin-obsidianmd)
     - npm run lint
-    - npx vitest run --project unit --reporter=default --reporter=junit --outputFile.junit=junit-unit.xml
+    - npx vitest run --project unit --coverage --coverage.reportsDirectory=coverage/unit --reporter=default --reporter=junit --outputFile.junit=junit-unit.xml
   artifacts:
     when: always
     reports:
       junit: junit-unit.xml
+    paths: [coverage/unit/coverage-final.json]
     expire_in: 1 week
 
 integration:
@@ -84,6 +87,7 @@ integration:
     when: always
     reports:
       junit: junit-integration.xml
+    paths: [coverage/integration/coverage-final.json]
     expire_in: 1 week
   retry:
     max: 1
@@ -106,9 +110,33 @@ e2e:
   after_script:
     - docker rm -f "bsync-run-$CI_JOB_ID" "bsync-up-$CI_JOB_ID" "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
     - docker network rm "bsync-net-$CI_JOB_ID" >/dev/null 2>&1 || true
+  artifacts:
+    when: always
+    paths: [coverage/e2e/]
+    expire_in: 1 week
   retry:
     max: 1
     when: [runner_system_failure]
+
+# What src/ code the tests ran: unit, integration and the real-Obsidian e2e run, per layer and
+# merged (the combined line percentage is shown on the MR; the HTML report is an artifact).
+coverage:
+  extends: .node
+  stage: build
+  needs:
+    - job: typecheck-and-unit
+      artifacts: true
+    - job: integration
+      artifacts: true
+    - job: e2e
+      artifacts: true
+  script:
+    - npm run coverage:report
+  coverage: '/^combined\s+lines (\d+(?:\.\d+)?)%/'
+  artifacts:
+    expose_as: "Coverage report"
+    paths: [coverage/combined/]
+    expire_in: 4 weeks
 
 build:
   extends: .node
