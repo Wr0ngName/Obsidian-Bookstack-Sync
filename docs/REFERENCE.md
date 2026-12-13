@@ -23,7 +23,10 @@ The shelves are folders directly inside the **sync folder** (setting; empty = va
 
 - Paths are tracked relative to the sync folder, so renaming or moving it (or a folder containing it) in Obsidian is followed without any re-sync.
 - If the folder is missing (renamed outside Obsidian, not created yet), syncing pauses with a message instead of treating every note as deleted.
-- **Moving a note or folder out** of the synced shelves (out of the sync folder, or into a shelf folder that is not selected) removes it from BookStack, like deleting it — the local copy is kept. Same safety rules as deletions; if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page. Deselecting a shelf or changing the sync folder setting never deletes anything.
+- **Moving a note or folder out** of the synced shelves:
+  - with a sync folder set, moving it to a folder **inside the sync folder** that is not a selected shelf **parks** it: BookStack keeps the page as it was, the note is reported as "not synced", and moving it back resumes syncing (deleting it where it is parked deletes it in BookStack, with the usual safety rules);
+  - moving it **out of the sync folder** — or, with no sync folder set, into a top-level folder that is not a selected shelf — removes it from BookStack, like deleting it; the local copy is kept. Same safety rules as deletions; if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page.
+  - Deselecting a shelf or changing the sync folder setting never deletes anything.
 - **Moving a dedicated BookStack vault into another vault** without re-uploading: close Obsidian; move the shelf folders (and the images they use) into a folder of the target vault, e.g. `BookStack/`; copy the old vault's `.obsidian/plugins/bookstack-sync/` folder into the target vault's `.obsidian/plugins/`; open the target vault, set **Sync folder** to `BookStack`, run **Sync now**. Nothing is transferred: everything is re-linked in place.
 
 ## Content
@@ -68,7 +71,7 @@ The shelves are folders directly inside the **sync folder** (setting; empty = va
 ## Deletions
 
 - Deletions propagate both ways but are never destructive: BookStack items go to its recycle bin; notes are deleted the way Obsidian's *Files and links → Deleted files* setting says (system trash by default).
-- An item is **not** deleted if the other side has unsynced edits: the edited version is restored or re-uploaded instead.
+- An item is **not** deleted if the other side has unsynced edits: the edited version is restored or re-uploaded instead. In **Push only** mode BookStack mirrors the vault, so a note deleted in the vault is deleted in BookStack even if the page was edited there (it stays in BookStack's recycle bin and revisions).
 - Syncs that would delete more items than the *Deletion safety threshold*, or a whole shelf, need confirmation: the dialog opens right away, also for automatic syncs, while everything else keeps syncing. *Delete* applies exactly the list shown (if it changed meanwhile, you are asked again); *Cancel* deletes nothing and is not asked again until the list changes or you run **Sync now**.
 - A book removed from a synced shelf in BookStack is left alone locally (it is no longer synced).
 - A shelf deleted on both sides (its folder and its BookStack shelf) is removed from the synced shelves by the next sync, with a notice, so a folder or shelf of the same name created later never starts syncing by itself.

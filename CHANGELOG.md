@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+A full code review of 1.1.1, with a regression test for every fix (most against a real BookStack).
+
+**Never overwrite, never lose**
+- A skipped conflict is now left alone for the rest of the sync: before, a link to a note created in the same sync could push the Obsidian version over the BookStack edit.
+- "Keep Obsidian version" is applied only if BookStack did not change while the dialog was open; otherwise you are asked again.
+- An edit saved in Obsidian while a page (and its images) was downloading is never overwritten.
+- An image changed in Obsidian while the page's text was edited in BookStack: both are kept (BookStack's text, your image). Before, this was a conflict, and "Keep Obsidian version" discarded the BookStack text.
+- A book deleted in BookStack whose folder still holds other files is no longer re-created in BookStack.
+- A note moved out of the selected shelves inside the sync folder ("parked") keeps its page when the folder it came from is deleted.
+- The deletion threshold counts every deletion of a sync, not each list separately; several lists held by background syncs are asked about together, and each answer applies to its own list.
+- A new note whose images or links could not be sent is retried, instead of keeping BookStack's raw version as "synced".
+- A note that cannot be read or written (locked file) no longer stops the whole sync.
+
+**Reliable connection**
+- Requests time out (1 minute, uploads 5 minutes) instead of waiting forever.
+- Creating something is never retried after a network error or server error, so a slow server can no longer get duplicate pages, images or attachments. Rate limits (429) are still waited for and retried.
+- If BookStack returns fewer items than it announced, the sync stops without changing anything (it used to skip items).
+- An expired API token is reported as such, and refusals show BookStack's own message.
+
+**Plugin lifecycle**
+- Disabling or updating the plugin during a sync stops it cleanly, closes its dialogs and saves the sync data.
+- If the sync data cannot be saved (disk full…), the sync stops with a clear message instead of carrying on as if saved.
+- Settings changed by another device (synced `data.json`) are picked up without restarting Obsidian.
+- On phones, configuration problems are shown once as a notice (there is no status bar). The permissions dialog checks the connection settings first.
+
+**Text read and written exactly**
+- `[[#Heading]]` and `[[Note|#alias]]` are links, no longer sent as tags; "`code`#x" is not a tag; tags named like `#constructor` or `#__proto__` work.
+- A BookStack page starting with `---` lines is kept as text, not turned into note properties.
+- A last line `Tags:` without tags is kept as text. Quoted (`tags: "a, b"`) and empty (`tags: null`) tags properties are read correctly.
+- `![[image.png\|300]]` in tables, links with escaped brackets in their text, and BookStack image addresses with parentheses now work.
+- Nothing inside code blocks or inline code is ever converted, in either direction (code fences indented in lists and unclosed fences included).
+- A link to a note that now names another page (the old page was deleted and a new one created) goes to the new page.
+
+**Files, renames, retries**
+- An image used by several pages is replaced once when changed, not once per page.
+- An image BookStack refuses to update is retried when the file changes again, not at every sync. A file that could not be downloaded (error, or over the size limit) is downloaded at the page's next download (once the limit allows it).
+- An image whose first upload failed is deleted from BookStack when it is no longer used, like any image the plugin uploaded.
+- Errors deleting no-longer-used files in BookStack are reported instead of being ignored.
+- A rename sent to BookStack while a move waits for its folder is kept; a later rename is no longer undone.
+- A page renamed in BookStack to the name of a folder holding only images gets a free name, instead of failing every sync.
+- An interrupted rename is completed safely, and a renamed shelf stays selected.
+- Names Windows cannot use for files (`CON`, `aux`…) get a "_"; a long name is never cut to end with a dot.
+- A page linking to a note whose deletion is waiting for your confirmation is no longer downloaded again at every sync.
+- Refused updates caused by a changed image or link are not retried by every background sync.
+
 ## 1.1.1
 
 - Fixed: the **BookStack permissions** dialog did not open for a user who may manage permissions but does not have BookStack's "Manage roles" permission (a usual non-admin setup): listing all roles is refused to such a user, and since 1.0.0 that refusal aborted the dialog with a message wrongly saying the user may not manage the item's permissions. The dialog now opens with the roles already set on the item, says why other roles cannot be added, and saves. Error messages now say exactly what was refused (managing this item's permissions, or the token itself).

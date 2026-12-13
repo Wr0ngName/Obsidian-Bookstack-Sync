@@ -410,7 +410,10 @@ export class SyncEngine {
 			else if (r.op === "create-page" || r.op === "create-chapter" || r.op === "create-book" || r.op === "create-shelf")
 				stale = !!e;
 			else if (!e) stale = r.op !== "shelve-book";
-			else if (r.op === "update") stale = e.mtime !== undefined && this.local.get(r.path)!.mtime === e.mtime;
+			// an update is settled once the note is back to its synced text (reverted, pulled over) —
+			// unless that very text was what got refused (a push for a changed file or link target,
+			// the text itself unchanged): that stays refused until the note changes, or "Sync now"
+			else if (r.op === "update") stale = e.mtime !== undefined && this.local.get(r.path)!.mtime === e.mtime && r.sig !== e.hash;
 			else if (r.op === "rename") stale = localNameOf(e.syncedPath) === localNameOf(e.path);
 			else if (r.op === "move") {
 				const lp = this.parentEntryOfPath(e.path);
@@ -464,9 +467,11 @@ export class SyncEngine {
 		this.localLower.clear();
 		this.textCache.clear();
 		this.unsupportedNotes = [];
+		this.existingLower.clear();
 		const candidates: LocalNode[] = [];
 		for (const t of this.targets) {
 			for (const v of await this.vault.list(t)) {
+				this.existingLower.add(v.path.toLowerCase()); // every name on disk is taken, synced or not
 				const role = roleOf(v.path, v.kind);
 				if (role === null) continue;
 				// skip anything below a hidden folder, and user-ignored names
@@ -632,8 +637,18 @@ export class SyncEngine {
 		return n && n.kind === expectedKind(e.type) ? n : undefined;
 	}
 
+	/**
+	 * Every path listed on disk at the start of the run (lower case), including what the sync
+	 * leaves aside (folders without notes, hidden or ignored names): a rename must never land on one.
+	 */
+	private readonly existingLower = new Set<string>();
+
 	private takenLower(lowerPath: string): boolean {
-		return this.localLower.has(lowerPath) || this.state.all().some((e) => e.path.toLowerCase() === lowerPath);
+		return (
+			this.localLower.has(lowerPath) ||
+			this.existingLower.has(lowerPath) ||
+			this.state.all().some((e) => e.path.toLowerCase() === lowerPath)
+		);
 	}
 
 	/** A note that may have gone since the listing (deleted meanwhile): null instead of an error. */
@@ -655,6 +670,7 @@ export class SyncEngine {
 	}
 
 	private trackLocal(path: string, kind: "file" | "folder", mtime: number): void {
+		this.existingLower.add(path.toLowerCase());
 		const role = roleOf(path, kind);
 		if (role === null) return;
 		this.local.set(path, { path, kind, mtime, role });
@@ -683,6 +699,12 @@ export class SyncEngine {
 			this.textCache.delete(p);
 			if (t !== undefined) this.textCache.set(np, t);
 			moved.push({ ...n, path: np });
+		}
+		for (const p of Array.from(this.existingLower)) {
+			const np = rebase(p, from.toLowerCase(), to.toLowerCase());
+			if (np === null) continue;
+			this.existingLower.delete(p);
+			this.existingLower.add(np);
 		}
 		for (const n of moved) {
 			const role = roleOf(n.path, n.kind);
@@ -724,23 +746,44 @@ export class SyncEngine {
 			const p = e.pendingRename;
 			if (!p) continue;
 			const from = e.path;
-			if ((await this.vault.stat(p.tmp)) !== null && (await this.vault.stat(p.to)) === null) {
+			let to = p.to;
+			if ((await this.vault.stat(p.tmp)) !== null) {
+				// stopped between the two steps: the item is under the temporary name. It goes to the
+				// new name — or back to its old one if a file has taken the new name meanwhile (a
+				// case-sensitive disk can hold both): never is the entry moved onto another file
+				const free = async (x: string) => (await this.vault.stat(x)) === null;
+				const dest = (await free(p.to)) ? p.to : (await free(from)) ? from : null;
+				if (dest === null) {
+					this.report.warnings.push(
+						`${from}: an interrupted rename left it as "${p.tmp}", and both "${p.to}" and "${from}" are taken now: rename it by hand`,
+					);
+					continue;
+				}
 				try {
-					await this.vault.rename(p.tmp, p.to); // stopped between the two steps
+					await this.vault.rename(p.tmp, dest);
 				} catch (err) {
 					if (isFatal(err)) throw err;
 					this.report.warnings.push(`${from}: could not finish an interrupted rename (${(err as Error).message}); will retry`);
 					continue;
 				}
+				to = dest;
+			} else if ((await this.vault.stat(p.to)) === null) {
+				to = from; // neither step happened (or the item was moved meanwhile): nothing to finish
 			}
-			if (from !== p.to && (await this.vault.stat(p.to)) !== null) {
-				this.state.relocate(from, p.to);
-				this.state.relocateSynced(from, p.to);
-				this.state.relocateAssets(from, p.to);
+			if (from !== to) {
+				this.state.relocate(from, to);
+				this.state.relocateSynced(from, to);
+				this.state.relocateAssets(from, to);
+				if (e.type === "bookshelf" && this.targets.has(from)) {
+					// a shelf folder: the selection follows it (else it would look gone, and be dropped)
+					this.targets.delete(from);
+					this.targets.add(to);
+					this.opts.onTargetRenamed?.(from, to);
+				}
 			}
 			delete e.pendingRename;
 			this.state.dirty = true;
-			this.log.info(`completed interrupted rename ${from} → ${p.to}`);
+			this.log.info(`completed interrupted rename ${from} → ${to}`);
 		}
 	}
 
@@ -1208,7 +1251,8 @@ export class SyncEngine {
 					continue;
 				}
 			}
-			if (this.canPull && e.remoteUnresolved?.some((id) => this.state.get(keyOf("page", id)))) {
+			// a page it links to now has a note: pulled again so the link becomes a [[link]]
+			if (this.canPull && e.remoteUnresolved?.some((id) => this.linkableNote(id) !== null)) {
 				await this.guarded(e.path, async () => {
 					const text = await this.vault.read(e.path);
 					if (hashText(text) !== e.hash) return; // edited meanwhile: converted at its next pull
@@ -1237,8 +1281,16 @@ export class SyncEngine {
 			this.blocked.delete(p.e.path);
 			await this.guarded(p.e.path, () => this.localGone(p.e, p.r, p.how));
 		}
-		await this.executeDeletions();
+		// at the end of the run: what BookStack refuses to delete is pulled back only by the next sync
+		this.retryingPostponed = true;
+		try {
+			await this.executeDeletions();
+		} finally {
+			this.retryingPostponed = false;
+		}
 	}
+
+	private retryingPostponed = false;
 
 	/** Linked item exists in BookStack but is gone locally (deleted, or moved out of the synced folders). */
 	private async localGone(e: Entry, r: RemoteNode, how = "deleted locally"): Promise<void> {
@@ -1343,6 +1395,9 @@ export class SyncEngine {
 			});
 			if (res.ok) {
 				pushedName = res.value;
+				// the snapshot of BookStack follows our own change: a later pass of this run (a
+				// deferred move) must not take it for a rename made in BookStack
+				r.name = pushedName;
 				renamed = true;
 				this.report.renamedOrMoved++;
 			}
@@ -1350,7 +1405,16 @@ export class SyncEngine {
 		let pushedParent: string | undefined;
 		let moved = false;
 		if (pushMove) {
-			if (localParent === null || (localParent === undefined && e.type !== "bookshelf")) return "defer";
+			if (localParent === null || (localParent === undefined && e.type !== "bookshelf")) {
+				// the move waits for its folder; a rename already sent is done: saved now, or it
+				// would be sent again (and a later rename taken for a BookStack one, then undone)
+				if (renamed) {
+					e.name = pushedName!;
+					e.syncedPath = joinPath(dirname(e.syncedPath), basename(e.path));
+					this.state.dirty = true;
+				}
+				return "defer";
+			}
 			const pe = this.state.get(localParent!)!;
 			const res = await this.attempt("move", e.path, `${e.path}\u0000${localParent}`, async () => {
 				if (e.type === "page") {
@@ -1440,7 +1504,8 @@ export class SyncEngine {
 			}
 		}
 		// a changed/new embedded image or attachment is a local change too
-		if (!localChanged && this.canPush && (await this.assetsDirty(e, localText))) localChanged = true;
+		let filesOnly = false;
+		if (!localChanged && this.canPush && (await this.assetsDirty(e, localText))) localChanged = filesOnly = true;
 		const remoteChanged = r.rev !== e.rev;
 		if (!localChanged && !remoteChanged) {
 			await this.rememberVisible(e, localText);
@@ -1463,6 +1528,12 @@ export class SyncEngine {
 			e.tagNames = rememberTags(rc.tags);
 			this.setBaseline(e, localHash, l.mtime, rc.rev, rcHash, localText);
 			await this.recordPulledLinks(e, pulled);
+			return;
+		}
+		if (filesOnly && this.canPull) {
+			// Only an embedded file changed here, the text did not: BookStack's text is taken first,
+			// then the file is sent with it — never a conflict, never BookStack's edit pushed over.
+			if (await this.pullContent(e, rc, localHash)) await this.pushContent(e);
 			return;
 		}
 		if (localChanged && e.rhash !== undefined && rcHash === e.rhash) {
@@ -1558,6 +1629,9 @@ export class SyncEngine {
 					else await this.api.deleteAttachment(k.id);
 				} catch (err) {
 					if (isFatal(err)) throw err;
+					this.report.warnings.push(
+						`${e.path}: ${k.path} was uploaded for an update BookStack then refused, and could not be removed again (${(err as Error).message}): it stays in BookStack unused`,
+					);
 				}
 			}
 		};
@@ -1607,7 +1681,7 @@ export class SyncEngine {
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
 					const st = await this.vault.stat(path);
 					// remember the failure so it is retried only when the file changes
-					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, link: ref.linkpath, mtime: st?.mtime, hash: "failed" };
+					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, link: ref.linkpath, mtime: st?.mtime, hash: "failed", owned: true };
 				}
 				kept.set(path, rec);
 			}
@@ -1623,10 +1697,26 @@ export class SyncEngine {
 					p.rec.url = res.url;
 					p.rec.hash = p.hash;
 					p.rec.mtime = (await this.vault.stat(p.path))?.mtime;
+					// the same file recorded by other pages (one BookStack image) is up to date for them too:
+					// they must not replace it again
+					for (const o of this.state.all()) {
+						if (o === e) continue;
+						for (const x of o.assets ?? []) {
+							if (x.kind === p.rec.kind && x.id === p.rec.id && x.path === p.path) {
+								x.url = p.rec.url;
+								x.hash = p.rec.hash;
+								x.mtime = p.rec.mtime;
+							}
+						}
+					}
 				} catch (err) {
 					if (isFatal(err)) throw err;
-					// keeps the old hash: retried with the next change
-					this.report.warnings.push(`${e.path}: could not update ${p.path} in BookStack: ${(err as Error).message}`);
+					// Not retried until the file changes again (like a failed upload): its time is
+					// recorded, its old hash kept — otherwise every sync would push the page again
+					p.rec.mtime = (await this.vault.stat(p.path))?.mtime;
+					this.report.warnings.push(
+						`${e.path}: could not update ${p.path} in BookStack (${(err as Error).message}); BookStack keeps the previous version until the file changes again`,
+					);
 				}
 			}
 			for (const old of previous) {
@@ -1640,6 +1730,9 @@ export class SyncEngine {
 					else await this.api.deleteAttachment(old.id);
 				} catch (err) {
 					if (isFatal(err)) throw err;
+					this.report.warnings.push(
+						`${e.path}: ${old.path} is no longer used by the note, but could not be deleted from BookStack (${(err as Error).message})`,
+					);
 				}
 			}
 			const all = [...kept.values(), ...previous.filter(isMarker)];
@@ -1667,8 +1760,11 @@ export class SyncEngine {
 		existing: AssetRecord[] | undefined,
 	): Promise<AssetRecord[] | undefined> {
 		const limit = this.opts.maxDownloadBytes ?? 20 * 1024 * 1024;
-		const records = [...(existing ?? [])];
 		if (limit <= 0) return existing;
+		// a file not downloaded because of an error, or a limit raised since, is tried again
+		const retry = (a: AssetRecord) =>
+			isMarker(a) && (a.hash === "retry" || (a.hash.startsWith("too-large:") && Number(a.hash.slice(10)) <= limit));
+		const records = (existing ?? []).filter((a) => !retry(a));
 		const known = new Set(records.map((r) => r.url));
 		for (const ref of findRemoteAssetRefs(markdown)) {
 			if (known.has(ref.url)) continue;
@@ -1684,15 +1780,22 @@ export class SyncEngine {
 				if (!isMarker(rec)) this.report.downloaded++;
 			} catch (err) {
 				if (isFatal(err)) throw err;
-				this.report.warnings.push(`${notePath}: could not download ${ref.url}: ${(err as Error).message}`);
-				records.push(this.marker(ref));
+				this.report.warnings.push(
+					`${notePath}: could not download ${ref.url}: ${(err as Error).message} (tried again when the page is next pulled)`,
+				);
+				records.push(this.marker(ref, "retry"));
 			}
 		}
 		return records.length ? records : undefined;
 	}
 
-	private marker(ref: RemoteAssetRef): AssetRecord {
-		return { path: "", kind: ref.kind, id: 0, url: ref.url, token: "", hash: "skipped" };
+	/**
+	 * A remote file that is not downloaded (stays a BookStack link). `why`: "skipped" = never ours
+	 * to fetch (not a gallery image, an external link…); "retry" = tried again at the next pull;
+	 * "too-large:<bytes>" = tried again once the download limit allows it.
+	 */
+	private marker(ref: RemoteAssetRef, why = "skipped"): AssetRecord {
+		return { path: "", kind: ref.kind, id: 0, url: ref.url, token: "", hash: why };
 	}
 
 	/** A file another synced page already has locally for the same BookStack URL. */
@@ -1844,7 +1947,9 @@ export class SyncEngine {
 			name = img.name && ext && !img.name.toLowerCase().endsWith(ext.toLowerCase()) ? img.name + ext : img.name || fromUrl;
 		} else {
 			const att = await this.api.getAttachment(ref.attachmentId!);
-			if (att.external || !att.content || att.uploaded_to !== pageId) return this.marker(ref);
+			if (att.external || !att.content) return this.marker(ref);
+			// attached to another page: shared once that page has it locally (sharedAsset), so asked again
+			if (att.uploaded_to !== pageId) return this.marker(ref, "retry");
 			id = att.id;
 			data = base64ToBytes(att.content);
 			const ext = att.extension ? `.${att.extension}` : "";
@@ -1854,7 +1959,7 @@ export class SyncEngine {
 			this.report.warnings.push(
 				`${notePath}: ${name} not downloaded (${Math.ceil(data.length / 1048576)} MB > download limit); it stays a BookStack link`,
 			);
-			return this.marker(ref);
+			return this.marker(ref, `too-large:${data.length}`);
 		}
 		const safe = wikilinkSafeFileName(name);
 		const hash = hashBytes(data);
@@ -1937,7 +2042,8 @@ export class SyncEngine {
 			link: rec?.link ?? link,
 			mtime: st?.mtime,
 			hash,
-			owned: rec ? rec.owned : true,
+			// a record that was never uploaded (a failed upload, id 0) is ours once uploaded now
+			owned: rec && rec.id !== 0 ? rec.owned : true,
 		};
 	}
 
@@ -2081,12 +2187,7 @@ export class SyncEngine {
 			bases: this.linkBases(),
 			selfId: e.id,
 			records: e.links,
-			pathOf: (id) => {
-				// only a note that is there: never a note that would have to be created for it
-				const t = this.state.get(keyOf("page", id));
-				if (!t || (this.inTargets(t.path) && !this.localFor(t))) return null;
-				return t.path;
-			},
+			pathOf: (id) => this.linkableNote(id),
 			idOfSlug: (book, page) => this.pageSlugs.get(`${book}/${page}`) ?? null,
 			headings: (id) => this.headingsOf(id),
 			link: (p, subpath, alias) => this.vault.noteLink(p, e.path, subpath, alias),
@@ -2094,6 +2195,17 @@ export class SyncEngine {
 		});
 		// every link of the page, in order: what we sent (restored) and what BookStack added
 		return { body: r.markdown, links: r.records.length ? r.records : undefined, unresolved: r.unresolved };
+	}
+
+	/**
+	 * The note a BookStack link to page `id` becomes a [[link]] to: only a note that is there,
+	 * never one that would have to be created for it. The one rule for converting links and for
+	 * deciding that a page linking to it must be pulled again (relink).
+	 */
+	private linkableNote(id: number): string | null {
+		const t = this.state.get(keyOf("page", id));
+		if (!t || (this.inTargets(t.path) && !this.localFor(t))) return null;
+		return t.path;
 	}
 
 	/** After a pull: what the note now links to, in both directions. */
@@ -2261,7 +2373,9 @@ export class SyncEngine {
 							path: e.path,
 							op: "delete",
 							message: this.canPull
-								? "BookStack refused to delete it (no delete permission): it was restored from BookStack"
+								? this.retryingPostponed
+									? "BookStack refused to delete it (no delete permission): it is restored from BookStack at the next sync"
+									: "BookStack refused to delete it (no delete permission): it was restored from BookStack"
 								: "BookStack refused to delete it (no delete permission): it is still in BookStack, and no longer synced with this vault",
 						});
 						return;
