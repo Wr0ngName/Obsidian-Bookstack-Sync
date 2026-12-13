@@ -210,7 +210,7 @@ export class BookStackClient {
 		return Math.min(500 * 2 ** attempt, this.maxBackoffMs);
 	}
 
-	async request<T>(method: HttpMethod, path: string, body?: unknown, raw: boolean | "bytes" = false): Promise<T> {
+	async request<T>(method: HttpMethod, path: string, body?: unknown, raw: boolean | "bytes" | "headers" = false): Promise<T> {
 		const err = validateBaseUrl(this.baseUrl);
 		if (err) throw new BookStackError("config", err);
 		const url = `${this.baseUrl}/api/${path.replace(/^\/+/, "")}`;
@@ -260,6 +260,7 @@ export class BookStackClient {
 			}
 
 			if (status >= 200 && status < 300) {
+				if (raw === "headers") return res.headers as unknown as T;
 				if (raw === "bytes") return (res.bytes ?? new TextEncoder().encode(res.text)) as unknown as T;
 				if (status === 204 || res.text === "") return undefined as T;
 				if (raw) return res.text as unknown as T;
@@ -523,6 +524,12 @@ export class BookStackClient {
 			`image-gallery?count=1&filter[path]=${encodeURIComponent(path)}`,
 		);
 		return res?.data?.[0] ?? null;
+	}
+	/** The size of a gallery image in bytes, asked before downloading it (null: BookStack did not say). */
+	async imageSize(id: number): Promise<number | null> {
+		const h = await this.request<Record<string, string>>("HEAD", `image-gallery/${id}/data`, undefined, "headers");
+		const n = Number(h["content-length"]);
+		return h["content-length"] !== undefined && Number.isFinite(n) ? n : null;
 	}
 	downloadImage(id: number): Promise<Uint8Array> {
 		return this.request<Uint8Array>("GET", `image-gallery/${id}/data`, undefined, "bytes");

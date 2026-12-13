@@ -57,9 +57,27 @@ export class FsVault implements VaultAdapter {
 	async mkdir(p: string): Promise<void> {
 		await fs.mkdir(this.abs(p), { recursive: true });
 	}
+	/**
+	 * Behave like Obsidian with "Automatically update internal links" on: renaming a note rewrites
+	 * the [[wikilinks]] to it in every note ([[Old]], [[Old|alias]], [[Old#heading]]).
+	 */
+	updateLinksOnRename = false;
+
 	async rename(from: string, to: string): Promise<void> {
 		if (await this.stat(to)) throw new Error(`Destination exists: ${to}`);
 		await fs.rename(this.abs(from), this.abs(to));
+		if (!this.updateLinksOnRename || !/\.md$/i.test(from)) return;
+		const stem = (p: string) => (p.split("/").pop() ?? p).replace(/\.md$/i, "");
+		const [oldName, newName] = [stem(from), stem(to)];
+		if (oldName === newName) return;
+		const esc = oldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const re = new RegExp(`\\[\\[${esc}(?=[\\]|#])`, "g");
+		for (const f of await this.tree()) {
+			if (!f.endsWith(".md")) continue;
+			const text = await this.read(f);
+			const next = text.replace(re, `[[${newName}`);
+			if (next !== text) await this.write(f, next);
+		}
 	}
 	async trash(p: string): Promise<void> {
 		const dest = nodePath.join(this.root, ".trash", `${Date.now()}-${p.replace(/\//g, "__")}`);

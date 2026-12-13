@@ -27,6 +27,26 @@ export function remoteNameOf(localName: string): string {
 }
 
 /**
+ * The BookStack name for a note or folder the user renamed in the vault: the characters a file
+ * name cannot hold (":", "?", "/", "#"…, written "_" or "＃" locally) are kept from the BookStack
+ * name wherever the user did not change them. "Q_ Why_" renamed "Q_ Why not_" → "Q: Why not?"
+ * for a page named "Q: Why?"; a case-only rename keeps them all.
+ */
+export function remoteNameFor(localName: string, previousRemote: string): string {
+	const orig = Array.from(previousRemote);
+	const was = Array.from(sanitizeName(previousRemote));
+	const now = Array.from(localName);
+	// only when the local name was made character for character (nothing trimmed, cut or added)
+	if (was.length !== orig.length) return remoteNameOf(localName);
+	if (now.length === was.length) return now.map((c, i) => (c === was[i] ? orig[i] : remoteNameOf(c))).join("");
+	let p = 0;
+	while (p < now.length && p < was.length && now[p] === was[p]) p++;
+	let q = 0;
+	while (q < now.length - p && q < was.length - p && now[now.length - 1 - q] === was[was.length - 1 - q]) q++;
+	return orig.slice(0, p).join("") + remoteNameOf(now.slice(p, now.length - q).join("")) + orig.slice(orig.length - q).join("");
+}
+
+/**
  * The name earlier versions (up to 1.0.2) gave a BookStack item, "#" kept: an existing note or
  * folder named that way is the same item (it is renamed once to the linkable name).
  */

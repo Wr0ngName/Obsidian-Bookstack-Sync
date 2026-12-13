@@ -70,7 +70,20 @@ export function fixMarkdownLinkPercent(link: string): string {
 	return link.slice(0, i + 2) + link.slice(i + 2, -1).replace(/%(?!20)/g, "%25") + ")";
 }
 
-export function resolveLinkAmong(linkpath: string, fromPath: string, files: string[]): string | null {
+/** The vault's files, indexed once for many link resolutions (rebuilding it per link is O(files)). */
+export interface FileIndex {
+	files: string[];
+	set: Set<string>;
+	lower: Map<string, string>;
+}
+
+export function fileIndex(files: string[]): FileIndex {
+	return { files, set: new Set(files), lower: new Map(files.map((f) => [f.toLowerCase(), f])) };
+}
+
+export function resolveLinkAmong(linkpath: string, fromPath: string, filesOrIndex: string[] | FileIndex): string | null {
+	const idx = Array.isArray(filesOrIndex) ? fileIndex(filesOrIndex) : filesOrIndex;
+	const { files, set, lower } = idx;
 	const dir = fromPath.includes("/") ? fromPath.slice(0, fromPath.lastIndexOf("/")) : "";
 	const norm = (p: string): string => {
 		const out: string[] = [];
@@ -81,8 +94,6 @@ export function resolveLinkAmong(linkpath: string, fromPath: string, files: stri
 		}
 		return out.join("/");
 	};
-	const set = new Set(files);
-	const lower = new Map(files.map((f) => [f.toLowerCase(), f]));
 	const tryPath = (p: string): string | null => (set.has(p) ? p : (lower.get(p.toLowerCase()) ?? null));
 	if (linkpath.startsWith("./") || linkpath.startsWith("../")) return tryPath(norm(`${dir}/${linkpath}`));
 	// a bare file name prefers the note's own folder; a path prefers the vault-absolute match

@@ -15,6 +15,12 @@ A full code review of 1.1.1, with a regression test for every fix (most against 
 - A new note whose images or links could not be sent is retried, instead of keeping BookStack's raw version as "synced".
 - A note that cannot be read or written (locked file) no longer stops the whole sync.
 
+- Links Obsidian rewrites when a note they point to is renamed or moved (by you, or by the sync after a rename in BookStack) are no longer taken for your edits: no false conflicts (in Pull only, such a note was asked about at the next BookStack edit), and a link kept from the last sync is never written back with the old name (it led nowhere).
+- **Push only** and **Pull only** are mirrors: a note changed on both sides is no longer a question. Push only: the vault's version goes to BookStack (kept in its revisions); a page changed only in BookStack is reported once instead of being downloaded again at every sync. Pull only: BookStack's version replaces the note (kept in Obsidian's File recovery).
+- A tag renamed in BookStack only by its capitals (or a space for "_") is now noticed: with an edit in Obsidian at the same time, you are asked, instead of the rename being silently undone.
+- After the sync data is lost (reinstall, new device, *Reset sync state*), notes are paired with their pages without false conflicts: images and attachments both sides already have are recognised by their content (never downloaded or uploaded again), links to pages paired later in the same sync compare equal.
+- A note deleted in Obsidian and another one with the same text created later (two notes from one template) are no longer taken for one note moved: the page is deleted and a new one created. A move made by another program is still recognised (the note disappears and reappears at the same moment).
+
 **Reliable connection**
 - Requests time out (1 minute, uploads 5 minutes) instead of waiting forever.
 - Creating something is never retried after a network error or server error, so a slow server can no longer get duplicate pages, images or attachments. Rate limits (429) are still waited for and retried.
@@ -46,6 +52,12 @@ A full code review of 1.1.1, with a regression test for every fix (most against 
 - Names Windows cannot use for files (`CON`, `aux`…) get a "_"; a long name is never cut to end with a dot.
 - A page linking to a note whose deletion is waiting for your confirmation is no longer downloaded again at every sync.
 - Refused updates caused by a changed image or link are not retried by every background sync.
+- Renaming a note in the vault keeps the characters BookStack has that a file name cannot hold: "Q_ Why_" renamed "Q_ Why not_" makes the page "Q: Why not?" (it became "Q_ Why not_").
+- A link whose text is an image — `[![photo](photo.png)](Other note.md)`, or a thumbnail linking to a big image — goes to BookStack as an image linking to the page or file, and comes back exactly as written.
+- An image over the download limit is not downloaded at all (its size is asked first; before, it was downloaded, then dropped).
+- An image BookStack's editor shows resized (`…/scaled-1680-/…`) that the vault already has is not downloaded again.
+- Faster on large vaults: moving a folder of notes is handled once for the folder (it was once per note, rescanning everything each time), links are resolved against an index built once per sync, files shared between pages are looked up in an index.
+- Checked against BookStack: moving a book between shelves keeps on them the books the token's user cannot see.
 
 ## 1.1.1
 

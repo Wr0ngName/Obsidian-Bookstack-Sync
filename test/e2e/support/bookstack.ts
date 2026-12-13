@@ -69,13 +69,30 @@ export async function firstHeadingAnchor(pageId: number): Promise<string> {
 /** a 1×1 PNG */
 export const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64");
 
+/** a 2×1 PNG (another image than PNG) */
+export const PNG2 = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGP4z8DwnwEIGBgAJ/oD/a2lzZ8AAAAASUVORK5CYII=",
+	"base64",
+);
+
+/** The bytes BookStack holds for a gallery image. */
+export async function imageData(id: number): Promise<Buffer> {
+	const r = await fetch(`${BASE}/api/image-gallery/${id}/data`, { headers: { Authorization: AUTH } });
+	if (!r.ok) throw new Error(`image ${id}: HTTP ${r.status}`);
+	return Buffer.from(await r.arrayBuffer());
+}
+
+/** The images uploaded to a page. */
+export const galleryOf = async (pageId: number) =>
+	(await bs<{ data: { id: number; url: string }[] }>("GET", `image-gallery?filter[uploaded_to]=${pageId}`)).data;
+
 /** Upload an image to a page's gallery, as BookStack's editor does. */
 export async function uploadImage(pageId: number, name: string, bytes: Uint8Array = PNG): Promise<{ id: number; url: string }> {
 	const form = new FormData();
 	form.append("type", "gallery");
 	form.append("uploaded_to", String(pageId));
 	form.append("name", name);
-	form.append("image", new Blob([bytes]), name);
+	form.append("image", new Blob([Uint8Array.from(bytes)]), name); // (a copy on a plain ArrayBuffer, as Blob wants)
 	const r = await fetch(`${BASE}/api/image-gallery`, { method: "POST", headers: { Authorization: AUTH }, body: form });
 	if (!r.ok) throw new Error(`upload ${name}: HTTP ${r.status} ${(await r.text()).slice(0, 300)}`);
 	return (await r.json()) as { id: number; url: string };

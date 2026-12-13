@@ -13,7 +13,7 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 - **Links and embeds that work on both sides.** `[[Note]]`, `[[Note#Heading]]` and `![[Note]]` become real BookStack links, heading anchors and page includes; links written in BookStack become links in your notes, in your own link style.
 - **Images and files included.** Embedded images and linked files are uploaded with the note; images and attachments added in BookStack are downloaded into your attachment folder.
 - **Tags and properties.** The `tags` property and inline `#tags` are the page's BookStack tags; your other properties stay in Obsidian.
-- **Safe by design.** Nothing is ever deleted silently: deletions go to BookStack's recycle bin or your trash, large deletions ask first, and an item edited on the other side is never deleted. Conflicts show both versions side by side with the differences marked.
+- **Safe by design.** Nothing is ever deleted silently: deletions go to BookStack's recycle bin or your trash, large deletions ask first, and in two-way sync an item edited on the other side is never deleted. Conflicts show both versions side by side with the differences marked.
 - **Respects BookStack permissions.** Works with any account (no admin needed), including read-only ones; actions BookStack refuses are reported, never lost. Edit a page's permissions right from Obsidian.
 - **Private.** Talks only to your own BookStack. No telemetry. Your API token is kept in Obsidian's secret storage, not in your vault.
 - **Desktop and mobile.**
@@ -49,7 +49,7 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 
 ## Staying in control
 
-- **Conflicts** — when a note changed on both sides, a dialog shows both versions side by side, the changed words marked, and you choose (or set a default: keep Obsidian's, keep BookStack's, or skip). The discarded version stays recoverable: BookStack keeps page revisions, Obsidian keeps file-recovery snapshots.
+- **Conflicts** — when a note changed on both sides, a dialog shows both versions side by side, the changed words marked, and you choose (or set a default: keep Obsidian's, keep BookStack's, or skip). The discarded version stays recoverable: BookStack keeps page revisions, Obsidian keeps file-recovery snapshots. In *Push only* or *Pull only*, one side mirrors the other: nothing to choose. Links Obsidian updates after a rename never count as your edits.
 - **Deletions** — propagate both ways, but to BookStack's recycle bin or your trash (following Obsidian's *Deleted files* setting). Above your *Deletion safety threshold*, or for a whole shelf, a dialog lists exactly what would go; *Cancel* deletes nothing.
 - **What is waiting** — the status bar shows the state of the open note (synced, not yet synced, refused, not synced) and anything waiting for you. On phones, which have no status bar, a notice reminds you when you come back to Obsidian.
 - **Sync report** — the command *Show last sync report* lists everything that happened, with warnings and errors.
@@ -94,6 +94,8 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 **Can I use it on several devices?** Yes. Enter the token secret once on each device. If you sync the `.obsidian` folder between devices, the plugin's sync data travels too: let one device sync at a time (e.g. *Live* mode on one, *Manual* on the others). *Keep the BookStack ID in each note* additionally lets any device recognise every note for certain.
 
 **What happens if I rename or move a note?** The page is renamed or moved in BookStack (links to it keep working: BookStack links use permanent IDs). The same goes the other way.
+
+**And if I move a note out of the synced shelves?** Out of the sync folder, or into a folder that is not a selected shelf: nothing syncs it there, so its page leaves BookStack, like a deletion (recycle bin, large numbers ask first). The note itself stays exactly as it is.
 
 **I deleted a lot of notes by mistake.** If the deletion was above the safety threshold, the plugin asked before deleting anything in BookStack. Otherwise the pages are in BookStack's recycle bin, and your notes in your trash.
 

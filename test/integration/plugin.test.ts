@@ -2,7 +2,7 @@
  * End-to-end tests of the real plugin class (src/main.ts) running on the
  * in-memory Obsidian mock against the docker BookStack.
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { App, Menu, notices, openedModals, TFile } from "../support/obsidian-mock";
 import BookStackSyncPlugin from "../../src/main";
 import { hashText } from "../../src/core/content";
@@ -437,6 +437,42 @@ describe("plugin end-to-end", () => {
 		expect(await app.vault.adapter.exists("Shelf")).toBe(false);
 		expect(plugin.settings.syncTargets).toEqual([]);
 		expect((plugin as unknown as { data: { syncTargets: string[] } }).data.syncTargets).toEqual([]); // saved
+	});
+
+	for (const reverse of [false, true]) {
+		it(`moving a folder of notes in Obsidian: one rename for the folder, not one per note (events ${reverse ? "children first" : "folder first"}); the sync moves the chapter, nothing duplicated`, async () => {
+			await seedRemote(api, "Shelf");
+			await start(settings());
+			await within(plugin.syncNow());
+			for (let i = 0; i < 20; i++) await app.vault.create(`Shelf/Book A/Chapter 1/N${i}.md`, `note ${i}`);
+			await within(plugin.syncNow());
+			expect((await api.listPages()).length).toBe(22);
+			app.vault.reverseRenameEvents = reverse;
+			const relocate = vi.spyOn(plugin.syncState, "relocateAssets");
+			await app.fileManager.renameFile(app.vault.getAbstractFileByPath("Shelf/Book A/Chapter 1")!, "Shelf/Book A/Chapter One");
+			if (!reverse) {
+				expect(relocate).toHaveBeenCalledTimes(1); // the folder's event covers its 22 notes
+				expect(plugin.syncState.hints).toHaveLength(1);
+			}
+			await within(plugin.syncNow());
+			expect((await api.listChapters()).map((c) => c.name)).toEqual(["Chapter One"]);
+			expect((await api.listPages()).length).toBe(22); // same pages, moved with their chapter
+			expect(app.vault.text("Shelf/Book A/Chapter One/N7.md")).toBe("note 7");
+		});
+	}
+
+	it("notes deleted or created in Obsidian are noted with their time, and consumed by the next sync", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings());
+		await within(plugin.syncNow());
+		await app.fileManager.trashFile(app.vault.getAbstractFileByPath("Shelf/Book A/Intro.md")!);
+		await app.vault.create("Shelf/Book A/New.md", "new");
+		await app.vault.createFolder("Elsewhere");
+		await app.vault.create("Elsewhere/Not synced.md", "x"); // not in a synced shelf: not noted
+		expect([...plugin.syncState.vanished.keys()]).toEqual(["Shelf/Book A/Intro.md"]);
+		expect([...plugin.syncState.appeared.keys()]).toEqual(["Shelf/Book A/New.md"]);
+		await within(plugin.syncNow());
+		expect(plugin.syncState.vanished.size + plugin.syncState.appeared.size).toBe(0);
 	});
 
 	it("unloading the plugin during a sync stops it: nothing more is done, nothing is shown", async () => {

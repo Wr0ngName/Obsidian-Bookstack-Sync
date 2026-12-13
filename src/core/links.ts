@@ -32,6 +32,8 @@ export interface NoteLink {
 	block: string | null;
 	/** wiki alias, or the markdown link text */
 	alias: string | null;
+	/** the link's text is an image (`[![alt](img)](Note.md)`): `alias` is that image, kept as written */
+	imageLabel?: boolean;
 }
 
 export interface LinkRecord {
@@ -70,7 +72,17 @@ export function findNoteLinks(body: string): NoteLink[] {
 		const path = hash === -1 ? target : target.slice(0, hash);
 		const linkpath = path.split("/").map(decodeSeg).join("/").trim();
 		const sub = splitSubpath(hash === -1 ? "" : decodeSeg(target.slice(hash + 1)));
-		out.push({ token: l.token, start: l.index, end: l.index + l.token.length, embed: l.embed, form: "md", linkpath, ...sub, alias: l.label });
+		out.push({
+			token: l.token,
+			start: l.index,
+			end: l.index + l.token.length,
+			embed: l.embed,
+			form: "md",
+			linkpath,
+			...sub,
+			alias: l.label,
+			...(l.labelImage ? { imageLabel: true } : {}),
+		});
 	}
 	return out.sort((a, b) => a.start - b.start);
 }
@@ -234,7 +246,9 @@ export async function linksToRemote(body: string, ctx: ToRemoteContext): Promise
 						// (a note named with "＃" — the linkable "#" — reads "#" in BookStack)
 						const name = remoteNameOf(l.form === "wiki" ? l.linkpath.replace(/\.md$/i, "") : noteName(t.path));
 						const label = l.alias || (l.heading ? `${name} > ${l.heading}` : name);
-						rep = `[${escapeLabel(label)}](${ctx.base}/link/${t.id}${anchor ? `#${anchor}` : ""})`;
+						// an image as the link's text stays that image (already converted to its BookStack address)
+						const text = l.imageLabel ? label : escapeLabel(label);
+						rep = `[${text}](${ctx.base}/link/${t.id}${anchor ? `#${anchor}` : ""})`;
 					}
 				}
 			}
@@ -272,6 +286,16 @@ export interface ToLocalContext {
 	link(path: string, subpath: string, alias: string): Promise<string>;
 	/** this page's note */
 	selfPath: string;
+	/** the note a link target resolves to now (to tell whether a kept link still names its page's note) */
+	targetOf?(linkpath: string): Promise<string | null>;
+}
+
+/** The page a BookStack link text goes to ({{@id}}, …/link/id, …/books/b/page/p), or null. */
+function remotePageId(remote: string, idOfSlug: (book: string, page: string) => number | null): number | null {
+	const m = /\{\{@(\d+)|\/link\/(\d+)|\/books\/([^/#?)\s]+)\/page\/([^/#?)\s]+)/.exec(remote);
+	if (!m) return null;
+	if (m[1] ?? m[2]) return Number(m[1] ?? m[2]);
+	return idOfSlug(decodeSeg(m[3]), decodeSeg(m[4]));
 }
 
 export interface ToLocalResult {
@@ -315,7 +339,17 @@ export async function linksToLocal(markdown: string, ctx: ToLocalContext): Promi
 	// 1. what we wrote ourselves goes back exactly as it was written. Matched in order: two
 	//    links that look the same in BookStack ([[Details]], [[Shelf/…/Details]]) each get theirs.
 	const byRemote = new Map<string, string[]>();
-	for (const r of ctx.records ?? []) byRemote.set(r.remote, [...(byRemote.get(r.remote) ?? []), r.local]);
+	for (const r of ctx.records ?? []) {
+		// a link written as it was last time only while it still names that page's note: after
+		// the note was renamed or moved, the old [[Old name]] would lead nowhere — written anew below
+		const id = remotePageId(r.remote, (b, p) => ctx.idOfSlug(b, p));
+		const l = findNoteLinks(r.local)[0];
+		if (id !== null && l && l.linkpath !== "" && ctx.targetOf) {
+			const want = ctx.pathOf(id);
+			if (want !== null && (await ctx.targetOf(l.linkpath)) !== want) continue;
+		}
+		byRemote.set(r.remote, [...(byRemote.get(r.remote) ?? []), r.local]);
+	}
 	for (const remote of [...byRemote.keys()].sort((a, b) => b.length - a.length)) {
 		const locals = byRemote.get(remote)!;
 		let from = 0;

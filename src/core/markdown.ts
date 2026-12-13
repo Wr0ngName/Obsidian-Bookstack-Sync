@@ -76,6 +76,8 @@ export interface MarkdownLink {
 	label: string;
 	/** the target as written, without the <…> */
 	target: string;
+	/** the link's text is an image, `[![alt](img)](target)`: `label` is that image's markdown, as written */
+	labelImage?: boolean;
 }
 
 // a name may contain "]" ("Notes [draft]"): the link ends at the LAST "]]" of a run of brackets
@@ -85,6 +87,9 @@ const WIKI_RE = /(!?)\[\[([^\n]+?)\]\](?!\])/g;
 // (Obsidian writes "Tools%20(old)/a.png" unencoded); an optional "title". A link whose label is
 // an image, `[![alt](img)](target)`, is not read as a link: the image inside it is found on its own.
 const MD_RE = /(!?)\[(?!!\[)((?:\\.|[^\]\n\\])*)\]\(\s*(<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\)/g;
+
+// a link whose text is one image, `[![alt](img.png)](target)` (the image itself is found by MD_RE)
+const IMG_LINK_RE = /\[(!\[(?:\\.|[^\]\n\\])*\]\(\s*(?:<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\))\]\(\s*(<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\)/g;
 
 /** [[wikilinks]] and ![[embeds]] outside code, in order. */
 export function wikiLinks(text: string, masked = maskCode(text)): WikiLink[] {
@@ -106,18 +111,28 @@ export function wikiLinks(text: string, masked = maskCode(text)): WikiLink[] {
 	});
 }
 
-/** [markdown](links) and ![images](…) outside code, in order. */
+/**
+ * [markdown](links) and ![images](…) outside code, in order. A link whose text is an image is
+ * listed as well as the image inside it (its range contains the image's).
+ */
 export function markdownLinks(text: string, masked = maskCode(text)): MarkdownLink[] {
-	return [...masked.matchAll(MD_RE)].map((m) => {
-		const target = m[3].startsWith("<") ? m[3].slice(1, -1) : m[3];
-		return {
-			index: m.index,
-			token: text.slice(m.index, m.index + m[0].length),
-			embed: m[1] === "!",
-			label: m[2].replace(/\\([[\]\\])/g, "$1"),
-			target,
-		};
-	});
+	const unbracket = (t: string) => (t.startsWith("<") ? t.slice(1, -1) : t);
+	const plain: MarkdownLink[] = [...masked.matchAll(MD_RE)].map((m) => ({
+		index: m.index,
+		token: text.slice(m.index, m.index + m[0].length),
+		embed: m[1] === "!",
+		label: m[2].replace(/\\([[\]\\])/g, "$1"),
+		target: unbracket(m[3]),
+	}));
+	const withImage: MarkdownLink[] = [...masked.matchAll(IMG_LINK_RE)].map((m) => ({
+		index: m.index,
+		token: text.slice(m.index, m.index + m[0].length),
+		embed: false,
+		label: text.slice(m.index + 1, m.index + 1 + m[1].length),
+		target: unbracket(m[2]),
+		labelImage: true,
+	}));
+	return [...plain, ...withImage].sort((a, b) => a.index - b.index);
 }
 
 /**

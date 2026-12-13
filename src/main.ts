@@ -12,7 +12,7 @@ import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
 import { normalizeRoot, RootedVault, rootAfterRename, toEnginePath } from "./core/rooted-vault";
 import { NoteStatus, noteStatus } from "./core/note-status";
-import { ignoreMatcher, isIgnoredPath } from "./core/names";
+import { ignoreMatcher, isIgnoredPath, rebase } from "./core/names";
 import { BookStackSyncSettings, isInTargets, legacyTokenSecret, normalizeSettings } from "./settings";
 
 const STATE_FILE = "bookstack-sync.json";
@@ -57,6 +57,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	private noteStatusEl!: HTMLElement;
 	private saveChain: Promise<void> = Promise.resolve();
 	private stateSaveTimer: number | null = null;
+	/** Folder moves just handled: the per-item events that follow are covered by them. */
+	private recentFolderMoves: { from: string; to: string; until: number }[] = [];
 	/** Sync-folder moves just applied (their per-file events must not become rename hints). */
 	private recentRootMoves: { from: string; to: string; until: number }[] = [];
 
@@ -123,11 +125,17 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("modify", (f) => this.onLocalChange(f.path)));
 		this.registerEvent(
 			this.app.vault.on("create", (f) => {
+				this.noteSeen(f, "appeared");
 				this.onLocalChange(f.path);
 				this.warnIfUnsyncable(f.path);
 			}),
 		);
-		this.registerEvent(this.app.vault.on("delete", (f) => this.onLocalChange(f.path)));
+		this.registerEvent(
+			this.app.vault.on("delete", (f) => {
+				this.noteSeen(f, "vanished");
+				this.onLocalChange(f.path);
+			}),
+		);
 
 		// The vault index is only complete once the layout is ready: syncing earlier
 		// would see a partial vault and could treat missing notes as deleted.
@@ -277,6 +285,19 @@ export default class BookStackSyncPlugin extends Plugin {
 		return this.app.vault.getAbstractFileByPath(vaultPath) instanceof TFolder;
 	}
 
+	/**
+	 * A note of the synced shelves disappeared or appeared (when: so the sync can tell a move
+	 * made by another program, seen as both at once, from a deletion — see the engine's couldBeMove).
+	 */
+	private noteSeen(f: TAbstractFile, what: "vanished" | "appeared"): void {
+		if (!this.layoutReady || !(f instanceof TFile) || f.extension !== "md") return; // startup lists every file as "created"
+		const rel = this.rel(f.path);
+		if (!isInTargets(rel, this.settings.syncTargets) || this.selfOps.isOwnChange(f.path)) return;
+		if (what === "vanished") this.syncState.noteVanished(rel, Date.now());
+		else this.syncState.noteAppeared(rel, Date.now());
+		this.scheduleStateSave();
+	}
+
 	private onLocalChange(path: string): void {
 		if (!this.layoutReady || !this.isLive()) return;
 		if (!isInTargets(this.rel(path), this.settings.syncTargets)) return;
@@ -311,6 +332,15 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		const oldRel = this.rel(oldPath);
 		const newRel = this.rel(file.path);
+		// A folder move is one event for the folder, then one per item in it: those are already
+		// covered by the folder's (every record and hint follows the folder), so they are not
+		// handled one by one — moving a large folder must not rescan everything per file.
+		this.recentFolderMoves = this.recentFolderMoves.filter((m) => m.until > Date.now());
+		if (this.recentFolderMoves.some((m) => rebase(oldRel, m.from, m.to) === newRel && oldRel !== m.from)) {
+			if (file instanceof TFile) this.warnIfUnsyncable(file.path);
+			return;
+		}
+		if (file instanceof TFolder) this.recentFolderMoves.push({ from: oldRel, to: newRel, until: Date.now() + 10000 });
 		// embedded files follow moves made in Obsidian (inside or outside the sync folder)
 		this.syncState.relocateAssets(oldRel, newRel);
 		if (this.syncState.dirty) this.scheduleStateSave();

@@ -71,6 +71,13 @@ function originalImagePath(path: string): string {
 	return path.replace(/\/(?:scaled|thumbs)-\d*-\d*\//, "/");
 }
 
+/** The image a BookStack image address shows ("/uploads/images/…", resized copies → the original), or null. */
+export function imagePathOf(url: string): string | null {
+	const clean = url.split(/[?#]/)[0];
+	const i = clean.indexOf("/uploads/images/");
+	return i === -1 ? null : originalImagePath(clean.slice(i));
+}
+
 /** BookStack-hosted images and attachment links in remote markdown, outside code. */
 export function findRemoteAssetRefs(markdown: string): RemoteAssetRef[] {
 	const out: RemoteAssetRef[] = [];
@@ -197,9 +204,18 @@ export function toRemoteMarkdown(body: string, replacements: Map<string, string>
 	if (replacements.size === 0) return body;
 	const masked = maskCode(body);
 	const hits: { start: number; end: number; text: string }[] = [];
-	for (const t of [...wikiLinks(body, masked), ...markdownLinks(body, masked)]) {
+	for (const t of wikiLinks(body, masked)) {
 		const rep = replacements.get(t.token);
 		if (rep !== undefined) hits.push({ start: t.index, end: t.index + t.token.length, text: rep });
+	}
+	for (const t of markdownLinks(body, masked)) {
+		const rep = replacements.get(t.token);
+		if (rep === undefined) continue;
+		const url = t.labelImage ? /\]\(([^)\s]*)\)$/.exec(rep)?.[1] : undefined;
+		// a link whose text is an image, to a file: the image stays its text (itself converted),
+		// the link goes to the file's BookStack address
+		const text = url !== undefined ? `[${toRemoteMarkdown(t.label, replacements)}](${url})` : rep;
+		hits.push({ start: t.index, end: t.index + t.token.length, text });
 	}
 	hits.sort((a, b) => a.start - b.start);
 	let out = "";
@@ -223,6 +239,11 @@ export function toLocalMarkdown(markdown: string, assets: AssetRecord[] | undefi
 	for (const a of assets) {
 		if (isMarker(a) || a.id === 0) continue;
 		const url = escapeRe(a.url);
+		if (/^\[!\[/.test(a.token)) {
+			// a link with an image as its text, to this file: back to exactly what the note had
+			out = replaceOutsideCode(out, new RegExp(`\\[!\\[[^\\]\\n]*\\]\\([^)\\n]*\\)\\]\\(<?${url}>?\\)`, "g"), () => a.token);
+			continue;
+		}
 		if (a.kind === "image") {
 			out = replaceOutsideCode(out, new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g"), () => a.token);
 		} else {

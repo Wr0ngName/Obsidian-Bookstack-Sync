@@ -443,9 +443,34 @@ export function sameContent(localText: string, remoteMarkdown: string, remoteTag
 	return key(noteTags(local, known)) === key([...toApiTags(inlineTokens(remoteBody), known), ...remoteTags]);
 }
 
-/** Identity of remote page content, independent of revision bumps from renames/moves. */
+/**
+ * Identity of remote page content as saved by versions up to 1.1.1: tags compared through a
+ * lossy, case-folded encoding (a tag renamed "Topic" → "topic" or "in progress" → "in_progress"
+ * in BookStack looked unchanged). Only read back, for baselines saved by those versions.
+ */
 export function remoteContentHash(markdown: string, tags: ApiTag[]): string {
 	return hashText(`${normalizeText(markdown)}\n\u0000${tagSet(tags)}`);
+}
+
+const IDENTITY_V2 = "v2|";
+
+/** Exact BookStack tags, in a stable order (names and values as BookStack has them). */
+export function exactTagKey(tags: ApiTag[]): string {
+	return tags
+		.map((t) => `${t.name.trim()}\u0001${(t.value ?? "").trim()}`)
+		.sort()
+		.join("\u0002");
+}
+
+/** Identity of remote page content (text and exact tags), independent of revision bumps from renames/moves. */
+export function remoteIdentity(markdown: string, tags: ApiTag[]): string {
+	return IDENTITY_V2 + hashText(`${normalizeText(markdown)}\n\u0000${exactTagKey(tags)}`);
+}
+
+/** Is this the remote content recorded as `stored` (an identity, or a hash saved by an earlier version)? */
+export function isRecordedRemote(stored: string | undefined, markdown: string, tags: ApiTag[]): boolean {
+	if (stored === undefined) return false;
+	return stored.startsWith(IDENTITY_V2) ? stored === remoteIdentity(markdown, tags) : stored === remoteContentHash(markdown, tags);
 }
 
 /** Identity of what a local note shows BookStack (body and tags): property edits don't count. */

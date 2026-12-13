@@ -125,7 +125,7 @@ describe("a choice never breaks working links", () => {
 		expect(changes(await ctx.sync())).toBe(0);
 	});
 
-	it("a note moved to a place that is not synced (inside the sync folder): links to it keep working", async () => {
+	it("a note moved to a place that is not synced (inside the sync folder): its page leaves BookStack, links to it go back to as written", async () => {
 		ctx = await makeCtx(["Shelf"], { root: "BookStack" });
 		await ctx.vault.mkdir("BookStack");
 		await ctx.sync();
@@ -134,12 +134,10 @@ describe("a choice never breaks working links", () => {
 		await ctx.vault.mkdir("BookStack/Parked");
 		await ctx.vault.rename(`BookStack/${BOOK}/Chapter 1/Details.md`, "BookStack/Parked/Details.md");
 		ctx.hint(`${BOOK}/Chapter 1/Details.md`, "Parked/Details.md");
-		const a = await page("A");
-		const aRev = await rev(a.id);
 		const r = await ctx.sync();
 		expect(r.errors).toEqual([]);
-		expect(r.deletedRemote).toBe(0);
-		expect(await rev(a.id)).toBe(aRev);
-		expect(await md("A")).toBe(`See [Details](${BOOKSTACK_URL}/link/${seed.p2.id}).`);
+		expect(r.deletedRemote).toBe(1); // nothing syncs it there: like a deletion
+		expect(await md("A")).toBe("See [[Details]]."); // no page to link to any more: as written
+		expect(await ctx.vault.read("BookStack/Parked/Details.md")).toBe("Chapter page body\n"); // the note itself untouched
 	});
 });
