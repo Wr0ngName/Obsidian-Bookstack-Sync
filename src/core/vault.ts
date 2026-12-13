@@ -14,6 +14,11 @@ export interface VaultAdapter {
 	read(path: string): Promise<string>;
 	/** Overwrite an existing file. */
 	write(path: string, content: string): Promise<void>;
+	/**
+	 * Overwrite only if the file still holds exactly `expected` (atomic in Obsidian): never replaces
+	 * an edit saved meanwhile. False if it changed (nothing written).
+	 */
+	replace(path: string, expected: string, content: string): Promise<boolean>;
 	/** Create a new file; fails if it exists. Parent folder exists. */
 	create(path: string, content: string): Promise<void>;
 	/** Create a folder (no-op if it exists). Parent folder exists. */

@@ -306,6 +306,7 @@ export class SyncEngine {
 
 			this.initLegacyEntries();
 			await this.detectLocalMoves();
+			await this.findParked();
 
 			for (const e of this.sortedEntries()) await this.reconcileEntry(e);
 			await this.executeDeletions();
@@ -617,6 +618,16 @@ export class SyncEngine {
 		return this.localLower.has(lowerPath) || this.state.all().some((e) => e.path.toLowerCase() === lowerPath);
 	}
 
+	/** A note that may have gone since the listing (deleted meanwhile): null instead of an error. */
+	private async readIfThere(path: string): Promise<string | null> {
+		try {
+			return await this.readText(path);
+		} catch (e) {
+			if ((await this.vault.stat(path))?.kind === "file") throw e; // there, but unreadable: a real error
+			return null;
+		}
+	}
+
 	private async readText(path: string): Promise<string> {
 		const cached = this.textCache.get(path);
 		if (cached !== undefined) return cached;
@@ -745,15 +756,17 @@ export class SyncEngine {
 				continue;
 			}
 			const from = e.path;
-			await this.renameOnDisk(from, target);
-			this.report.renamedOrMoved--; // counted as renamedForLinks instead
-			if (e.type === "bookshelf") {
-				this.targets.delete(from);
-				this.targets.add(target);
-				this.opts.onTargetRenamed?.(from, target);
-			}
-			this.report.renamedForLinks++;
-			this.log.info(`renamed ${from} to ${target}: "#" cannot be linked in Obsidian`);
+			await this.guarded(from, async () => {
+				await this.renameOnDisk(from, target);
+				this.report.renamedOrMoved--; // counted as renamedForLinks instead
+				if (e.type === "bookshelf") {
+					this.targets.delete(from);
+					this.targets.add(target);
+					this.opts.onTargetRenamed?.(from, target);
+				}
+				this.report.renamedForLinks++;
+				this.log.info(`renamed ${from} to ${target}: "#" cannot be linked in Obsidian`);
+			});
 		}
 	}
 
@@ -767,26 +780,30 @@ export class SyncEngine {
 	private async stampIds(): Promise<void> {
 		if (!this.opts.idProperty) return;
 		for (const e of this.state.all()) {
-			if (e.type !== "page" || !this.inTargets(e.path)) continue;
-			const st = await this.vault.stat(e.path);
-			if (st?.kind !== "file" || e.idChecked === st.mtime) continue;
-			const text = await this.vault.read(e.path);
-			if (noteIdOf(text) === e.id) {
-				e.idChecked = st.mtime;
-			} else {
+			if (e.type !== "page" || !this.inTargets(e.path) || this.isBlocked(e.path)) continue;
+			await this.guarded(e.path, async () => {
+				const st = await this.vault.stat(e.path);
+				if (st?.kind !== "file" || e.idChecked === st.mtime) return;
+				const text = await this.vault.read(e.path);
+				if (noteIdOf(text) === e.id) {
+					e.idChecked = st.mtime;
+					this.state.dirty = true;
+					return;
+				}
 				const fixed = withNoteId(text, e.id);
-				const wasSynced = e.hash === hashText(text);
-				await this.vault.write(e.path, fixed);
-				const after = await this.vault.stat(e.path);
-				if (wasSynced) {
-					e.hash = hashText(fixed);
-					e.mtime = after?.mtime;
+				if (!(await this.vault.replace(e.path, text, fixed))) return; // edited meanwhile: next sync
+				const hash = hashText(fixed);
+				const mtime = await this.verifiedMtime(e.path, hash);
+				if (e.hash === hashText(text)) {
+					e.hash = hash;
+					e.mtime = mtime;
 					e.vhash = visibleHash(fixed);
 				}
-				e.idChecked = after?.mtime;
+				e.idChecked = mtime;
+				this.textCache.delete(e.path);
 				this.report.idsWritten++;
-			}
-			this.state.dirty = true;
+				this.state.dirty = true;
+			});
 		}
 	}
 
@@ -855,7 +872,8 @@ export class SyncEngine {
 			// a note carrying the missing page's ID is that note, wherever it went and however edited
 			const byId = new Map<number, string[]>();
 			for (const n of unlinked) {
-				const id = noteIdOf(await this.readText(n.path));
+				const t = await this.readIfThere(n.path);
+				const id = t === null ? null : noteIdOf(t);
 				if (id !== null) byId.set(id, [...(byId.get(id) ?? []), n.path]);
 			}
 			for (const e of missingPages) {
@@ -870,7 +888,9 @@ export class SyncEngine {
 		const byHash = new Map<string, string[]>();
 		for (const n of unlinked) {
 			if (claimed.has(n.path)) continue;
-			const h = hashText(await this.readText(n.path));
+			const t = await this.readIfThere(n.path);
+			if (t === null) continue;
+			const h = hashText(t);
 			byHash.set(h, [...(byHash.get(h) ?? []), n.path]);
 		}
 		for (const e of missingPages) {
@@ -982,6 +1002,17 @@ export class SyncEngine {
 		});
 	}
 
+	/** Notes parked (see parked()) and still on disk, found before reconciling (containers come first). */
+	private parkedKeys = new Set<string>();
+
+	private async findParked(): Promise<void> {
+		if (!this.opts.hasSyncFolder) return;
+		for (const e of this.state.all()) {
+			if (e.path.startsWith("/") || this.inTargets(e.path) || !this.inTargets(e.syncedPath)) continue;
+			if (await this.vault.stat(e.path)) this.parkedKeys.add(keyOf(e.type, e.id));
+		}
+	}
+
 	/**
 	 * Moved somewhere inside the sync folder where BookStack has no place for it (e.g. a folder
 	 * that is not a selected shelf). Still the user's synced note: BookStack keeps it as it was,
@@ -1087,10 +1118,17 @@ export class SyncEngine {
 			if (unmanaged.length > 0) {
 				const pages = this.state.descendants(e.path).filter((d) => d.type === "page");
 				for (const p of pages) this.planDeletion(p, "local");
-				for (const c of [e, ...this.state.descendants(e.path).filter((d) => d.type !== "page")]) this.state.remove(c);
+				// The book/chapter stays linked (and blocked) until its notes are really gone: removed
+				// now, a deletion waiting for confirmation (or failing) would leave a folder of notes
+				// the next sync takes for a NEW book — and recreates in BookStack.
+				if (pages.length === 0) {
+					for (const c of [e, ...this.state.descendants(e.path).filter((d) => d.type !== "page")]) this.state.remove(c);
+				}
 				this.blocked.add(e.path);
 				this.report.warnings.push(
-					`${e.path}: deleted in BookStack; its notes were moved to the trash but the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`,
+					pages.length > 0
+						? `${e.path}: deleted in BookStack; its notes go to the trash, the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`
+						: `${e.path}: deleted in BookStack; the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`,
 				);
 				return;
 			}
@@ -1115,7 +1153,9 @@ export class SyncEngine {
 		};
 		for (const n of this.remoteDescendants(r.key)) {
 			const d = this.state.get(n.key);
-			if (d && this.localFor(d) && !isSameOrUnder(d.path, e.path) && inside(d.parent)) return true;
+			// moved out locally (into another synced place, or parked where BookStack has no room for it)
+			const movedAway = d && (this.localFor(d) || this.parkedKeys.has(n.key));
+			if (d && movedAway && !isSameOrUnder(d.path, e.path) && inside(d.parent)) return true;
 		}
 		return false;
 	}
@@ -1140,6 +1180,9 @@ export class SyncEngine {
 						break;
 					}
 				}
+				// a BookStack change this run did not settle (skipped conflict, refusal, error) is never overwritten
+				const r = this.remote.get(keyOf("page", e.id));
+				if (changed && r && r.rev !== e.rev) continue;
 				if (changed) {
 					await this.guarded(e.path, async () => {
 						await this.pushContent(e);
@@ -1156,6 +1199,9 @@ export class SyncEngine {
 			}
 		}
 	}
+
+	/** Items deleted (or about to be) by this run, across its deletion lists: the threshold is per sync. */
+	private deletedThisRun = 0;
 
 	/** Container deletions waiting for their moved-out contents (retried at the end of the run). */
 	private postponed: { e: Entry; r: RemoteNode; how: string; warning: string }[] = [];
@@ -1703,49 +1749,66 @@ export class SyncEngine {
 	 * stays unchanged for the sync.
 	 */
 	private async repairFileLinks(): Promise<void> {
-		for (const e of this.state.all()) {
-			if (e.type !== "page" || !e.assets?.length) continue;
-			const fixes = new Map<string, string>();
-			for (const a of e.assets) {
-				if (isMarker(a) || a.id === 0 || a.owned !== false || !a.link) continue;
-				if (a.link.includes("#") && (await this.vault.stat(a.path))?.kind === "file") {
+		const pages = this.state.all().filter((e) => e.type === "page" && e.assets?.length && this.inTargets(e.path) && !this.isBlocked(e.path));
+		const downloaded = (a: AssetRecord) => !isMarker(a) && a.id !== 0 && a.owned === false && !!a.link;
+		// every link text as the notes hold it now (a rename below changes records of several pages)
+		const before = new Map<AssetRecord, string>();
+		for (const e of pages) for (const a of e.assets!) if (downloaded(a)) before.set(a, a.token);
+
+		// 1. a downloaded file under a "#" path that Obsidian does not find by its name (another file
+		//    has it) gets a free name; every record of that file follows (relocateAssets)
+		for (const e of pages) {
+			await this.guarded(e.path, async () => {
+				for (const a of e.assets!) {
+					if (!downloaded(a) || !a.link!.includes("#") || (await this.vault.stat(a.path))?.kind !== "file") continue;
 					const name = a.path.slice(a.path.lastIndexOf("/") + 1);
-					if ((await this.vault.resolveLink(name, e.path)) !== a.path) {
-						const free = await this.nameObsidianFinds(a.path, e.path);
-						if (free !== a.path) {
-							await this.vault.rename(a.path, free);
-							this.log.info(`renamed ${a.path} to ${free}: Obsidian found another file of that name`);
-							a.path = free;
-							a.link = await this.vault.fullLinkPath(free);
-							this.state.dirty = true;
-						}
-					}
+					if ((await this.vault.resolveLink(name, e.path)) === a.path) continue;
+					const free = await this.nameObsidianFinds(a.path, e.path);
+					if (free === a.path) continue;
+					const old = a.path;
+					await this.vault.rename(old, free);
+					this.state.relocateAssets(old, free);
+					this.log.info(`renamed ${old} to ${free}: Obsidian found another file of that name`);
 				}
-				const good = fileToken(a.kind, a.link, isMarkdownToken(a.token));
-				if (a.token === good) continue;
-				fixes.set(a.token, good);
-				a.token = good;
+			});
+		}
+
+		// 2. each note: its links rewritten in the form Obsidian follows (only the exact text the
+		//    plugin wrote; atomically, so an edit saved meanwhile is never replaced)
+		for (const e of pages) {
+			await this.guarded(e.path, async () => {
+				const fixes = new Map<string, string>();
+				for (const a of e.assets!) {
+					if (!downloaded(a)) continue;
+					const was = before.get(a) ?? a.token;
+					const good = fileToken(a.kind, a.link!, isMarkdownToken(was));
+					if (good !== a.token) {
+						a.token = good;
+						this.state.dirty = true;
+					}
+					if (was !== good) fixes.set(was, good);
+				}
+				if (fixes.size === 0 || (await this.vault.stat(e.path))?.kind !== "file") return;
+				const text = await this.vault.read(e.path);
+				let fixed = text;
+				let count = 0;
+				for (const [bad, good] of fixes) {
+					const parts = fixed.split(bad);
+					count += parts.length - 1;
+					fixed = parts.join(good);
+				}
+				if (count === 0 || !(await this.vault.replace(e.path, text, fixed))) return;
+				if (e.hash === hashText(text)) {
+					const hash = hashText(fixed);
+					e.hash = hash;
+					e.mtime = await this.verifiedMtime(e.path, hash);
+					e.vhash = visibleHash(fixed);
+				}
+				this.textCache.delete(e.path);
+				this.report.repairedLinks += count;
 				this.state.dirty = true;
-			}
-			if (fixes.size === 0 || (await this.vault.stat(e.path))?.kind !== "file") continue;
-			const text = await this.vault.read(e.path);
-			let fixed = text;
-			let count = 0;
-			for (const [bad, good] of fixes) {
-				const parts = fixed.split(bad);
-				count += parts.length - 1;
-				fixed = parts.join(good);
-			}
-			if (count === 0) continue;
-			const wasSynced = e.hash === hashText(text);
-			await this.vault.write(e.path, fixed);
-			if (wasSynced) {
-				e.hash = hashText(fixed);
-				e.mtime = (await this.vault.stat(e.path))?.mtime;
-				e.vhash = visibleHash(fixed);
-			}
-			this.report.repairedLinks += count;
-			this.log.info(`repaired ${count} file link(s) in ${e.path}`);
+				this.log.info(`repaired ${count} file link(s) in ${e.path}`);
+			});
 		}
 	}
 
@@ -1867,6 +1930,13 @@ export class SyncEngine {
 	 */
 	private async applyChoice(e: Entry, choice: Resolution, rc: PageContent, localHash: string, mtime: number): Promise<void> {
 		if (choice === "local" && this.canPush) {
+			// an answer applies only to what was shown: changed in BookStack while the dialog was open → asked again
+			if (pageRev(await this.api.getPage(e.id)) !== rc.rev) {
+				this.report.conflicts++;
+				this.blocked.add(e.path);
+				this.report.warnings.push(`${e.path}: changed in BookStack while you were choosing — nothing applied, asked again`);
+				return;
+			}
 			if (!(await this.pushContent(e))) {
 				// BookStack refused the local version: keep it locally (still pending, retried on
 				// "Sync now"), but acknowledge the remote change so the conflict is not asked again
@@ -1877,6 +1947,7 @@ export class SyncEngine {
 		} else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
 		else if (choice === "skip") {
 			this.report.conflicts++;
+			this.blocked.add(e.path); // nothing else may touch it in this run (relink would push over the BookStack edit)
 		} else {
 			this.setBaseline(e, localHash, mtime, rc.rev, remoteContentHash(rc.markdown, rc.tags));
 			this.report.warnings.push(`${e.path}: kept both versions as they are (${this.opts.direction} only)`);
@@ -1888,6 +1959,9 @@ export class SyncEngine {
 		e.hash = hash;
 		e.mtime = mtime;
 		e.rev = rev;
+		// the snapshot of BookStack follows our own changes: a later pass must not take them for a remote edit
+		const r = this.remote.get(keyOf("page", e.id));
+		if (r) r.rev = rev;
 		e.rhash = rhash;
 		if (text !== undefined) e.vhash = visibleHash(text);
 		this.state.dirty = true;
@@ -2091,7 +2165,12 @@ export class SyncEngine {
 		const pulled = await this.localBody(e, rc, e.assets);
 		// the note's own properties (other than tags) are kept as they are
 		const text = this.inLocalFormat(pulled.body, rc.tags, current);
-		await this.vault.write(e.path, text);
+		// written only if the note is still what was read: downloads take time, and an edit saved
+		// meanwhile must never be replaced
+		if (!(await this.vault.replace(e.path, current, text))) {
+			this.report.warnings.push(`${e.path}: changed while syncing, will retry next run`);
+			return false;
+		}
 		this.textCache.set(e.path, text);
 		const hash = hashText(text);
 		e.tagNames = rememberTags(rc.tags);
@@ -2110,12 +2189,18 @@ export class SyncEngine {
 			side: d.side,
 			type: d.entry.type,
 			path: d.entry.path,
-			count: 1 + this.state.descendants(d.entry.path).length + d.extraRemote.length,
+			// a shelf's books are among its descendants when their folders are in it: counted once
+			count: 1 + this.state.descendants(d.entry.path).length + d.extraRemote.filter((b) => !isSameOrUnder(b.path, d.entry.path)).length,
 		}));
 		const total = plan.reduce((s, p) => s + p.count, 0);
-		// A whole shelf going away (e.g. a synced folder missing or renamed while Obsidian
-		// was closed) always needs confirmation, whatever the threshold.
-		if (this.opts.confirmAllDeletions || total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
+		// The threshold is per sync, not per list: folders emptied during the run are deleted in a
+		// second list, and both together must not slip under it. A whole shelf going away (e.g. a
+		// synced folder missing or renamed while Obsidian was closed) always needs confirmation.
+		if (
+			this.opts.confirmAllDeletions ||
+			this.deletedThisRun + total > this.opts.deletionGuard ||
+			plan.some((p) => p.type === "bookshelf")
+		) {
 			const ok = await this.opts.confirmDeletions(plan, total);
 			if (!ok) {
 				this.report.skippedDeletions += total;
@@ -2123,6 +2208,7 @@ export class SyncEngine {
 				return;
 			}
 		}
+		this.deletedThisRun += total;
 		for (const d of this.deletions) {
 			const e = d.entry;
 			const allExtras = d.extraRemote;
@@ -2239,7 +2325,8 @@ export class SyncEngine {
 			this.unlinkedById = new Map();
 			for (const n of this.local.values()) {
 				if (n.role !== "page" || this.state.getByPath(n.path)) continue;
-				const nid = noteIdOf(await this.readText(n.path));
+				const t = await this.readIfThere(n.path);
+				const nid = t === null ? null : noteIdOf(t);
 				if (nid !== null) this.unlinkedById.set(nid, [...(this.unlinkedById.get(nid) ?? []), n.path]);
 			}
 		}
@@ -2470,9 +2557,17 @@ export class SyncEngine {
 			e.vhash = visibleHash(text);
 			this.cacheHeadings(p.id, p);
 			if (findAssetRefs(note.body).length > 0 || findNoteLinks(note.body).length > 0) {
-				// the page must exist before files can be attached to it, or links point to its headings
+				// the page must exist before files can be attached to it, or links point to its headings.
+				// Until they are in, the page is NOT in sync: saved as pending, so an interruption or an
+				// error here leads to a full push next time (never raw ![[…]] / [[…]] left in BookStack)
+				const synced = e.hash;
+				const syncedMtime = e.mtime;
+				const syncedVhash = e.vhash;
+				e.hash = "unsynced";
+				e.mtime = undefined;
+				e.vhash = undefined; // or "only properties changed" would take it for sent
 				await this.checkpoint(true);
-				const upd = await this.attempt("update", n.path, e.hash, async () => {
+				const upd = await this.attempt("update", n.path, synced, async () => {
 					const assets = await this.syncAssets(e, note.body);
 					const linked = await this.linkRemote(e, assets.body);
 					if (linked.markdown === note.body) return { assets, linked, page: undefined };
@@ -2488,18 +2583,17 @@ export class SyncEngine {
 				if (upd.ok) {
 					const { assets, linked, page } = upd.value;
 					await assets.commit();
+					e.hash = synced;
+					e.mtime = syncedMtime;
+					e.vhash = syncedVhash;
 					e.links = linked.records.length ? linked.records : undefined;
 					e.linkDeps = linked.deps.length ? linked.deps : undefined;
 					if (page) {
 						e.rev = pageRev(page);
 						e.rhash = remoteContentHash(linked.markdown, note.tags);
 					}
-				} else {
-					// the page exists but its files and links could not be added: keep it pending
-					// (no mtime either, or the unchanged file would look in sync)
-					e.hash = "unsynced";
-					e.mtime = undefined;
 				}
+				// else: BookStack refused adding the files and links — it stays pending (see above)
 			}
 		}
 		this.report.createdRemote++;

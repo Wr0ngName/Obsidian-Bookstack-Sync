@@ -139,6 +139,17 @@ export class ObsidianVault implements VaultAdapter {
 		await this.app.vault.modify(this.file(path), content);
 	}
 
+	async replace(path: string, expected: string, content: string): Promise<boolean> {
+		let same = false;
+		this.selfOps.expectChange(normalizePath(path));
+		// Obsidian's process() hands over the file's current content and writes our result atomically
+		await this.app.vault.process(this.file(path), (data) => {
+			same = data === expected;
+			return same ? content : data;
+		});
+		return same;
+	}
+
 	async create(path: string, content: string): Promise<void> {
 		this.selfOps.expectChange(normalizePath(path));
 		await this.app.vault.create(normalizePath(path), content);

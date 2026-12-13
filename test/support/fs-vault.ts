@@ -43,6 +43,14 @@ export class FsVault implements VaultAdapter {
 	async write(p: string, content: string): Promise<void> {
 		await fs.writeFile(this.abs(p), content, "utf8");
 	}
+	/** test hook: called between reading and writing in replace() (simulates an edit saved meanwhile) */
+	beforeReplace?: (p: string) => Promise<void>;
+	async replace(p: string, expected: string, content: string): Promise<boolean> {
+		if (this.beforeReplace) await this.beforeReplace(p);
+		if ((await fs.readFile(this.abs(p), "utf8")) !== expected) return false;
+		await fs.writeFile(this.abs(p), content, "utf8");
+		return true;
+	}
 	async create(p: string, content: string): Promise<void> {
 		await fs.writeFile(this.abs(p), content, { encoding: "utf8", flag: "wx" });
 	}

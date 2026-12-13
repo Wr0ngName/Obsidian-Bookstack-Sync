@@ -43,8 +43,9 @@ export default class BookStackSyncPlugin extends Plugin {
 	// Decisions asked for after an AUTOMATIC sync (the dialog opens once that sync is over, so
 	// syncing goes on meanwhile). An answer is applied by the follow-up sync only if it is still
 	// about exactly what was shown; "Cancel"/"Skip" is not asked again until it changes (or "Sync now").
-	private approvedDeletionSig: string | null = null;
-	private dismissedDeletionSig: string | null = null;
+	// per deletion list (a run can plan two: normal deletions, then folders emptied during the run)
+	private approvedDeletionSigs = new Set<string>();
+	private dismissedDeletionSigs = new Set<string>();
 	private deletionDialogOpen = false;
 	private conflictAnswers = new Map<string, Resolution>();
 	private dismissedConflicts = new Set<string>();
@@ -431,8 +432,8 @@ export default class BookStackSyncPlugin extends Plugin {
 		const direction = s.syncDirection as Exclude<typeof s.syncDirection, "none">;
 		this.setStatus("syncing");
 		let applyAll: Resolution | null = null;
-		let heldDeletion: { plan: PlannedDeletion[]; total: number; sig: string } | null = null;
-		let sawDeletionPlan = false;
+		const heldDeletions: { plan: PlannedDeletion[]; total: number; sig: string }[] = [];
+		const seenDeletionSigs = new Set<string>();
 		const heldConflicts: Conflict[] = [];
 		const seenConflicts = new Set<string>();
 
@@ -473,17 +474,17 @@ export default class BookStackSyncPlugin extends Plugin {
 				return ans.resolution;
 			},
 			confirmDeletions: async (plan, total) => {
-				sawDeletionPlan = true;
 				const sig = deletionSig(plan, total);
-				const approved = this.approvedDeletionSig === sig;
-				this.approvedDeletionSig = null;
-				if (approved) return true; // confirmed in the dialog, and still exactly that list
+				seenDeletionSigs.add(sig);
+				// confirmed in the dialog, and still exactly that list
+				if (this.approvedDeletionSigs.delete(sig)) return true;
 				if (!interactive) {
-					if (sig !== this.dismissedDeletionSig) heldDeletion = { plan, total, sig };
+					if (!this.dismissedDeletionSigs.has(sig)) heldDeletions.push({ plan, total, sig });
 					return false;
 				}
 				const ok = await new ConfirmDeletionModal(this.app, plan, total, this.deletionReason(plan)).openAndWait();
-				this.dismissedDeletionSig = ok ? null : sig;
+				if (ok) this.dismissedDeletionSigs.delete(sig);
+				else this.dismissedDeletionSigs.add(sig);
 				return ok;
 			},
 			onTargetRenamed: (from, to) => {
@@ -507,7 +508,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		this.lastErrorShown = "";
 		// a dismissed decision that no longer comes up is forgotten (asked again if it returns)
-		if (!sawDeletionPlan) this.dismissedDeletionSig = null;
+		for (const sig of Array.from(this.dismissedDeletionSigs)) if (!seenDeletionSigs.has(sig)) this.dismissedDeletionSigs.delete(sig);
 		for (const k of Array.from(this.dismissedConflicts)) if (!seenConflicts.has(k)) this.dismissedConflicts.delete(k);
 		// a complete run with nothing left to confirm ends the "sync folder changed" caution
 		if (s.confirmNextDeletions && report.skippedDeletions === 0 && report.errors.length === 0) {
@@ -553,7 +554,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.updateNoteStatus();
 
 		// automatic sync: ask now (this sync is over, so syncing is not blocked while the dialog is open)
-		if (heldDeletion && !this.deletionDialogOpen) void this.askHeldDeletion(heldDeletion);
+		if (heldDeletions.length > 0 && !this.deletionDialogOpen) void this.askHeldDeletion(heldDeletions);
 		if (heldConflicts.length > 0 && !this.conflictDialogOpen) void this.askHeldConflicts(heldConflicts);
 	}
 
@@ -618,19 +619,25 @@ export default class BookStackSyncPlugin extends Plugin {
 		return `This is more than your safety threshold (${this.settings.deletionGuard} items).`;
 	}
 
-	private async askHeldDeletion(d: { plan: PlannedDeletion[]; total: number; sig: string }): Promise<void> {
+	/** One dialog for every list an automatic sync held (shown together, answered together). */
+	private async askHeldDeletion(lists: { plan: PlannedDeletion[]; total: number; sig: string }[]): Promise<void> {
 		this.deletionDialogOpen = true;
+		const plan = lists.flatMap((d) => d.plan);
+		const total = lists.reduce((n, d) => n + d.total, 0);
 		try {
-			const ok = await new ConfirmDeletionModal(this.app, d.plan, d.total, this.deletionReason(d.plan)).openAndWait();
+			const ok = await new ConfirmDeletionModal(this.app, plan, total, this.deletionReason(plan)).openAndWait();
+			for (const d of lists) {
+				if (ok) {
+					this.approvedDeletionSigs.add(d.sig);
+					this.dismissedDeletionSigs.delete(d.sig);
+				} else this.dismissedDeletionSigs.add(d.sig);
+			}
 			if (!ok) {
-				this.dismissedDeletionSig = d.sig;
 				this.noticeLeftWaiting(
-					`nothing was deleted — ${d.total} deletion(s) wait for your confirmation; everything else keeps syncing. "Sync now" asks again.`,
+					`nothing was deleted — ${total} deletion(s) wait for your confirmation; everything else keeps syncing. "Sync now" asks again.`,
 				);
 				return;
 			}
-			this.approvedDeletionSig = d.sig;
-			this.dismissedDeletionSig = null;
 		} finally {
 			this.deletionDialogOpen = false;
 		}
