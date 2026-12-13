@@ -78,7 +78,7 @@ integration:
     - sh scripts/integration.sh
   after_script:
     # belt and braces if the job was killed before the script's own trap ran
-    - docker rm -f "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
+    - docker rm -f "bsync-run-$CI_JOB_ID" "bsync-up-$CI_JOB_ID" "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
     - docker network rm "bsync-net-$CI_JOB_ID" >/dev/null 2>&1 || true
   artifacts:
     when: always
@@ -104,7 +104,7 @@ e2e:
   script:
     - sh scripts/integration.sh e2e
   after_script:
-    - docker rm -f "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
+    - docker rm -f "bsync-run-$CI_JOB_ID" "bsync-up-$CI_JOB_ID" "bsync-bs-$CI_JOB_ID" "bsync-db-$CI_JOB_ID" >/dev/null 2>&1 || true
     - docker network rm "bsync-net-$CI_JOB_ID" >/dev/null 2>&1 || true
   retry:
     max: 1

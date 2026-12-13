@@ -12,6 +12,9 @@ ID="${CI_JOB_ID:-local$$}"
 NET="bsync-net-$ID"
 DB="bsync-db-$ID"
 BS="bsync-bs-$ID"
+# the test containers are named too: a job killed midway must not leave them running
+RUN="bsync-run-$ID"
+UP="bsync-up-$ID"
 BOOKSTACK_IMAGE="${BOOKSTACK_IMAGE:-lscr.io/linuxserver/bookstack:v26.09.3-ls302}"
 MARIADB_IMAGE="${MARIADB_IMAGE:-mariadb:11.8}"
 NODE_IMAGE="${NODE_IMAGE:-node:22-bookworm-slim}"
@@ -23,7 +26,7 @@ cleanup() {
 		echo "=== BookStack logs (last 80 lines) ==="
 		docker logs --tail 80 "$BS" 2>&1 || true
 	fi
-	docker rm -f "$BS" "$DB" >/dev/null 2>&1 || true
+	docker rm -f "$RUN" "$UP" "$BS" "$DB" >/dev/null 2>&1 || true
 	docker network rm "$NET" >/dev/null 2>&1 || true
 	exit "$status"
 }
@@ -75,7 +78,7 @@ if [ "${1:-}" = "e2e" ]; then
 	# The plugin in a REAL, throw-away Obsidian (downloaded by wdio-obsidian-service) with a
 	# virtual display, against this BookStack. Nothing runs on the host's desktop.
 	# Obsidian downloads are kept in a docker volume between runs.
-	docker run --rm --network "$NET" --shm-size=1g \
+	docker run --rm --name "$RUN" --network "$NET" --shm-size=1g \
 		-e OBSIDIAN_CACHE=/cache -v bsync-obsidian-cache:/cache \
 		-e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
 		-v "$PWD:/app" -w /app \
@@ -93,7 +96,7 @@ if [ "${1:-}" = "e2e" ]; then
 fi
 
 # Run as the invoking user so no root-owned files are left in the checkout.
-docker run --rm --network "$NET" \
+docker run --rm --name "$RUN" --network "$NET" \
 	-u "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
 	-e BOOKSTACK_URL=http://bookstack \
 	-v "$PWD:/app" -w /app \
@@ -108,7 +111,7 @@ if [ -n "$PREV" ]; then
 	rm -rf .upgrade && mkdir -p .upgrade/prev
 	git archive "$PREV" | tar -x -C .upgrade/prev
 	cp test/upgrade/make-fixture.test.ts .upgrade/prev/test/integration/
-	docker run --rm --network "$NET" \
+	docker run --rm --name "$UP" --network "$NET" \
 		-u "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
 		-e BOOKSTACK_URL=http://bookstack -e UPGRADE_FIXTURE=/app/.upgrade/fixture \
 		-v "$PWD:/app" -w /app \
