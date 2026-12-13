@@ -33,8 +33,20 @@ export interface Entry {
 	hash?: string;
 	/** Pages: local mtime at last sync (fast path to skip reading unchanged files). */
 	mtime?: number;
-	/** Pages: hash of the remote content (markdown + tags) at last sync. */
+	/**
+	 * Pages, push only: a BookStack revision already reported as "changed in BookStack, not
+	 * downloaded" — not fetched again while in push only. Not a baseline: in pull or two-way
+	 * mode that change is still downloaded.
+	 */
+	seenRev?: string;
+	/** Pages: identity of the remote content (markdown + exact tags) at last sync. */
 	rhash?: string;
+	/**
+	 * Pages: the same, with every link to a BookStack page reduced to the page it goes to (its
+	 * text left out): a note whose only change is a link rewritten by Obsidian (a linked note
+	 * renamed) is recognised as unchanged for BookStack.
+	 */
+	lhash?: string;
 	/** Pages: files embedded/linked by the note and uploaded to BookStack. */
 	assets?: AssetRecord[];
 	/** Pages: exact BookStack tags by their Obsidian spelling (lower-case), so they round-trip unchanged. */
@@ -89,6 +101,9 @@ export interface StateData {
 	hints: RenameHint[];
 	lastSuccess?: string;
 	refusals?: Refusal[];
+	/** Notes Obsidian saw disappear / appear since the last sync (path → epoch ms): see noteVanished. */
+	vanished?: Record<string, number>;
+	appeared?: Record<string, number>;
 }
 
 export const LEGACY_NAME = "\u0000legacy";
@@ -101,6 +116,13 @@ export class StateStore {
 	hints: RenameHint[] = [];
 	lastSuccess?: string;
 	readonly refusals = new Map<string, Refusal>();
+	/**
+	 * When Obsidian saw notes disappear (deleted, or moved by another program) and appear: a
+	 * move made outside Obsidian is a disappearance and an appearance at the same moment, a
+	 * deletion is not. Consumed by the next sync.
+	 */
+	vanished = new Map<string, number>();
+	appeared = new Map<string, number>();
 	dirty = false;
 
 	constructor(data?: StateData) {
@@ -108,6 +130,8 @@ export class StateStore {
 			for (const e of data.entries) this.add(e);
 			this.hints = [...(data.hints ?? [])];
 			this.lastSuccess = data.lastSuccess;
+			for (const [k, v] of Object.entries(data.vanished ?? {})) if (typeof v === "number") this.vanished.set(k, v);
+			for (const [k, v] of Object.entries(data.appeared ?? {})) if (typeof v === "number") this.appeared.set(k, v);
 			for (const r of data.refusals ?? []) {
 				if (r && typeof r.path === "string" && typeof r.op === "string") this.refusals.set(refusalKey(r.op, r.path), r);
 			}
@@ -125,7 +149,7 @@ export class StateStore {
 	clearRefusal(op: RefusalOp, path: string): void {
 		if (this.refusals.delete(refusalKey(op, path))) this.dirty = true;
 	}
-	/** Refusals concerning `path` (or, for folders, anything below it). */
+	/** Refusals recorded for exactly this item (not for items below a folder). */
 	refusalsFor(path: string): Refusal[] {
 		return Array.from(this.refusals.values()).filter((r) => r.path === path);
 	}
@@ -255,6 +279,22 @@ export class StateStore {
 		this.dirty = true;
 	}
 
+	/** Obsidian reports a note gone (`at`: epoch ms). The list is bounded: the oldest are forgotten. */
+	noteVanished(path: string, at: number): void {
+		remember(this.vanished, normalizeEnginePath(path), at);
+		this.dirty = true;
+	}
+	noteAppeared(path: string, at: number): void {
+		remember(this.appeared, normalizeEnginePath(path), at);
+		this.dirty = true;
+	}
+	/** After a sync looked at them. */
+	clearSeen(): void {
+		if (this.vanished.size || this.appeared.size) this.dirty = true;
+		this.vanished.clear();
+		this.appeared.clear();
+	}
+
 	/** Apply queued vault renames to current paths. Returns number applied. */
 	applyHints(): number {
 		const hints = this.hints;
@@ -271,6 +311,8 @@ export class StateStore {
 			hints: this.hints,
 			lastSuccess: this.lastSuccess,
 			refusals: Array.from(this.refusals.values()),
+			...(this.vanished.size ? { vanished: Object.fromEntries(this.vanished) } : {}),
+			...(this.appeared.size ? { appeared: Object.fromEntries(this.appeared) } : {}),
 		};
 	}
 }
@@ -378,6 +420,8 @@ export function loadState(raw: string | null): LoadResult {
 				hints: obj.hints ?? [],
 				lastSuccess: obj.lastSuccess,
 				refusals: Array.isArray(obj.refusals) ? obj.refusals : [],
+				vanished: isRecord(obj.vanished) ? obj.vanished : undefined,
+				appeared: isRecord(obj.appeared) ? obj.appeared : undefined,
 			}),
 		};
 	}
@@ -390,3 +434,15 @@ export function loadState(raw: string | null): LoadResult {
 }
 
 export { basename, dirname };
+
+const MAX_SEEN = 5000;
+
+function remember(m: Map<string, number>, path: string, at: number): void {
+	m.delete(path);
+	m.set(path, at);
+	while (m.size > MAX_SEEN) m.delete(m.keys().next().value as string);
+}
+
+function isRecord(x: unknown): x is Record<string, number> {
+	return typeof x === "object" && x !== null && !Array.isArray(x);
+}

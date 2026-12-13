@@ -7,11 +7,12 @@ import { ConsoleLogger } from "./core/logger";
 import { SyncScheduler } from "./core/scheduler";
 import { loadState, StateStore } from "./core/state";
 import { ObsidianVault, obsidianTransport, SelfOps } from "./obsidian/adapters";
-import { ConfirmDeletionModal, ConfirmModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
+import { closeAllDialogs, ConfirmDeletionModal, ConfirmModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
 import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
 import { normalizeRoot, RootedVault, rootAfterRename, toEnginePath } from "./core/rooted-vault";
 import { NoteStatus, noteStatus } from "./core/note-status";
+import { ignoreMatcher, isIgnoredPath, rebase } from "./core/names";
 import { BookStackSyncSettings, isInTargets, legacyTokenSecret, normalizeSettings } from "./settings";
 
 const STATE_FILE = "bookstack-sync.json";
@@ -37,14 +38,18 @@ export default class BookStackSyncPlugin extends Plugin {
 	/** the configuration problem last shown in a notice (shown again only when it changes) */
 	private lastConfigNotice = "";
 	private settingTab: BookStackSyncSettingTab | null = null;
+	/** Set when the plugin unloads: a running sync stops, nothing more is shown or saved to settings. */
+	private unloading = false;
+	private ignoreCache: { key: string; match: (name: string) => boolean } | null = null;
 	/** mobile (no status bar): when what is waiting was last shown in a notice */
 	private lastWaitingNotice = 0;
 
 	// Decisions asked for after an AUTOMATIC sync (the dialog opens once that sync is over, so
 	// syncing goes on meanwhile). An answer is applied by the follow-up sync only if it is still
 	// about exactly what was shown; "Cancel"/"Skip" is not asked again until it changes (or "Sync now").
-	private approvedDeletionSig: string | null = null;
-	private dismissedDeletionSig: string | null = null;
+	// per deletion list (a run can plan two: normal deletions, then folders emptied during the run)
+	private approvedDeletionSigs = new Set<string>();
+	private dismissedDeletionSigs = new Set<string>();
 	private deletionDialogOpen = false;
 	private conflictAnswers = new Map<string, Resolution>();
 	private dismissedConflicts = new Set<string>();
@@ -52,6 +57,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	private noteStatusEl!: HTMLElement;
 	private saveChain: Promise<void> = Promise.resolve();
 	private stateSaveTimer: number | null = null;
+	/** Folder moves just handled: the per-item events that follow are covered by them. */
+	private recentFolderMoves: { from: string; to: string; until: number }[] = [];
 	/** Sync-folder moves just applied (their per-file events must not become rename hints). */
 	private recentRootMoves: { from: string; to: string; until: number }[] = [];
 
@@ -118,23 +125,59 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("modify", (f) => this.onLocalChange(f.path)));
 		this.registerEvent(
 			this.app.vault.on("create", (f) => {
+				this.noteSeen(f, "appeared");
 				this.onLocalChange(f.path);
 				this.warnIfUnsyncable(f.path);
 			}),
 		);
-		this.registerEvent(this.app.vault.on("delete", (f) => this.onLocalChange(f.path)));
+		this.registerEvent(
+			this.app.vault.on("delete", (f) => {
+				this.noteSeen(f, "vanished");
+				this.onLocalChange(f.path);
+			}),
+		);
 
 		// The vault index is only complete once the layout is ready: syncing earlier
 		// would see a partial vault and could treat missing notes as deleted.
-		this.app.workspace.onLayoutReady(() => void this.afterLayoutReady());
+		this.app.workspace.onLayoutReady(() => this.background(this.afterLayoutReady(), "could not start"));
 	}
 
 	override onunload(): void {
+		// a running sync stops at its next item (isCancelled), and its open questions are closed
+		// (answered "keep everything" / "skip"): nothing acts on a stopped plugin
+		this.unloading = true;
+		closeAllDialogs();
 		if (this.unsyncableTimer !== null) window.clearTimeout(this.unsyncableTimer);
 		void this.scheduler?.dispose();
 		this.clearInterval();
 		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
-		void this.saveStateNow();
+		this.saveStateNow().catch(() => undefined); // a failure is already logged
+	}
+
+	/**
+	 * data.json changed on disk (e.g. synced from another device): use it, instead of later
+	 * writing the old settings back over it.
+	 */
+	override async onExternalSettingsChange(): Promise<void> {
+		await this.loadSettings();
+		this.applySchedule();
+		this.settingTab?.update();
+		this.updateNoteStatus();
+	}
+
+	/** A background task whose failure must still be seen (never an unhandled rejection). */
+	background(task: Promise<unknown>, what: string): void {
+		task.catch((e: unknown) => {
+			const msg = e instanceof Error ? e.message : String(e);
+			this.logger.error(`${what}: ${msg}`, e);
+			new Notice(`BookStack Sync: ${what} — ${msg}`, 10000);
+		});
+	}
+
+	private ignoredName(): (name: string) => boolean {
+		const key = JSON.stringify(this.settings.ignorePatterns);
+		if (this.ignoreCache?.key !== key) this.ignoreCache = { key, match: ignoreMatcher(this.settings.ignorePatterns) };
+		return this.ignoreCache.match;
 	}
 
 	private async afterLayoutReady(): Promise<void> {
@@ -242,6 +285,19 @@ export default class BookStackSyncPlugin extends Plugin {
 		return this.app.vault.getAbstractFileByPath(vaultPath) instanceof TFolder;
 	}
 
+	/**
+	 * A note of the synced shelves disappeared or appeared (when: so the sync can tell a move
+	 * made by another program, seen as both at once, from a deletion — see the engine's couldBeMove).
+	 */
+	private noteSeen(f: TAbstractFile, what: "vanished" | "appeared"): void {
+		if (!this.layoutReady || !(f instanceof TFile) || f.extension !== "md") return; // startup lists every file as "created"
+		const rel = this.rel(f.path);
+		if (!isInTargets(rel, this.settings.syncTargets) || this.selfOps.isOwnChange(f.path)) return;
+		if (what === "vanished") this.syncState.noteVanished(rel, Date.now());
+		else this.syncState.noteAppeared(rel, Date.now());
+		this.scheduleStateSave();
+	}
+
 	private onLocalChange(path: string): void {
 		if (!this.layoutReady || !this.isLive()) return;
 		if (!isInTargets(this.rel(path), this.settings.syncTargets)) return;
@@ -258,7 +314,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			if (movedRoot !== this.settings.syncRoot) {
 				this.recentRootMoves.push({ from: this.settings.syncRoot, to: movedRoot, until: Date.now() + 60000 });
 				this.settings.syncRoot = movedRoot;
-				void this.saveSettings();
+				this.background(this.saveSettings(), "could not save the settings");
 				new Notice(`BookStack Sync: sync folder is now "${movedRoot}".`);
 			}
 			return;
@@ -276,6 +332,15 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		const oldRel = this.rel(oldPath);
 		const newRel = this.rel(file.path);
+		// A folder move is one event for the folder, then one per item in it: those are already
+		// covered by the folder's (every record and hint follows the folder), so they are not
+		// handled one by one — moving a large folder must not rescan everything per file.
+		this.recentFolderMoves = this.recentFolderMoves.filter((m) => m.until > Date.now());
+		if (this.recentFolderMoves.some((m) => rebase(oldRel, m.from, m.to) === newRel && oldRel !== m.from)) {
+			if (file instanceof TFile) this.warnIfUnsyncable(file.path);
+			return;
+		}
+		if (file instanceof TFolder) this.recentFolderMoves.push({ from: oldRel, to: newRel, until: Date.now() + 10000 });
 		// embedded files follow moves made in Obsidian (inside or outside the sync folder)
 		this.syncState.relocateAssets(oldRel, newRel);
 		if (this.syncState.dirty) this.scheduleStateSave();
@@ -284,7 +349,8 @@ export default class BookStackSyncPlugin extends Plugin {
 		// A synced shelf folder was renamed: follow it (the engine renames the shelf).
 		if (file instanceof TFolder && topLevel(oldRel) && topLevel(newRel) && targets.includes(oldRel)) {
 			this.settings.syncTargets = targets.map((t) => (t === oldRel ? newRel : t));
-			void this.saveSettings();
+			this.background(this.saveSettings(), "could not save the settings");
+			this.settingTab?.update();
 		}
 		if (isInTargets(oldRel, targets) || isInTargets(newRel, this.settings.syncTargets)) {
 			this.syncState.addHint(oldRel, newRel);
@@ -298,23 +364,8 @@ export default class BookStackSyncPlugin extends Plugin {
 	/** Where the note at `vaultPath` stands with BookStack (null: not BookStack's business). */
 	noteStatusFor(vaultPath: string): NoteStatus | null {
 		const rel = this.rel(vaultPath);
-		const res = this.settings.ignorePatterns.map(
-			(g) =>
-				new RegExp(
-					"^" +
-						g
-							.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-							.replace(/\*/g, ".*")
-							.replace(/\?/g, ".") +
-						"$",
-					"i",
-				),
-		);
-		// like the sync: anything below a hidden or ignored folder is skipped too
-		const ignored = rel
-			.split("/")
-			.filter((s) => s !== "")
-			.some((s) => s.startsWith(".") || res.some((re) => re.test(s)));
+		// the same rule as the sync (names.ts): anything below a hidden or ignored folder is skipped too
+		const ignored = isIgnoredPath(rel, this.ignoredName());
 		return noteStatus({
 			rel,
 			hasSyncFolder: this.settings.syncRoot !== "",
@@ -419,8 +470,10 @@ export default class BookStackSyncPlugin extends Plugin {
 			this.setStatus("off", problem);
 			// A token missing on this device (data.json synced from another one) is said even by
 			// automatic syncs, once: phones have no status bar to show it.
+			// and on phones (no status bar), any problem that stops syncing — except "disabled", a choice
 			const missingHere = s.apiTokenSecretName !== "" && !this.tokenSecret();
-			if (interactive || (missingHere && problem !== this.lastConfigNotice)) {
+			const sayOnce = missingHere || (Platform.isMobile && s.syncDirection !== "none");
+			if (interactive || (sayOnce && problem !== this.lastConfigNotice)) {
 				new Notice(`BookStack Sync: ${problem} (see plugin settings).`, 10000);
 			}
 			this.lastConfigNotice = problem;
@@ -431,8 +484,8 @@ export default class BookStackSyncPlugin extends Plugin {
 		const direction = s.syncDirection as Exclude<typeof s.syncDirection, "none">;
 		this.setStatus("syncing");
 		let applyAll: Resolution | null = null;
-		let heldDeletion: { plan: PlannedDeletion[]; total: number; sig: string } | null = null;
-		let sawDeletionPlan = false;
+		const heldDeletions: { plan: PlannedDeletion[]; total: number; sig: string }[] = [];
+		const seenDeletionSigs = new Set<string>();
 		const heldConflicts: Conflict[] = [];
 		const seenConflicts = new Set<string>();
 
@@ -446,12 +499,12 @@ export default class BookStackSyncPlugin extends Plugin {
 			confirmAllDeletions: s.confirmNextDeletions,
 			// a manual "Sync now" retries what BookStack refused before (permissions may have changed)
 			retryRefused: interactive,
-			hasSyncFolder: s.syncRoot !== "",
 			idProperty: s.idProperty,
 			ignore: s.ignorePatterns,
 			maxDownloadBytes: s.maxDownloadMB * 1024 * 1024,
 			logger: this.logger,
 			persist: () => this.saveStateNow(),
+			isCancelled: () => this.unloading,
 			resolveConflict: async (c) => {
 				if (s.conflictPolicy !== "ask") return s.conflictPolicy;
 				const key = conflictKey(c);
@@ -467,30 +520,32 @@ export default class BookStackSyncPlugin extends Plugin {
 					return "skip";
 				}
 				if (applyAll) return applyAll;
-				const ans = await new ConflictModal(this.app, c, 1).openAndWait();
+				const ans = await new ConflictModal(this.app, c, -1).openAndWait();
 				if (ans.applyToAll) applyAll = ans.resolution;
 				if (ans.resolution === "skip") this.dismissedConflicts.add(key);
 				return ans.resolution;
 			},
 			confirmDeletions: async (plan, total) => {
-				sawDeletionPlan = true;
 				const sig = deletionSig(plan, total);
-				const approved = this.approvedDeletionSig === sig;
-				this.approvedDeletionSig = null;
-				if (approved) return true; // confirmed in the dialog, and still exactly that list
+				seenDeletionSigs.add(sig);
+				// confirmed in the dialog, and still exactly that list
+				if (this.approvedDeletionSigs.delete(sig)) return true;
 				if (!interactive) {
-					if (sig !== this.dismissedDeletionSig) heldDeletion = { plan, total, sig };
+					if (!this.dismissedDeletionSigs.has(sig)) heldDeletions.push({ plan, total, sig });
 					return false;
 				}
 				const ok = await new ConfirmDeletionModal(this.app, plan, total, this.deletionReason(plan)).openAndWait();
-				this.dismissedDeletionSig = ok ? null : sig;
+				if (ok) this.dismissedDeletionSigs.delete(sig);
+				else this.dismissedDeletionSigs.add(sig);
 				return ok;
 			},
 			onTargetRenamed: (from, to) => {
 				this.settings.syncTargets = this.settings.syncTargets.map((t) => (t === from ? to : t));
-				void this.saveSettings();
+				this.background(this.saveSettings(), "could not save the settings");
+				this.settingTab?.update();
 			},
 		});
+		if (this.unloading) return; // stopped: no notices, no settings written by an unloaded plugin
 		this.lastReport = report;
 		if (report.goneTargets.length > 0) {
 			// deleted on both sides: no longer selected (a same-named folder or shelf created later
@@ -507,7 +562,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		this.lastErrorShown = "";
 		// a dismissed decision that no longer comes up is forgotten (asked again if it returns)
-		if (!sawDeletionPlan) this.dismissedDeletionSig = null;
+		for (const sig of Array.from(this.dismissedDeletionSigs)) if (!seenDeletionSigs.has(sig)) this.dismissedDeletionSigs.delete(sig);
 		for (const k of Array.from(this.dismissedConflicts)) if (!seenConflicts.has(k)) this.dismissedConflicts.delete(k);
 		// a complete run with nothing left to confirm ends the "sync folder changed" caution
 		if (s.confirmNextDeletions && report.skippedDeletions === 0 && report.errors.length === 0) {
@@ -553,7 +608,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.updateNoteStatus();
 
 		// automatic sync: ask now (this sync is over, so syncing is not blocked while the dialog is open)
-		if (heldDeletion && !this.deletionDialogOpen) void this.askHeldDeletion(heldDeletion);
+		if (heldDeletions.length > 0 && !this.deletionDialogOpen) void this.askHeldDeletion(heldDeletions);
 		if (heldConflicts.length > 0 && !this.conflictDialogOpen) void this.askHeldConflicts(heldConflicts);
 	}
 
@@ -598,7 +653,16 @@ export default class BookStackSyncPlugin extends Plugin {
 	 * every 30 minutes. Nothing waiting, nothing shown.
 	 */
 	remindWaiting(now = Date.now()): void {
-		if (!Platform.isMobile || !this.lastReport) return;
+		if (!Platform.isMobile) return;
+		// a configuration problem stops syncing altogether: that is what waits first
+		const config = this.settings.syncDirection !== "none" ? this.configProblem() : null;
+		if (config) {
+			if (now - this.lastWaitingNotice < BookStackSyncPlugin.WAITING_REMINDER_MS) return;
+			this.lastWaitingNotice = now;
+			new Notice(`BookStack Sync: not syncing — ${config} (see plugin settings).`, 10000);
+			return;
+		}
+		if (!this.lastReport) return;
 		const problems = this.problemsOf(this.lastReport);
 		if (problems.length === 0 || now - this.lastWaitingNotice < BookStackSyncPlugin.WAITING_REMINDER_MS) return;
 		this.lastWaitingNotice = now;
@@ -618,19 +682,25 @@ export default class BookStackSyncPlugin extends Plugin {
 		return `This is more than your safety threshold (${this.settings.deletionGuard} items).`;
 	}
 
-	private async askHeldDeletion(d: { plan: PlannedDeletion[]; total: number; sig: string }): Promise<void> {
+	/** One dialog for every list an automatic sync held (shown together, answered together). */
+	private async askHeldDeletion(lists: { plan: PlannedDeletion[]; total: number; sig: string }[]): Promise<void> {
 		this.deletionDialogOpen = true;
+		const plan = lists.flatMap((d) => d.plan);
+		const total = lists.reduce((n, d) => n + d.total, 0);
 		try {
-			const ok = await new ConfirmDeletionModal(this.app, d.plan, d.total, this.deletionReason(d.plan)).openAndWait();
+			const ok = await new ConfirmDeletionModal(this.app, plan, total, this.deletionReason(plan)).openAndWait();
+			for (const d of lists) {
+				if (ok) {
+					this.approvedDeletionSigs.add(d.sig);
+					this.dismissedDeletionSigs.delete(d.sig);
+				} else this.dismissedDeletionSigs.add(d.sig);
+			}
 			if (!ok) {
-				this.dismissedDeletionSig = d.sig;
 				this.noticeLeftWaiting(
-					`nothing was deleted — ${d.total} deletion(s) wait for your confirmation; everything else keeps syncing. "Sync now" asks again.`,
+					`nothing was deleted — ${total} deletion(s) wait for your confirmation; everything else keeps syncing. "Sync now" asks again.`,
 				);
 				return;
 			}
-			this.approvedDeletionSig = d.sig;
-			this.dismissedDeletionSig = null;
 		} finally {
 			this.deletionDialogOpen = false;
 		}
@@ -672,6 +742,7 @@ export default class BookStackSyncPlugin extends Plugin {
 	}
 
 	private handleError(e: unknown): void {
+		if (this.unloading) return; // the sync was stopped because the plugin unloads
 		const msg = e instanceof BookStackError || e instanceof Error ? e.message : String(e);
 		this.logger.error(`sync aborted: ${msg}`, e);
 		this.setStatus("error", msg);
@@ -703,13 +774,14 @@ export default class BookStackSyncPlugin extends Plugin {
 			new Notice("BookStack Sync: no sync has run yet.");
 			return;
 		}
-		new ReportModal(this.app, "Last BookStack sync", [
+		const sections = [
 			{
 				label: "Summary",
 				items: [
 					`pushed ${r.pushed}, pulled ${r.pulled}, created remotely ${r.createdRemote}, created locally ${r.createdLocal}`,
 					`renamed/moved ${r.renamedOrMoved}, deleted remotely ${r.deletedRemote}, deleted locally ${r.deletedLocal}`,
 					`linked ${r.linked}, conflicts skipped ${r.conflicts}, deletions awaiting confirmation ${r.skippedDeletions}`,
+					`files downloaded ${r.downloaded}, file links repaired ${r.repairedLinks}, renamed for links ${r.renamedForLinks}, ID properties written ${r.idsWritten}`,
 				],
 			},
 			{ label: "Errors", items: r.errors.map((e) => `${e.path}: ${e.message}`) },
@@ -719,7 +791,12 @@ export default class BookStackSyncPlugin extends Plugin {
 			},
 			{ label: "Can't be synced where they are", items: r.notSynced.map((x) => `${x.path}: ${x.reason}`) },
 			{ label: "Warnings", items: r.warnings },
-		]).open();
+		];
+		// the dialog shows the first 200 of a list: the whole list goes to the console, whatever the log level
+		for (const sec of sections) {
+			if (sec.items.length > 200) console.warn(`[bookstack-sync] ${sec.label} (${sec.items.length}):\n${sec.items.join("\n")}`);
+		}
+		new ReportModal(this.app, "Last BookStack sync", sections).open();
 	}
 
 	// ============================================================= permissions
@@ -729,6 +806,18 @@ export default class BookStackSyncPlugin extends Plugin {
 		const entry = this.syncState.getByPath(this.rel(path));
 		if (!entry) {
 			new Notice("BookStack: this item is not synced with BookStack yet — run Sync now first.");
+			return null;
+		}
+		// the connection itself first (e.g. the token secret is not stored on this device): said as such
+		const connection =
+			validateBaseUrl(this.settings.baseUrl) ??
+			(!this.settings.apiTokenId || !this.settings.apiTokenSecretName
+				? "API token is not configured"
+				: !this.tokenSecret()
+					? `the API token secret "${this.settings.apiTokenSecretName}" is not stored on this device — select or enter it in the plugin settings`
+					: null);
+		if (connection) {
+			new Notice(`BookStack: cannot open permissions — ${connection}`, 10000);
 			return null;
 		}
 		const api = this.makeClient();
@@ -796,9 +885,15 @@ export default class BookStackSyncPlugin extends Plugin {
 	}
 
 	/** Atomic-ish save: write a temp file, then swap. Saves are serialised. */
+	/**
+	 * Write the sync data (links between notes and BookStack items). A failure (disk full, file
+	 * locked by antivirus/sync tools…) is NOT hidden: the returned promise rejects, so the engine
+	 * keeps the state as unsaved and stops the sync (going on would make changes in BookStack that
+	 * could not be recorded); the error is logged and the next save tries again.
+	 */
 	saveStateNow(): Promise<void> {
 		const json = JSON.stringify(this.syncState.toJSON(), null, 1);
-		this.saveChain = this.saveChain
+		const save = this.saveChain
 			.catch(() => undefined)
 			.then(async () => {
 				const a = this.app.vault.adapter;
@@ -808,15 +903,20 @@ export default class BookStackSyncPlugin extends Plugin {
 				if (await a.exists(p)) await a.remove(p);
 				await a.rename(tmp, p);
 			})
-			.catch((e) => this.logger.error("could not save sync state", e));
-		return this.saveChain;
+			.catch((e: unknown) => {
+				const msg = e instanceof Error ? e.message : String(e);
+				this.logger.error("could not save the sync data", e);
+				throw new Error(`could not save the sync data (${STATE_FILE}): ${msg}`);
+			});
+		this.saveChain = save.catch(() => undefined); // the next save still runs after a failure
+		return save;
 	}
 
 	private scheduleStateSave(): void {
 		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
 		this.stateSaveTimer = window.setTimeout(() => {
 			this.stateSaveTimer = null;
-			void this.saveStateNow();
+			this.background(this.saveStateNow(), "could not save the sync data");
 		}, 1000);
 	}
 

@@ -105,21 +105,22 @@ describe("review findings", () => {
 		expect(await ctx.vault.read(path)).toBe("local again\n");
 	});
 
-	it("#5 conflict choices never write against the sync direction", async () => {
+	it("#5 one-way modes never write against the sync direction: the mirrored side wins, nothing asked", async () => {
 		const path = "Shelf/Book A/Chapter 1/Details.md";
 		await ctx.vault.put(path, "local edit\n");
 		await ctx.api.updatePage(seed.p2.id, { markdown: "remote edit" });
-		ctx.resolution = "local";
+		ctx.resolution = "local"; // never asked
 		await ctx.sync("pull");
-		expect((await ctx.api.getPageContent(seed.p2.id)).markdown).toBe("remote edit");
-		expect(await ctx.vault.read(path)).toBe("local edit\n");
+		expect((await ctx.api.getPageContent(seed.p2.id)).markdown).toBe("remote edit"); // nothing sent
+		expect(await ctx.vault.read(path)).toBe("remote edit\n"); // the vault mirrors BookStack
 
 		await ctx.vault.put(path, "local edit 2\n");
 		await ctx.api.updatePage(seed.p2.id, { markdown: "remote edit 2" });
-		ctx.resolution = "remote";
+		ctx.resolution = "remote"; // never asked
 		await ctx.sync("push");
-		expect(await ctx.vault.read(path)).toBe("local edit 2\n");
-		expect((await ctx.api.getPageContent(seed.p2.id)).markdown).toBe("remote edit 2");
+		expect(await ctx.vault.read(path)).toBe("local edit 2\n"); // nothing downloaded
+		expect((await ctx.api.getPageContent(seed.p2.id)).markdown).toBe("local edit 2"); // BookStack mirrors the vault
+		expect(ctx.conflicts).toEqual([]);
 	});
 
 	it("#6 another shelf renamed to a synced folder's name cannot take it over", async () => {

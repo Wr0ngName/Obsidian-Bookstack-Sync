@@ -121,6 +121,10 @@ export class RootedVault implements VaultAdapter {
 		await this.guard(path);
 		return this.inner.write(this.v(path), content);
 	}
+	async replace(path: string, expected: string, content: string): Promise<boolean> {
+		await this.guard(path);
+		return this.inner.replace(this.v(path), expected, content);
+	}
 	async create(path: string, content: string): Promise<void> {
 		await this.guard(path);
 		return this.inner.create(this.v(path), content);

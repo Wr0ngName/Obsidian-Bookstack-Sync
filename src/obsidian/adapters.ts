@@ -1,19 +1,33 @@
 import { App, normalizePath, requestUrl, TAbstractFile, TFile, TFolder } from "obsidian";
 import { lowerCaseHeaders, Transport } from "../core/http";
-import { attachmentFolderFor, fixMarkdownLinkPercent, resolveLinkAmong, VaultAdapter, VaultEntry } from "../core/vault";
+import { attachmentFolderFor, FileIndex, fileIndex, fixMarkdownLinkPercent, resolveLinkAmong, VaultAdapter, VaultEntry } from "../core/vault";
 
 /** HTTP through Obsidian's requestUrl: no CORS restrictions, works on desktop and mobile. */
 export const obsidianTransport: Transport = async (req) => {
-	const res = await requestUrl({
-		url: req.url,
-		method: req.method,
-		headers: req.headers,
-		body:
-			req.body instanceof Uint8Array
-				? (req.body.buffer.slice(req.body.byteOffset, req.body.byteOffset + req.body.byteLength) as ArrayBuffer)
-				: req.body,
-		throw: false,
+	// requestUrl has no timeout: without one, a server that accepts the connection and never answers
+	// (or a phone switching networks) would keep the sync busy until Obsidian restarts
+	let timer: number | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		if (req.timeoutMs) timer = window.setTimeout(() => reject(new Error(`no answer within ${Math.round(req.timeoutMs! / 1000)} s`)), req.timeoutMs);
 	});
+	let res;
+	try {
+		res = await Promise.race([
+			requestUrl({
+				url: req.url,
+				method: req.method,
+				headers: req.headers,
+				body:
+					req.body instanceof Uint8Array
+						? (req.body.buffer.slice(req.body.byteOffset, req.body.byteOffset + req.body.byteLength) as ArrayBuffer)
+						: req.body,
+				throw: false,
+			}),
+			timeout,
+		]);
+	} finally {
+		if (timer !== undefined) window.clearTimeout(timer);
+	}
 	let bytes: Uint8Array | undefined;
 	try {
 		bytes = new Uint8Array(res.arrayBuffer);
@@ -97,6 +111,8 @@ export class ObsidianVault implements VaultAdapter {
 		private readonly selfOps: SelfOps,
 	) {}
 
+	private index: FileIndex | null = null;
+
 	private get(path: string): TAbstractFile | null {
 		return this.app.vault.getAbstractFileByPath(normalizePath(path));
 	}
@@ -139,12 +155,25 @@ export class ObsidianVault implements VaultAdapter {
 		await this.app.vault.modify(this.file(path), content);
 	}
 
+	async replace(path: string, expected: string, content: string): Promise<boolean> {
+		let same = false;
+		this.selfOps.expectChange(normalizePath(path));
+		// Obsidian's process() hands over the file's current content and writes our result atomically
+		await this.app.vault.process(this.file(path), (data) => {
+			same = data === expected;
+			return same ? content : data;
+		});
+		return same;
+	}
+
 	async create(path: string, content: string): Promise<void> {
+		this.index = null; // the vault's file list changes
 		this.selfOps.expectChange(normalizePath(path));
 		await this.app.vault.create(normalizePath(path), content);
 	}
 
 	async mkdir(path: string): Promise<void> {
+		this.index = null; // the vault's file list changes
 		const existing = this.get(path);
 		if (existing instanceof TFolder) return;
 		if (existing) throw new Error(`A file already exists at ${path}`);
@@ -153,6 +182,7 @@ export class ObsidianVault implements VaultAdapter {
 	}
 
 	async rename(fromPath: string, toPath: string): Promise<void> {
+		this.index = null; // the vault's file list changes
 		const f = this.get(fromPath);
 		if (!f) throw new Error(`Not found: ${fromPath}`);
 		const from = f.path;
@@ -182,6 +212,7 @@ export class ObsidianVault implements VaultAdapter {
 	}
 
 	async createBinary(path: string, data: Uint8Array): Promise<void> {
+		this.index = null; // the vault's file list changes
 		const p = normalizePath(path);
 		const i = p.lastIndexOf("/");
 		if (i > 0) await this.ensureFolder(p.slice(0, i));
@@ -221,8 +252,9 @@ export class ObsidianVault implements VaultAdapter {
 			const f = this.app.metadataCache.getFirstLinkpathDest(linkpath, fromPath);
 			if (f) return f.path;
 		}
-		const files = this.app.vault.getFiles().map((f) => f.path);
-		return resolveLinkAmong(linkpath, fromPath, files);
+		// indexed once per sync (this adapter's life), not once per link: rebuilt after its own changes
+		this.index ??= fileIndex(this.app.vault.getFiles().map((f) => f.path));
+		return resolveLinkAmong(linkpath, fromPath, this.index);
 	}
 
 	async noteLink(path: string, fromPath: string, subpath: string, alias: string): Promise<string> {
@@ -234,6 +266,7 @@ export class ObsidianVault implements VaultAdapter {
 	}
 
 	async trash(path: string): Promise<void> {
+		this.index = null; // the vault's file list changes
 		const f = this.get(path);
 		if (!f) return;
 		this.selfOps.expectChange(f.path, true);

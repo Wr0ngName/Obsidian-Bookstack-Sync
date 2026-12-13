@@ -37,6 +37,12 @@ const TEXT = [
 	"More look-alikes: [#inbracket] {#inbrace} <#inangle> ~~#strike~~ *#em* #end. #colon: #excl! #q? 'single #after-quote'",
 	"Tabs\t#aftertab and a sentence ending with #lasttag",
 	"__#strong__ and #ends_with_ and _#mixed_case_tag_",
+	"Links: [[#Own heading]] [[Intro#Hello|#alias]] [[Intro]]#afterlink [x](Intro.md)#aftermd",
+	"Code next to it: `x`#aftercode ``a ` b`` #afterdouble",
+	"  ```js",
+	"#indented-fence",
+	"  ```",
+	"Object-like names: #constructor #__proto__ #toString",
 	"",
 ].join("\n");
 

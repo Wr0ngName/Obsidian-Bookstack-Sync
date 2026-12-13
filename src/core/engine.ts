@@ -20,7 +20,7 @@
  * Every mutation is followed by a state checkpoint so an interrupted run can resume
  * without duplicates (unlinked pairs are re-paired by path and content).
  */
-import { ApiPageDetail, BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
+import { ApiPageDetail, ApiTag, BookStackClient, BookStackError, pageRev, PageContent } from "./bookstack-api";
 import { findNoteLinks, LinkDep, linksToLocal, linksToRemote, PageHeading, pageHeadings, ResolvedTarget, ToRemoteResult } from "./links";
 import {
 	AssetRecord,
@@ -29,6 +29,7 @@ import {
 	findAssetRefs,
 	findRemoteAssetRefs,
 	hashBytes,
+	imagePathOf,
 	fileToken,
 	isMarkdownToken,
 	isMarker,
@@ -38,12 +39,14 @@ import {
 	toRemoteMarkdown,
 } from "./assets";
 import {
+	exactTagKey,
 	hashText,
+	isRecordedRemote,
 	noteTags,
 	parseNote,
 	rememberTags,
 	noteIdOf,
-	remoteContentHash,
+	remoteIdentity,
 	renderNote,
 	sameContent,
 	visibleHash,
@@ -55,10 +58,12 @@ import {
 	depth,
 	dirname,
 	isMarkdown,
+	ignoreMatcher,
 	isSameOrUnder,
 	joinPath,
 	legacySanitizeName,
 	rebase,
+	remoteNameFor,
 	remoteNameOf,
 	sanitizeName,
 	stripMd,
@@ -120,12 +125,6 @@ export interface EngineOptions {
 	vault: VaultAdapter;
 	state: StateStore;
 	/**
-	 * A sync folder is used (paths are relative to it, "/…" = outside it). Then only leaving the
-	 * sync folder takes a note out of BookStack; a note moved to a place inside it where
-	 * BookStack has no room for it is kept (not synced there, never deleted).
-	 */
-	hasSyncFolder?: boolean;
-	/**
 	 * Setting "Keep the BookStack ID in each note": every synced note carries `bookstack: page/<id>`,
 	 * which recognises it for certain when the sync data is lost or it was moved outside Obsidian
 	 * and edited; a copy (same ID) becomes a new page.
@@ -150,6 +149,8 @@ export interface EngineOptions {
 	ignore?: string[];
 	/** A shelf was renamed remotely and its target folder renamed locally. */
 	onTargetRenamed?: (from: string, to: string) => void;
+	/** True once the run must stop (the plugin is being unloaded): checked before each item. */
+	isCancelled?: () => boolean;
 	logger?: Logger;
 	now?: () => number;
 }
@@ -211,6 +212,14 @@ const REFUSAL_MESSAGES: Record<RefusalOp, string> = {
 };
 
 /** Errors that must stop the run: auth/network/config API errors, sync folder gone, … */
+/** The run was stopped from outside (plugin unloaded): nothing more is done. */
+export class SyncCancelled extends Error {
+	readonly fatal = true;
+	constructor() {
+		super("sync stopped: the plugin is being unloaded");
+	}
+}
+
 function isFatal(e: unknown): boolean {
 	return (e as { fatal?: boolean } | null)?.fatal === true;
 }
@@ -288,9 +297,12 @@ export class SyncEngine {
 			return this.report;
 		}
 		try {
+			this.stopIfCancelled();
 			await this.finishPendingRenames();
 			this.state.applyHints();
+			this.stopIfCancelled();
 			await this.repairFileLinks();
+			this.stopIfCancelled();
 			await this.snapshotLocal();
 			// absorb renames that happened while we were listing
 			if (this.state.applyHints() > 0) await this.snapshotLocal();
@@ -302,21 +314,33 @@ export class SyncEngine {
 					reason: "BookStack pages must be inside a book: Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md",
 				});
 			}
+			this.stopIfCancelled();
 			await this.snapshotRemote();
 
 			this.initLegacyEntries();
+			this.stopIfCancelled();
 			await this.detectLocalMoves();
+			this.state.clearSeen();
+			this.stopIfCancelled();
 
 			for (const e of this.sortedEntries()) await this.reconcileEntry(e);
+			this.stopIfCancelled();
 			await this.executeDeletions();
+			this.stopIfCancelled();
 			await this.createFromRemote();
+			this.stopIfCancelled();
 			await this.createFromLocal();
 			for (const e of this.deferred) await this.guarded(e.path, () => this.retryDeferred(e));
+			this.stopIfCancelled();
 			await this.retryPostponedDeletions();
 			// once everything is paired and created: names with "#" renamed to the linkable "＃"
+			this.stopIfCancelled();
 			await this.renameForLinks();
+			this.stopIfCancelled();
 			await this.relink();
+			this.stopIfCancelled();
 			await this.stampIds();
+			this.stopIfCancelled();
 			await this.findGoneTargets();
 			this.pruneRefusals();
 
@@ -384,7 +408,10 @@ export class SyncEngine {
 			else if (r.op === "create-page" || r.op === "create-chapter" || r.op === "create-book" || r.op === "create-shelf")
 				stale = !!e;
 			else if (!e) stale = r.op !== "shelve-book";
-			else if (r.op === "update") stale = e.mtime !== undefined && this.local.get(r.path)!.mtime === e.mtime;
+			// an update is settled once the note is back to its synced text (reverted, pulled over) —
+			// unless that very text was what got refused (a push for a changed file or link target,
+			// the text itself unchanged): that stays refused until the note changes, or "Sync now"
+			else if (r.op === "update") stale = e.mtime !== undefined && this.local.get(r.path)!.mtime === e.mtime && r.sig !== e.hash;
 			else if (r.op === "rename") stale = localNameOf(e.syncedPath) === localNameOf(e.path);
 			else if (r.op === "move") {
 				const lp = this.parentEntryOfPath(e.path);
@@ -404,7 +431,12 @@ export class SyncEngine {
 	}
 
 	/** Run one item operation; record non-fatal errors and continue, rethrow fatal ones. */
+	private stopIfCancelled(): void {
+		if (this.opts.isCancelled?.()) throw new SyncCancelled();
+	}
+
 	private async guarded(path: string, fn: () => Promise<void>): Promise<void> {
+		this.stopIfCancelled();
 		try {
 			await fn();
 		} catch (e) {
@@ -433,9 +465,11 @@ export class SyncEngine {
 		this.localLower.clear();
 		this.textCache.clear();
 		this.unsupportedNotes = [];
+		this.existingLower.clear();
 		const candidates: LocalNode[] = [];
 		for (const t of this.targets) {
 			for (const v of await this.vault.list(t)) {
+				this.existingLower.add(v.path.toLowerCase()); // every name on disk is taken, synced or not
 				const role = roleOf(v.path, v.kind);
 				if (role === null) continue;
 				// skip anything below a hidden folder, and user-ignored names
@@ -463,24 +497,12 @@ export class SyncEngine {
 
 	private unsupportedNotes: string[] = [];
 
-	private ignoreRes: RegExp[] | null = null;
+	private ignoredName: ((name: string) => boolean) | null = null;
 
-	/** Name-level glob match against the ignore list (`*` and `?` wildcards, case-insensitive). */
+	/** Name-level match against the ignore list (shared rule: names.ts ignoreMatcher). */
 	private ignored(name: string): boolean {
-		this.ignoreRes ??= (this.opts.ignore ?? []).map(
-			(g) =>
-				new RegExp(
-					"^" +
-						g
-							.trim()
-							.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-							.replace(/\*/g, ".*")
-							.replace(/\?/g, ".") +
-						"$",
-					"i",
-				),
-		);
-		return this.ignoreRes.some((re) => re.test(name));
+		this.ignoredName ??= ignoreMatcher(this.opts.ignore ?? []);
+		return this.ignoredName(name);
 	}
 
 	private async snapshotRemote(): Promise<void> {
@@ -613,8 +635,28 @@ export class SyncEngine {
 		return n && n.kind === expectedKind(e.type) ? n : undefined;
 	}
 
+	/**
+	 * Every path listed on disk at the start of the run (lower case), including what the sync
+	 * leaves aside (folders without notes, hidden or ignored names): a rename must never land on one.
+	 */
+	private readonly existingLower = new Set<string>();
+
 	private takenLower(lowerPath: string): boolean {
-		return this.localLower.has(lowerPath) || this.state.all().some((e) => e.path.toLowerCase() === lowerPath);
+		return (
+			this.localLower.has(lowerPath) ||
+			this.existingLower.has(lowerPath) ||
+			this.state.all().some((e) => e.path.toLowerCase() === lowerPath)
+		);
+	}
+
+	/** A note that may have gone since the listing (deleted meanwhile): null instead of an error. */
+	private async readIfThere(path: string): Promise<string | null> {
+		try {
+			return await this.readText(path);
+		} catch (e) {
+			if ((await this.vault.stat(path))?.kind === "file") throw e; // there, but unreadable: a real error
+			return null;
+		}
 	}
 
 	private async readText(path: string): Promise<string> {
@@ -626,6 +668,7 @@ export class SyncEngine {
 	}
 
 	private trackLocal(path: string, kind: "file" | "folder", mtime: number): void {
+		this.existingLower.add(path.toLowerCase());
 		const role = roleOf(path, kind);
 		if (role === null) return;
 		this.local.set(path, { path, kind, mtime, role });
@@ -654,6 +697,12 @@ export class SyncEngine {
 			this.textCache.delete(p);
 			if (t !== undefined) this.textCache.set(np, t);
 			moved.push({ ...n, path: np });
+		}
+		for (const p of Array.from(this.existingLower)) {
+			const np = rebase(p, from.toLowerCase(), to.toLowerCase());
+			if (np === null) continue;
+			this.existingLower.delete(p);
+			this.existingLower.add(np);
 		}
 		for (const n of moved) {
 			const role = roleOf(n.path, n.kind);
@@ -695,23 +744,44 @@ export class SyncEngine {
 			const p = e.pendingRename;
 			if (!p) continue;
 			const from = e.path;
-			if ((await this.vault.stat(p.tmp)) !== null && (await this.vault.stat(p.to)) === null) {
+			let to = p.to;
+			if ((await this.vault.stat(p.tmp)) !== null) {
+				// stopped between the two steps: the item is under the temporary name. It goes to the
+				// new name — or back to its old one if a file has taken the new name meanwhile (a
+				// case-sensitive disk can hold both): never is the entry moved onto another file
+				const free = async (x: string) => (await this.vault.stat(x)) === null;
+				const dest = (await free(p.to)) ? p.to : (await free(from)) ? from : null;
+				if (dest === null) {
+					this.report.warnings.push(
+						`${from}: an interrupted rename left it as "${p.tmp}", and both "${p.to}" and "${from}" are taken now: rename it by hand`,
+					);
+					continue;
+				}
 				try {
-					await this.vault.rename(p.tmp, p.to); // stopped between the two steps
+					await this.vault.rename(p.tmp, dest);
 				} catch (err) {
 					if (isFatal(err)) throw err;
 					this.report.warnings.push(`${from}: could not finish an interrupted rename (${(err as Error).message}); will retry`);
 					continue;
 				}
+				to = dest;
+			} else if ((await this.vault.stat(p.to)) === null) {
+				to = from; // neither step happened (or the item was moved meanwhile): nothing to finish
 			}
-			if (from !== p.to && (await this.vault.stat(p.to)) !== null) {
-				this.state.relocate(from, p.to);
-				this.state.relocateSynced(from, p.to);
-				this.state.relocateAssets(from, p.to);
+			if (from !== to) {
+				this.state.relocate(from, to);
+				this.state.relocateSynced(from, to);
+				this.state.relocateAssets(from, to);
+				if (e.type === "bookshelf" && this.targets.has(from)) {
+					// a shelf folder: the selection follows it (else it would look gone, and be dropped)
+					this.targets.delete(from);
+					this.targets.add(to);
+					this.opts.onTargetRenamed?.(from, to);
+				}
 			}
 			delete e.pendingRename;
 			this.state.dirty = true;
-			this.log.info(`completed interrupted rename ${from} → ${p.to}`);
+			this.log.info(`completed interrupted rename ${from} → ${to}`);
 		}
 	}
 
@@ -745,15 +815,17 @@ export class SyncEngine {
 				continue;
 			}
 			const from = e.path;
-			await this.renameOnDisk(from, target);
-			this.report.renamedOrMoved--; // counted as renamedForLinks instead
-			if (e.type === "bookshelf") {
-				this.targets.delete(from);
-				this.targets.add(target);
-				this.opts.onTargetRenamed?.(from, target);
-			}
-			this.report.renamedForLinks++;
-			this.log.info(`renamed ${from} to ${target}: "#" cannot be linked in Obsidian`);
+			await this.guarded(from, async () => {
+				await this.renameOnDisk(from, target);
+				this.report.renamedOrMoved--; // counted as renamedForLinks instead
+				if (e.type === "bookshelf") {
+					this.targets.delete(from);
+					this.targets.add(target);
+					this.opts.onTargetRenamed?.(from, target);
+				}
+				this.report.renamedForLinks++;
+				this.log.info(`renamed ${from} to ${target}: "#" cannot be linked in Obsidian`);
+			});
 		}
 	}
 
@@ -767,26 +839,30 @@ export class SyncEngine {
 	private async stampIds(): Promise<void> {
 		if (!this.opts.idProperty) return;
 		for (const e of this.state.all()) {
-			if (e.type !== "page" || !this.inTargets(e.path)) continue;
-			const st = await this.vault.stat(e.path);
-			if (st?.kind !== "file" || e.idChecked === st.mtime) continue;
-			const text = await this.vault.read(e.path);
-			if (noteIdOf(text) === e.id) {
-				e.idChecked = st.mtime;
-			} else {
+			if (e.type !== "page" || !this.inTargets(e.path) || this.isBlocked(e.path)) continue;
+			await this.guarded(e.path, async () => {
+				const st = await this.vault.stat(e.path);
+				if (st?.kind !== "file" || e.idChecked === st.mtime) return;
+				const text = await this.vault.read(e.path);
+				if (noteIdOf(text) === e.id) {
+					e.idChecked = st.mtime;
+					this.state.dirty = true;
+					return;
+				}
 				const fixed = withNoteId(text, e.id);
-				const wasSynced = e.hash === hashText(text);
-				await this.vault.write(e.path, fixed);
-				const after = await this.vault.stat(e.path);
-				if (wasSynced) {
-					e.hash = hashText(fixed);
-					e.mtime = after?.mtime;
+				if (!(await this.vault.replace(e.path, text, fixed))) return; // edited meanwhile: next sync
+				const hash = hashText(fixed);
+				const mtime = await this.verifiedMtime(e.path, hash);
+				if (e.hash === hashText(text)) {
+					e.hash = hash;
+					e.mtime = mtime;
 					e.vhash = visibleHash(fixed);
 				}
-				e.idChecked = after?.mtime;
+				e.idChecked = mtime;
+				this.textCache.delete(e.path);
 				this.report.idsWritten++;
-			}
-			this.state.dirty = true;
+				this.state.dirty = true;
+			});
 		}
 	}
 
@@ -842,6 +918,19 @@ export class SyncEngine {
 	 * Files/folders moved outside Obsidian show up as missing + new. Re-link pages by
 	 * content hash and containers by where the majority of their pages went.
 	 */
+	/**
+	 * Same content is a move only if nothing says otherwise: when Obsidian saw the note go, a
+	 * move done by another program is the note appearing elsewhere at that same moment. A note
+	 * deleted in Obsidian and another one with the same text created later (two notes from the
+	 * same template) are a deletion and a new note — never one page renamed.
+	 */
+	private couldBeMove(from: string, to: string): boolean {
+		const gone = this.state.vanished.get(from);
+		if (gone === undefined) return true; // Obsidian was not running, or saw nothing: the content decides
+		const came = this.state.appeared.get(to);
+		return came !== undefined && Math.abs(came - gone) <= 5000;
+	}
+
 	private async detectLocalMoves(): Promise<void> {
 		const missingPages = this.state
 			.all()
@@ -855,7 +944,8 @@ export class SyncEngine {
 			// a note carrying the missing page's ID is that note, wherever it went and however edited
 			const byId = new Map<number, string[]>();
 			for (const n of unlinked) {
-				const id = noteIdOf(await this.readText(n.path));
+				const t = await this.readIfThere(n.path);
+				const id = t === null ? null : noteIdOf(t);
 				if (id !== null) byId.set(id, [...(byId.get(id) ?? []), n.path]);
 			}
 			for (const e of missingPages) {
@@ -870,13 +960,16 @@ export class SyncEngine {
 		const byHash = new Map<string, string[]>();
 		for (const n of unlinked) {
 			if (claimed.has(n.path)) continue;
-			const h = hashText(await this.readText(n.path));
+			const t = await this.readIfThere(n.path);
+			if (t === null) continue;
+			const h = hashText(t);
 			byHash.set(h, [...(byHash.get(h) ?? []), n.path]);
 		}
 		for (const e of missingPages) {
 			if (oldPaths.has(e)) continue;
 			const candidates = byHash.get(e.hash!);
 			if (!candidates || candidates.length !== 1) continue;
+			if (!this.couldBeMove(e.path, candidates[0])) continue;
 			oldPaths.set(e, e.path);
 			this.state.setPath(e, candidates[0]);
 			byHash.delete(e.hash!);
@@ -931,13 +1024,10 @@ export class SyncEngine {
 		if (!this.inTargets(e.path)) {
 			// A deselected shelf or a changed sync folder leave paths as they were: never here.
 			if (!this.inTargets(e.syncedPath) || this.isBlocked(e.path)) return;
-			if (this.opts.hasSyncFolder && !e.path.startsWith("/")) {
-				await this.parked(e);
-				return;
-			}
-			// Moved out of the synced folders (the move was reported, so the last synced path is
-			// still inside them): it leaves BookStack too, exactly like a local deletion. The local
-			// copy, wherever it went, is never touched.
+			// Moved out of the synced shelves (the move was reported, so the last synced path is
+			// still inside them) — out of the sync folder, or into a folder that is not a selected
+			// shelf: nothing syncs it any more, so it leaves BookStack, exactly like a local
+			// deletion (same safety rules). The local copy, wherever it went, is never touched.
 			await this.movedOut(e);
 			return;
 		}
@@ -980,33 +1070,6 @@ export class SyncEngine {
 				if (e.type === "page") await this.reconcileContent(e, r);
 			}
 		});
-	}
-
-	/**
-	 * Moved somewhere inside the sync folder where BookStack has no place for it (e.g. a folder
-	 * that is not a selected shelf). Still the user's synced note: BookStack keeps it as it was,
-	 * the link is kept, and moving it back resumes syncing. Only deleting it deletes it.
-	 */
-	private async parked(e: Entry): Promise<void> {
-		if (await this.vault.stat(e.path)) {
-			const parent = this.state.getByPath(dirname(e.path));
-			// one line for a moved folder, not one per note inside it
-			if (!parent || this.inTargets(parent.path)) {
-				this.report.notSynced.push({
-					path: e.path,
-					reason:
-						"moved to a place that is not synced (not inside a selected shelf): it is kept as it was in BookStack and syncs again once moved back",
-				});
-			}
-			return;
-		}
-		// deleted where it was parked: an ordinary local deletion
-		const r = this.remote.get(keyOf(e.type, e.id));
-		if (!r) {
-			if (!this.remoteAll.has(keyOf(e.type, e.id))) this.forgetTree(e);
-			return;
-		}
-		await this.guarded(e.path, () => this.localGone(e, r));
 	}
 
 	private async movedOut(e: Entry): Promise<void> {
@@ -1087,10 +1150,17 @@ export class SyncEngine {
 			if (unmanaged.length > 0) {
 				const pages = this.state.descendants(e.path).filter((d) => d.type === "page");
 				for (const p of pages) this.planDeletion(p, "local");
-				for (const c of [e, ...this.state.descendants(e.path).filter((d) => d.type !== "page")]) this.state.remove(c);
+				// The book/chapter stays linked (and blocked) until its notes are really gone: removed
+				// now, a deletion waiting for confirmation (or failing) would leave a folder of notes
+				// the next sync takes for a NEW book — and recreates in BookStack.
+				if (pages.length === 0) {
+					for (const c of [e, ...this.state.descendants(e.path).filter((d) => d.type !== "page")]) this.state.remove(c);
+				}
 				this.blocked.add(e.path);
 				this.report.warnings.push(
-					`${e.path}: deleted in BookStack; its notes were moved to the trash but the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`,
+					pages.length > 0
+						? `${e.path}: deleted in BookStack; its notes go to the trash, the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`
+						: `${e.path}: deleted in BookStack; the folder is kept because it contains ${unmanaged.length} file(s) that are not synced`,
 				);
 				return;
 			}
@@ -1115,7 +1185,9 @@ export class SyncEngine {
 		};
 		for (const n of this.remoteDescendants(r.key)) {
 			const d = this.state.get(n.key);
-			if (d && this.localFor(d) && !isSameOrUnder(d.path, e.path) && inside(d.parent)) return true;
+			// moved out locally into another synced place (moved anywhere else, it is deleted anyway)
+			const movedAway = d && this.localFor(d);
+			if (d && movedAway && !isSameOrUnder(d.path, e.path) && inside(d.parent)) return true;
 		}
 		return false;
 	}
@@ -1140,6 +1212,9 @@ export class SyncEngine {
 						break;
 					}
 				}
+				// a BookStack change this run did not settle (skipped conflict, refusal, error) is never overwritten
+				const r = this.remote.get(keyOf("page", e.id));
+				if (changed && r && r.rev !== e.rev) continue;
 				if (changed) {
 					await this.guarded(e.path, async () => {
 						await this.pushContent(e);
@@ -1147,7 +1222,8 @@ export class SyncEngine {
 					continue;
 				}
 			}
-			if (this.canPull && e.remoteUnresolved?.some((id) => this.state.get(keyOf("page", id)))) {
+			// a page it links to now has a note: pulled again so the link becomes a [[link]]
+			if (this.canPull && e.remoteUnresolved?.some((id) => this.linkableNote(id) !== null)) {
 				await this.guarded(e.path, async () => {
 					const text = await this.vault.read(e.path);
 					if (hashText(text) !== e.hash) return; // edited meanwhile: converted at its next pull
@@ -1156,6 +1232,9 @@ export class SyncEngine {
 			}
 		}
 	}
+
+	/** Items deleted (or about to be) by this run, across its deletion lists: the threshold is per sync. */
+	private deletedThisRun = 0;
 
 	/** Container deletions waiting for their moved-out contents (retried at the end of the run). */
 	private postponed: { e: Entry; r: RemoteNode; how: string; warning: string }[] = [];
@@ -1173,8 +1252,16 @@ export class SyncEngine {
 			this.blocked.delete(p.e.path);
 			await this.guarded(p.e.path, () => this.localGone(p.e, p.r, p.how));
 		}
-		await this.executeDeletions();
+		// at the end of the run: what BookStack refuses to delete is pulled back only by the next sync
+		this.retryingPostponed = true;
+		try {
+			await this.executeDeletions();
+		} finally {
+			this.retryingPostponed = false;
+		}
 	}
+
+	private retryingPostponed = false;
 
 	/** Linked item exists in BookStack but is gone locally (deleted, or moved out of the synced folders). */
 	private async localGone(e: Entry, r: RemoteNode, how = "deleted locally"): Promise<void> {
@@ -1267,7 +1354,7 @@ export class SyncEngine {
 		let pushedName: string | undefined;
 		let renamed = false;
 		if (pushName) {
-			const wanted = remoteNameOf(localNameOf(e.path));
+			const wanted = remoteNameFor(localNameOf(e.path), e.name); // what a file name cannot hold is kept from BookStack
 			const res = await this.attempt("rename", e.path, e.path, async () => {
 				if (e.type === "bookshelf") return (await this.api.renameShelf(e.id, wanted)).name;
 				if (e.type === "book") return (await this.api.renameBook(e.id, wanted)).name;
@@ -1279,6 +1366,9 @@ export class SyncEngine {
 			});
 			if (res.ok) {
 				pushedName = res.value;
+				// the snapshot of BookStack follows our own change: a later pass of this run (a
+				// deferred move) must not take it for a rename made in BookStack
+				r.name = pushedName;
 				renamed = true;
 				this.report.renamedOrMoved++;
 			}
@@ -1286,7 +1376,16 @@ export class SyncEngine {
 		let pushedParent: string | undefined;
 		let moved = false;
 		if (pushMove) {
-			if (localParent === null || (localParent === undefined && e.type !== "bookshelf")) return "defer";
+			if (localParent === null || (localParent === undefined && e.type !== "bookshelf")) {
+				// the move waits for its folder; a rename already sent is done: saved now, or it
+				// would be sent again (and a later rename taken for a BookStack one, then undone)
+				if (renamed) {
+					e.name = pushedName!;
+					e.syncedPath = joinPath(dirname(e.syncedPath), basename(e.path));
+					this.state.dirty = true;
+				}
+				return "defer";
+			}
 			const pe = this.state.get(localParent!)!;
 			const res = await this.attempt("move", e.path, `${e.path}\u0000${localParent}`, async () => {
 				if (e.type === "page") {
@@ -1376,32 +1475,45 @@ export class SyncEngine {
 			}
 		}
 		// a changed/new embedded image or attachment is a local change too
-		if (!localChanged && this.canPush && (await this.assetsDirty(e, localText))) localChanged = true;
-		const remoteChanged = r.rev !== e.rev;
+		let filesOnly = false;
+		if (!localChanged && this.canPush && (await this.assetsDirty(e, localText))) localChanged = filesOnly = true;
+		// (push only: a BookStack change already reported is not one to fetch again)
+		const remoteChanged = r.rev !== e.rev && !(this.opts.direction === "push" && r.rev === e.seenRev);
 		if (!localChanged && !remoteChanged) {
 			await this.rememberVisible(e, localText);
+			await this.rememberLinkIdentity(e, localText);
 			return;
 		}
 
 		localText ??= await this.readText(e.path);
 		localHash ??= hashText(localText);
+		// Only links changed, rewritten by Obsidian because a note they point to was renamed or
+		// moved (by the sync, or by the user): for BookStack the note says the same thing.
+		const linksOnly = localChanged && !filesOnly && (await this.onlyLinksChanged(e, localText));
 
 		if (localChanged && !remoteChanged) {
-			if (this.canPush) await this.pushContent(e);
+			if (this.canPush) await this.pushContent(e); // (the links' new text goes to BookStack)
+			else if (linksOnly) await this.adoptLocal(e, localText, localHash, l.mtime); // pull only: nothing to send
 			return;
 		}
 
 		const rc = await this.api.getPageContent(e.id);
-		const rcHash = remoteContentHash(rc.markdown, rc.tags);
 		const pulled = await this.localBody(e, rc, e.assets);
 		const remoteAsLocal = pulled.body;
 		if (sameContent(localText, remoteAsLocal, rc.tags, e.tagNames) && !(await this.assetsDirty(e, localText))) {
 			e.tagNames = rememberTags(rc.tags);
-			this.setBaseline(e, localHash, l.mtime, rc.rev, rcHash, localText);
+			this.setBaseline(e, localHash, l.mtime, rc.rev, rc, localText);
 			await this.recordPulledLinks(e, pulled);
 			return;
 		}
-		if (localChanged && e.rhash !== undefined && rcHash === e.rhash) {
+		if ((filesOnly || linksOnly) && this.canPull) {
+			// The note's text was not edited here: an embedded file changed, or Obsidian rewrote its
+			// links. BookStack's text is taken (its links written with the notes' current names),
+			// then a changed file is sent with it — never a conflict, never BookStack's edit pushed over.
+			if ((await this.pullContent(e, rc, localHash)) && filesOnly) await this.pushContent(e);
+			return;
+		}
+		if (localChanged && isRecordedRemote(e.rhash, rc.markdown, rc.tags)) {
 			// Only the revision moved (rename/move in BookStack): the text there is what we
 			// last synced, so this is a plain local edit — not a conflict.
 			if (this.canPush) await this.pushContent(e);
@@ -1409,6 +1521,21 @@ export class SyncEngine {
 		}
 		if (!localChanged) {
 			if (this.canPull) await this.pullContent(e, rc, localHash);
+			else {
+				// push only: BookStack mirrors the vault. Its edit is not downloaded; the next change
+				// made in Obsidian replaces it (BookStack keeps it in its revisions). Said once, not
+				// fetched again while in push only — and still downloaded if the mode changes.
+				e.seenRev = rc.rev;
+				this.state.dirty = true;
+				this.report.warnings.push(
+					`${e.path}: changed in BookStack — not downloaded (push only: BookStack mirrors the vault; the next change in Obsidian replaces it)`,
+				);
+			}
+			return;
+		}
+		if (this.opts.direction !== "both") {
+			// one-way: one side mirrors the other, there is nothing to choose
+			await this.mirrorOneWay(e, rc, localHash, l.mtime);
 			return;
 		}
 		const choice = await this.opts.resolveConflict({
@@ -1426,6 +1553,140 @@ export class SyncEngine {
 	private inLocalFormat(body: string, tags: PageContent["tags"], localText: string): string {
 		const n = parseNote(localText);
 		return renderNote(body, tags, n.prefix, n.legacyFooter);
+	}
+
+	/**
+	 * Both sides changed in a one-way mode: the side mirrored wins. Push only: the vault's version
+	 * goes to BookStack (which keeps the replaced one in its revisions). Pull only: BookStack's
+	 * version replaces the note (Obsidian keeps the replaced one in File recovery).
+	 */
+	private async mirrorOneWay(e: Entry, rc: PageContent, localHash: string, mtime: number | undefined): Promise<void> {
+		const push = this.opts.direction === "push";
+		this.report.warnings.push(
+			push
+				? `${e.path}: changed on both sides — the vault's version replaced BookStack's (push only; BookStack keeps the previous one in its revisions)`
+				: `${e.path}: changed on both sides — BookStack's version replaced the note (pull only; Obsidian keeps the previous one in File recovery)`,
+		);
+		await this.applyChoice(e, push ? "local" : "remote", rc, localHash, mtime ?? 0);
+	}
+
+	/** Pull only, links rewritten by Obsidian: the note's current text is what BookStack has, for BookStack. */
+	private async adoptLocal(e: Entry, text: string, hash: string, mtime: number): Promise<void> {
+		e.hash = hash;
+		e.mtime = mtime;
+		e.vhash = visibleHash(text);
+		const deps = await this.linkDepsOf(e.path, parseNote(text).body);
+		e.linkDeps = deps.length ? deps : undefined;
+		this.state.dirty = true;
+	}
+
+	/** Remember what BookStack has now (exact identity, and the same without link texts). */
+	private rememberRemote(e: Entry, markdown: string, tags: ApiTag[]): void {
+		e.rhash = remoteIdentity(markdown, tags);
+		e.lhash = this.linkIdentity(markdown, tags);
+		this.state.dirty = true;
+	}
+
+	/**
+	 * Identity of BookStack content with every link to a BookStack page reduced to the page (and
+	 * heading) it goes to: "[Old name](…/link/7)" and "[New name](…/link/7)" are the same.
+	 */
+	private linkIdentity(markdown: string, tags: ApiTag[]): string {
+		const reduced = markdown.replace(
+			/(!?)\[((?:\\.|[^\]\n\\])*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/g,
+			(m: string, bang: string, _label: string, url: string) => {
+				if (bang) return m;
+				const id = this.pageIdOfUrl(url);
+				return id === null ? m : `\u0000page:${id}${url.includes("#") ? url.slice(url.indexOf("#")) : ""}\u0000`;
+			},
+		);
+		return "v2|" + hashText(`${reduced}\n\u0000${exactTagKey(tags)}`);
+	}
+
+	/** The BookStack page a link address goes to (/link/<id>, /books/<book>/page/<page>), or null. */
+	private pageIdOfUrl(url: string): number | null {
+		const m = /\/link\/(\d+)(?:[#?]|$)|\/books\/([^/#?]+)\/page\/([^/#?]+)/.exec(url);
+		if (!m) return null;
+		if (m[1]) return Number(m[1]);
+		const dec = (x: string) => {
+			try {
+				return decodeURIComponent(x);
+			} catch {
+				return x;
+			}
+		};
+		return this.pageSlugs.get(`${dec(m[2])}/${dec(m[3])}`) ?? null;
+	}
+
+	/**
+	 * What the note would send BookStack, without sending or uploading anything: its files as
+	 * recorded (null if one is new or changed: then it is a real change anyway), its links as now.
+	 */
+	private async remoteFormNow(e: Entry, text: string): Promise<{ markdown: string; tags: ApiTag[] } | null> {
+		const note = parseNote(text);
+		const reps = new Map<string, string>();
+		for (const ref of findAssetRefs(note.body)) {
+			let rec = this.pinnedRecord(e, ref);
+			if (!rec) {
+				const p = await this.vault.resolveLink(ref.linkpath, e.path);
+				rec = (e.assets ?? []).find((a) => !isMarker(a) && a.path === p);
+			}
+			if (!rec || rec.id === 0 || rec.missing) return null;
+			const st = await this.vault.stat(rec.path);
+			if (!st || st.mtime !== rec.mtime) return null;
+			reps.set(ref.token, remoteToken(rec.kind, ref.label, rec.url));
+		}
+		const linked = await this.linkRemote(e, toRemoteMarkdown(note.body, reps));
+		return { markdown: linked.markdown, tags: noteTags(note, await this.knownTagNames(e)) };
+	}
+
+	/**
+	 * Did the note change only the way Obsidian rewrites links when a note they go to is renamed
+	 * or moved? Every link is either as it was, or the same link (same alias, heading, form) now
+	 * naming the renamed note — and for BookStack the note is the same (same text, same pages).
+	 * A link edited by the user (another alias, another target) is a real edit.
+	 */
+	private async onlyLinksChanged(e: Entry, text: string): Promise<boolean> {
+		const body = parseNote(text).body;
+		const links = findNoteLinks(body);
+		if (e.lhash === undefined || links.length === 0) return false;
+		const known = new Set((e.links ?? []).map((r) => r.local));
+		const before = (e.links ?? []).map((r) => findNoteLinks(r.local)[0]).filter((x) => x !== undefined);
+		const deps = e.linkDeps ?? [];
+		let renamed = false;
+		for (const l of links) {
+			if (known.has(l.token)) continue; // as it was (converted)
+			const now = l.linkpath === "" ? null : await this.resolveNote(l.linkpath, e.path);
+			if (deps.some((d) => d.linkpath === l.linkpath && d.id === (now?.id ?? null))) continue; // as it was
+			if (!now || now.id === null) return false;
+			const was = before.find(
+				(o) =>
+					o.linkpath !== l.linkpath &&
+					o.form === l.form &&
+					o.embed === l.embed &&
+					o.alias === l.alias &&
+					o.heading === l.heading &&
+					o.block === l.block &&
+					deps.some((d) => d.linkpath === o.linkpath && d.id === now.id),
+			);
+			if (!was) return false;
+			renamed = true;
+		}
+		if (!renamed) return false;
+		const form = await this.remoteFormNow(e, text);
+		return form !== null && this.linkIdentity(form.markdown, form.tags) === e.lhash;
+	}
+
+	/**
+	 * Notes synced before link identities were recorded get theirs while they are in sync (their
+	 * BookStack form is what BookStack has): from then on, a link rewritten by Obsidian is known.
+	 */
+	private async rememberLinkIdentity(e: Entry, knownText: string | undefined): Promise<void> {
+		if (e.lhash !== undefined || !e.links?.length) return;
+		const now = await this.remoteFormNow(e, knownText ?? (await this.readText(e.path)));
+		if (now === null) return;
+		e.lhash = this.linkIdentity(now.markdown, now.tags);
+		this.state.dirty = true;
 	}
 
 	/**
@@ -1494,6 +1755,9 @@ export class SyncEngine {
 					else await this.api.deleteAttachment(k.id);
 				} catch (err) {
 					if (isFatal(err)) throw err;
+					this.report.warnings.push(
+						`${e.path}: ${k.path} was uploaded for an update BookStack then refused, and could not be removed again (${(err as Error).message}): it stays in BookStack unused`,
+					);
 				}
 			}
 		};
@@ -1543,7 +1807,7 @@ export class SyncEngine {
 					this.report.warnings.push(`${e.path}: could not upload ${path}: ${(err as Error).message}`);
 					const st = await this.vault.stat(path);
 					// remember the failure so it is retried only when the file changes
-					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, link: ref.linkpath, mtime: st?.mtime, hash: "failed" };
+					rec = { path, kind: assetKind(path), id: 0, url: "", token: ref.token, link: ref.linkpath, mtime: st?.mtime, hash: "failed", owned: true };
 				}
 				kept.set(path, rec);
 			}
@@ -1559,10 +1823,26 @@ export class SyncEngine {
 					p.rec.url = res.url;
 					p.rec.hash = p.hash;
 					p.rec.mtime = (await this.vault.stat(p.path))?.mtime;
+					// the same file recorded by other pages (one BookStack image) is up to date for them too:
+					// they must not replace it again
+					for (const o of this.state.all()) {
+						if (o === e) continue;
+						for (const x of o.assets ?? []) {
+							if (x.kind === p.rec.kind && x.id === p.rec.id && x.path === p.path) {
+								x.url = p.rec.url;
+								x.hash = p.rec.hash;
+								x.mtime = p.rec.mtime;
+							}
+						}
+					}
 				} catch (err) {
 					if (isFatal(err)) throw err;
-					// keeps the old hash: retried with the next change
-					this.report.warnings.push(`${e.path}: could not update ${p.path} in BookStack: ${(err as Error).message}`);
+					// Not retried until the file changes again (like a failed upload): its time is
+					// recorded, its old hash kept — otherwise every sync would push the page again
+					p.rec.mtime = (await this.vault.stat(p.path))?.mtime;
+					this.report.warnings.push(
+						`${e.path}: could not update ${p.path} in BookStack (${(err as Error).message}); BookStack keeps the previous version until the file changes again`,
+					);
 				}
 			}
 			for (const old of previous) {
@@ -1576,10 +1856,14 @@ export class SyncEngine {
 					else await this.api.deleteAttachment(old.id);
 				} catch (err) {
 					if (isFatal(err)) throw err;
+					this.report.warnings.push(
+						`${e.path}: ${old.path} is no longer used by the note, but could not be deleted from BookStack (${(err as Error).message})`,
+					);
 				}
 			}
 			const all = [...kept.values(), ...previous.filter(isMarker)];
 			e.assets = all.length ? all : undefined;
+			for (const a of kept.values()) this.indexAsset(a);
 			this.state.dirty = true;
 		};
 		return { body: toRemoteMarkdown(body, replacements), commit, rollback };
@@ -1603,8 +1887,11 @@ export class SyncEngine {
 		existing: AssetRecord[] | undefined,
 	): Promise<AssetRecord[] | undefined> {
 		const limit = this.opts.maxDownloadBytes ?? 20 * 1024 * 1024;
-		const records = [...(existing ?? [])];
 		if (limit <= 0) return existing;
+		// a file not downloaded because of an error, or a limit raised since, is tried again
+		const retry = (a: AssetRecord) =>
+			isMarker(a) && (a.hash === "retry" || (a.hash.startsWith("too-large:") && Number(a.hash.slice(10)) <= limit));
+		const records = (existing ?? []).filter((a) => !retry(a));
 		const known = new Set(records.map((r) => r.url));
 		for (const ref of findRemoteAssetRefs(markdown)) {
 			if (known.has(ref.url)) continue;
@@ -1617,27 +1904,53 @@ export class SyncEngine {
 			try {
 				const rec = await this.download(pageId, notePath, ref, limit);
 				records.push(rec);
+				this.indexAsset(rec);
 				if (!isMarker(rec)) this.report.downloaded++;
 			} catch (err) {
 				if (isFatal(err)) throw err;
-				this.report.warnings.push(`${notePath}: could not download ${ref.url}: ${(err as Error).message}`);
-				records.push(this.marker(ref));
+				this.report.warnings.push(
+					`${notePath}: could not download ${ref.url}: ${(err as Error).message} (tried again when the page is next pulled)`,
+				);
+				records.push(this.marker(ref, "retry"));
 			}
 		}
 		return records.length ? records : undefined;
 	}
 
-	private marker(ref: RemoteAssetRef): AssetRecord {
-		return { path: "", kind: ref.kind, id: 0, url: ref.url, token: "", hash: "skipped" };
+	/**
+	 * A remote file that is not downloaded (stays a BookStack link). `why`: "skipped" = never ours
+	 * to fetch (not a gallery image, an external link…); "retry" = tried again at the next pull;
+	 * "too-large:<bytes>" = tried again once the download limit allows it.
+	 */
+	private marker(ref: RemoteAssetRef, why = "skipped"): AssetRecord {
+		return { path: "", kind: ref.kind, id: 0, url: ref.url, token: "", hash: why };
 	}
 
-	/** A file another synced page already has locally for the same BookStack URL. */
+	/**
+	 * A file a synced page already has locally for the same BookStack file: the same address, or
+	 * for an image the same original (BookStack's editor shows resized copies, "…/scaled-1680-/x.png").
+	 * Indexed once per run (scanning every page per address grew with pages²), kept up to date.
+	 */
 	private async sharedAsset(url: string): Promise<AssetRecord | undefined> {
-		for (const o of this.state.all()) {
-			const a = (o.assets ?? []).find((x) => x.url === url && !isMarker(x) && x.id !== 0);
+		if (!this.assetIndex) {
+			this.assetIndex = new Map();
+			for (const o of this.state.all()) for (const a of o.assets ?? []) this.indexAsset(a);
+		}
+		const img = imagePathOf(url);
+		for (const key of [url, ...(img ? [`img:${img}`] : [])]) {
+			const a = this.assetIndex.get(key);
 			if (a && (await this.vault.stat(a.path))?.kind === "file") return a;
 		}
 		return undefined;
+	}
+
+	private assetIndex: Map<string, AssetRecord> | null = null;
+
+	private indexAsset(a: AssetRecord): void {
+		if (!this.assetIndex || isMarker(a) || a.id === 0) return;
+		if (!this.assetIndex.has(a.url)) this.assetIndex.set(a.url, a);
+		const img = a.kind === "image" ? imagePathOf(a.url) : null;
+		if (img && !this.assetIndex.has(`img:${img}`)) this.assetIndex.set(`img:${img}`, a);
 	}
 
 	/**
@@ -1703,50 +2016,74 @@ export class SyncEngine {
 	 * stays unchanged for the sync.
 	 */
 	private async repairFileLinks(): Promise<void> {
-		for (const e of this.state.all()) {
-			if (e.type !== "page" || !e.assets?.length) continue;
-			const fixes = new Map<string, string>();
-			for (const a of e.assets) {
-				if (isMarker(a) || a.id === 0 || a.owned !== false || !a.link) continue;
-				if (a.link.includes("#") && (await this.vault.stat(a.path))?.kind === "file") {
+		const pages = this.state.all().filter((e) => e.type === "page" && e.assets?.length && this.inTargets(e.path) && !this.isBlocked(e.path));
+		const downloaded = (a: AssetRecord) => !isMarker(a) && a.id !== 0 && a.owned === false && !!a.link;
+		// every link text as the notes hold it now (a rename below changes records of several pages)
+		const before = new Map<AssetRecord, string>();
+		for (const e of pages) for (const a of e.assets!) if (downloaded(a)) before.set(a, a.token);
+
+		// 1. a downloaded file under a "#" path that Obsidian does not find by its name (another file
+		//    has it) gets a free name; every record of that file follows (relocateAssets)
+		for (const e of pages) {
+			await this.guarded(e.path, async () => {
+				for (const a of e.assets!) {
+					if (!downloaded(a) || !a.link!.includes("#") || (await this.vault.stat(a.path))?.kind !== "file") continue;
 					const name = a.path.slice(a.path.lastIndexOf("/") + 1);
-					if ((await this.vault.resolveLink(name, e.path)) !== a.path) {
-						const free = await this.nameObsidianFinds(a.path, e.path);
-						if (free !== a.path) {
-							await this.vault.rename(a.path, free);
-							this.log.info(`renamed ${a.path} to ${free}: Obsidian found another file of that name`);
-							a.path = free;
-							a.link = await this.vault.fullLinkPath(free);
-							this.state.dirty = true;
-						}
-					}
+					if ((await this.vault.resolveLink(name, e.path)) === a.path) continue;
+					const free = await this.nameObsidianFinds(a.path, e.path);
+					if (free === a.path) continue;
+					const old = a.path;
+					await this.vault.rename(old, free);
+					this.state.relocateAssets(old, free);
+					this.log.info(`renamed ${old} to ${free}: Obsidian found another file of that name`);
 				}
-				const good = fileToken(a.kind, a.link, isMarkdownToken(a.token));
-				if (a.token === good) continue;
-				fixes.set(a.token, good);
-				a.token = good;
-				this.state.dirty = true;
-			}
-			if (fixes.size === 0 || (await this.vault.stat(e.path))?.kind !== "file") continue;
-			const text = await this.vault.read(e.path);
-			let fixed = text;
-			let count = 0;
-			for (const [bad, good] of fixes) {
-				const parts = fixed.split(bad);
-				count += parts.length - 1;
-				fixed = parts.join(good);
-			}
-			if (count === 0) continue;
-			const wasSynced = e.hash === hashText(text);
-			await this.vault.write(e.path, fixed);
-			if (wasSynced) {
-				e.hash = hashText(fixed);
-				e.mtime = (await this.vault.stat(e.path))?.mtime;
-				e.vhash = visibleHash(fixed);
-			}
-			this.report.repairedLinks += count;
-			this.log.info(`repaired ${count} file link(s) in ${e.path}`);
+			});
 		}
+
+		// 2. each note: its links rewritten in the form Obsidian follows (only the exact text the
+		//    plugin wrote; atomically, so an edit saved meanwhile is never replaced)
+		for (const e of pages) {
+			await this.guarded(e.path, async () => {
+				const fixes = new Map<string, string>();
+				for (const a of e.assets!) {
+					if (!downloaded(a)) continue;
+					const was = before.get(a) ?? a.token;
+					const good = fileToken(a.kind, a.link!, isMarkdownToken(was));
+					if (good !== a.token) {
+						a.token = good;
+						this.state.dirty = true;
+					}
+					if (was !== good) fixes.set(was, good);
+				}
+				if (fixes.size === 0 || (await this.vault.stat(e.path))?.kind !== "file") return;
+				const text = await this.vault.read(e.path);
+				let fixed = text;
+				let count = 0;
+				for (const [bad, good] of fixes) {
+					const parts = fixed.split(bad);
+					count += parts.length - 1;
+					fixed = parts.join(good);
+				}
+				if (count === 0 || !(await this.vault.replace(e.path, text, fixed))) return;
+				if (e.hash === hashText(text)) {
+					const hash = hashText(fixed);
+					e.hash = hash;
+					e.mtime = await this.verifiedMtime(e.path, hash);
+					e.vhash = visibleHash(fixed);
+				}
+				this.textCache.delete(e.path);
+				this.report.repairedLinks += count;
+				this.state.dirty = true;
+				this.log.info(`repaired ${count} file link(s) in ${e.path}`);
+			});
+		}
+	}
+
+	private tooLarge(ref: RemoteAssetRef, notePath: string, name: string, bytes: number): AssetRecord {
+		this.report.warnings.push(
+			`${notePath}: ${name} not downloaded (${Math.ceil(bytes / 1048576)} MB > download limit); it stays a BookStack link`,
+		);
+		return this.marker(ref, `too-large:${bytes}`);
 	}
 
 	private async download(pageId: number, notePath: string, ref: RemoteAssetRef, limit: number): Promise<AssetRecord> {
@@ -1757,24 +2094,30 @@ export class SyncEngine {
 			const img = await this.api.findImageByPath(ref.imagePath!);
 			if (!img || img.type !== "gallery") return this.marker(ref); // not ours to fetch (drawio, other site, no access)
 			id = img.id;
-			data = await this.api.downloadImage(img.id);
 			const fromUrl = decodeURIComponent(ref.imagePath!.split("/").pop() ?? "image");
 			const ext = fromUrl.includes(".") ? fromUrl.slice(fromUrl.lastIndexOf(".")) : "";
 			name = img.name && ext && !img.name.toLowerCase().endsWith(ext.toLowerCase()) ? img.name + ext : img.name || fromUrl;
+			// its size first: an image over the limit is never loaded into memory (phones)
+			let size: number | null = null;
+			try {
+				size = await this.api.imageSize(img.id);
+			} catch (err) {
+				if (isFatal(err)) throw err; // not told: checked once downloaded
+			}
+			if (size !== null && size > limit) return this.tooLarge(ref, notePath, name, size);
+			data = await this.api.downloadImage(img.id);
 		} else {
+			// (BookStack's API gives an attachment's content with it, and no size before: checked after)
 			const att = await this.api.getAttachment(ref.attachmentId!);
-			if (att.external || !att.content || att.uploaded_to !== pageId) return this.marker(ref);
+			if (att.external || !att.content) return this.marker(ref);
+			// attached to another page: shared once that page has it locally (sharedAsset), so asked again
+			if (att.uploaded_to !== pageId) return this.marker(ref, "retry");
 			id = att.id;
 			data = base64ToBytes(att.content);
 			const ext = att.extension ? `.${att.extension}` : "";
 			name = ext && !att.name.toLowerCase().endsWith(ext.toLowerCase()) ? att.name + ext : att.name;
 		}
-		if (data.length > limit) {
-			this.report.warnings.push(
-				`${notePath}: ${name} not downloaded (${Math.ceil(data.length / 1048576)} MB > download limit); it stays a BookStack link`,
-			);
-			return this.marker(ref);
-		}
+		if (data.length > limit) return this.tooLarge(ref, notePath, name, data.length);
 		const safe = wikilinkSafeFileName(name);
 		const hash = hashBytes(data);
 		let path = await this.vault.attachmentPath(safe, notePath);
@@ -1856,7 +2199,8 @@ export class SyncEngine {
 			link: rec?.link ?? link,
 			mtime: st?.mtime,
 			hash,
-			owned: rec ? rec.owned : true,
+			// a record that was never uploaded (a failed upload, id 0) is ours once uploaded now
+			owned: rec && rec.id !== 0 ? rec.owned : true,
 		};
 	}
 
@@ -1867,28 +2211,48 @@ export class SyncEngine {
 	 */
 	private async applyChoice(e: Entry, choice: Resolution, rc: PageContent, localHash: string, mtime: number): Promise<void> {
 		if (choice === "local" && this.canPush) {
+			// an answer applies only to what was shown: changed in BookStack while the dialog was open → asked again
+			if (pageRev(await this.api.getPage(e.id)) !== rc.rev) {
+				this.report.conflicts++;
+				this.blocked.add(e.path);
+				this.report.warnings.push(`${e.path}: changed in BookStack while you were choosing — nothing applied, asked again`);
+				return;
+			}
 			if (!(await this.pushContent(e))) {
 				// BookStack refused the local version: keep it locally (still pending, retried on
 				// "Sync now"), but acknowledge the remote change so the conflict is not asked again
 				e.rev = rc.rev;
-				e.rhash = remoteContentHash(rc.markdown, rc.tags);
+				this.rememberRemote(e, rc.markdown, rc.tags);
 				this.state.dirty = true;
 			}
 		} else if (choice === "remote" && this.canPull) await this.pullContent(e, rc, localHash);
 		else if (choice === "skip") {
 			this.report.conflicts++;
+			this.blocked.add(e.path); // nothing else may touch it in this run (relink would push over the BookStack edit)
 		} else {
-			this.setBaseline(e, localHash, mtime, rc.rev, remoteContentHash(rc.markdown, rc.tags));
+			this.setBaseline(e, localHash, mtime, rc.rev, rc);
 			this.report.warnings.push(`${e.path}: kept both versions as they are (${this.opts.direction} only)`);
 		}
 	}
 
 	/** `text`: the local note as now synced (records what it shows BookStack). */
-	private setBaseline(e: Entry, hash: string, mtime: number | undefined, rev: string, rhash?: string, text?: string): void {
+	private setBaseline(
+		e: Entry,
+		hash: string,
+		mtime: number | undefined,
+		rev: string,
+		remote?: { markdown: string; tags: ApiTag[] },
+		text?: string,
+	): void {
 		e.hash = hash;
 		e.mtime = mtime;
 		e.rev = rev;
-		e.rhash = rhash;
+		// the snapshot of BookStack follows our own changes: a later pass must not take them for a remote edit
+		const r = this.remote.get(keyOf("page", e.id));
+		if (r) r.rev = rev;
+		if (remote) this.rememberRemote(e, remote.markdown, remote.tags);
+		else e.rhash = e.lhash = undefined;
+		delete e.seenRev;
 		if (text !== undefined) e.vhash = visibleHash(text);
 		this.state.dirty = true;
 	}
@@ -1955,6 +2319,7 @@ export class SyncEngine {
 			headings: (id) => this.headingsOf(id),
 			ownHeadings: async () => (this.remoteAll.has(keyOf("page", e.id)) || this.headingsCache.has(e.id) ? this.headingsOf(e.id) : null),
 			records: e.links,
+			idOfSlug: (book, page) => this.pageSlugs.get(`${book}/${page}`) ?? null,
 		});
 	}
 
@@ -1984,23 +2349,32 @@ export class SyncEngine {
 		if (this.appUrl === undefined && /\]\(\s*<?https?:\/\/[^)\s>]+\/(?:link\/\d|books\/)/.test(rc.markdown)) {
 			this.appUrl = (await this.api.systemBaseUrl()) ?? "";
 		}
-		const r = await linksToLocal(toLocalMarkdown(rc.markdown, assets), {
+		// links first, on BookStack's text as it is: a link sent with an image as its text was recorded
+		// with the image's BookStack address (files are converted after, in what is left)
+		const r = await linksToLocal(rc.markdown, {
 			bases: this.linkBases(),
 			selfId: e.id,
 			records: e.links,
-			pathOf: (id) => {
-				// only a note that is there: never a note that would have to be created for it
-				const t = this.state.get(keyOf("page", id));
-				if (!t || (this.inTargets(t.path) && !this.localFor(t))) return null;
-				return t.path;
-			},
+			pathOf: (id) => this.linkableNote(id),
 			idOfSlug: (book, page) => this.pageSlugs.get(`${book}/${page}`) ?? null,
 			headings: (id) => this.headingsOf(id),
 			link: (p, subpath, alias) => this.vault.noteLink(p, e.path, subpath, alias),
+			targetOf: async (lp) => (await this.resolveNote(lp, e.path))?.path ?? null,
 			selfPath: e.path,
 		});
 		// every link of the page, in order: what we sent (restored) and what BookStack added
-		return { body: r.markdown, links: r.records.length ? r.records : undefined, unresolved: r.unresolved };
+		return { body: toLocalMarkdown(r.markdown, assets), links: r.records.length ? r.records : undefined, unresolved: r.unresolved };
+	}
+
+	/**
+	 * The note a BookStack link to page `id` becomes a [[link]] to: only a note that is there,
+	 * never one that would have to be created for it. The one rule for converting links and for
+	 * deciding that a page linking to it must be pulled again (relink).
+	 */
+	private linkableNote(id: number): string | null {
+		const t = this.state.get(keyOf("page", id));
+		if (!t || (this.inTargets(t.path) && !this.localFor(t))) return null;
+		return t.path;
 	}
 
 	/** After a pull: what the note now links to, in both directions. */
@@ -2074,7 +2448,7 @@ export class SyncEngine {
 		e.links = linked.records.length ? linked.records : undefined;
 		e.linkDeps = linked.deps.length ? linked.deps : undefined;
 		e.remoteUnresolved = undefined;
-		this.setBaseline(e, sig, st?.mtime, pageRev(res), remoteContentHash(linked.markdown, tags), text);
+		this.setBaseline(e, sig, st?.mtime, pageRev(res), { markdown: linked.markdown, tags }, text);
 		this.report.pushed++;
 		this.log.info(`pushed ${e.path}`);
 		return true;
@@ -2091,11 +2465,16 @@ export class SyncEngine {
 		const pulled = await this.localBody(e, rc, e.assets);
 		// the note's own properties (other than tags) are kept as they are
 		const text = this.inLocalFormat(pulled.body, rc.tags, current);
-		await this.vault.write(e.path, text);
+		// written only if the note is still what was read: downloads take time, and an edit saved
+		// meanwhile must never be replaced
+		if (!(await this.vault.replace(e.path, current, text))) {
+			this.report.warnings.push(`${e.path}: changed while syncing, will retry next run`);
+			return false;
+		}
 		this.textCache.set(e.path, text);
 		const hash = hashText(text);
 		e.tagNames = rememberTags(rc.tags);
-		this.setBaseline(e, hash, await this.verifiedMtime(e.path, hash), rc.rev, remoteContentHash(rc.markdown, rc.tags), text);
+		this.setBaseline(e, hash, await this.verifiedMtime(e.path, hash), rc.rev, rc, text);
 		await this.recordPulledLinks(e, pulled);
 		this.report.pulled++;
 		this.log.info(`pulled ${e.path}`);
@@ -2110,12 +2489,18 @@ export class SyncEngine {
 			side: d.side,
 			type: d.entry.type,
 			path: d.entry.path,
-			count: 1 + this.state.descendants(d.entry.path).length + d.extraRemote.length,
+			// a shelf's books are among its descendants when their folders are in it: counted once
+			count: 1 + this.state.descendants(d.entry.path).length + d.extraRemote.filter((b) => !isSameOrUnder(b.path, d.entry.path)).length,
 		}));
 		const total = plan.reduce((s, p) => s + p.count, 0);
-		// A whole shelf going away (e.g. a synced folder missing or renamed while Obsidian
-		// was closed) always needs confirmation, whatever the threshold.
-		if (this.opts.confirmAllDeletions || total > this.opts.deletionGuard || plan.some((p) => p.type === "bookshelf")) {
+		// The threshold is per sync, not per list: folders emptied during the run are deleted in a
+		// second list, and both together must not slip under it. A whole shelf going away (e.g. a
+		// synced folder missing or renamed while Obsidian was closed) always needs confirmation.
+		if (
+			this.opts.confirmAllDeletions ||
+			this.deletedThisRun + total > this.opts.deletionGuard ||
+			plan.some((p) => p.type === "bookshelf")
+		) {
 			const ok = await this.opts.confirmDeletions(plan, total);
 			if (!ok) {
 				this.report.skippedDeletions += total;
@@ -2123,6 +2508,7 @@ export class SyncEngine {
 				return;
 			}
 		}
+		this.deletedThisRun += total;
 		for (const d of this.deletions) {
 			const e = d.entry;
 			const allExtras = d.extraRemote;
@@ -2156,7 +2542,9 @@ export class SyncEngine {
 							path: e.path,
 							op: "delete",
 							message: this.canPull
-								? "BookStack refused to delete it (no delete permission): it was restored from BookStack"
+								? this.retryingPostponed
+									? "BookStack refused to delete it (no delete permission): it is restored from BookStack at the next sync"
+									: "BookStack refused to delete it (no delete permission): it was restored from BookStack"
 								: "BookStack refused to delete it (no delete permission): it is still in BookStack, and no longer synced with this vault",
 						});
 						return;
@@ -2229,6 +2617,58 @@ export class SyncEngine {
 			const projected = joinPath(parentPath, name + extOf(r.type));
 			await this.guarded(projected, () => this.pairOrPull(r, parentPath, name, projected));
 		}
+		// pages that differed: compared again now that every page is paired (their links to
+		// pages paired after them read the same on both sides now)
+		this.pairsDone = true;
+		for (const { r, l } of this.pendingPairs.splice(0)) await this.guarded(l.path, () => this.pair(r, l));
+	}
+
+	/** Pairs whose content differed while other pages were still being paired (see createFromRemote). */
+	private pendingPairs: { r: RemoteNode; l: LocalNode }[] = [];
+	private pairsDone = false;
+
+	/**
+	 * The files of a BookStack page that the note being paired already has (same bytes): recorded
+	 * as that file, so they are neither downloaded again ("photo 1.png") nor uploaded again, and
+	 * the two versions compare as equal. Never ours to delete in BookStack (owned: false).
+	 */
+	private async matchFiles(notePath: string, text: string, markdown: string): Promise<AssetRecord[] | undefined> {
+		const refs = findRemoteAssetRefs(markdown);
+		if (refs.length === 0) return undefined;
+		const local = new Map<string, { path: string; token: string; link: string }>();
+		for (const ref of findAssetRefs(parseNote(text).body)) {
+			const p = await this.vault.resolveLink(ref.linkpath, notePath);
+			if (!p || /\.md$/i.test(p) || (await this.vault.stat(p))?.kind !== "file") continue;
+			const h = hashBytes(await this.vault.readBinary(p));
+			if (!local.has(h)) local.set(h, { path: p, token: ref.token, link: ref.linkpath });
+		}
+		if (local.size === 0) return undefined;
+		const out: AssetRecord[] = [];
+		for (const ref of refs) {
+			try {
+				let id: number;
+				let data: Uint8Array;
+				if (ref.kind === "image") {
+					const img = await this.api.findImageByPath(ref.imagePath!);
+					if (!img) continue;
+					id = img.id;
+					data = await this.api.downloadImage(img.id);
+				} else {
+					const att = await this.api.getAttachment(ref.attachmentId!);
+					if (att.external || !att.content) continue;
+					id = att.id;
+					data = base64ToBytes(att.content);
+				}
+				const hash = hashBytes(data);
+				const f = local.get(hash);
+				if (!f) continue;
+				const st = await this.vault.stat(f.path);
+				out.push({ path: f.path, kind: ref.kind, id, url: ref.url, token: f.token, link: f.link, mtime: st?.mtime, hash, owned: false });
+			} catch (err) {
+				if (isFatal(err)) throw err; // not visible, gone…: compared as it is
+			}
+		}
+		return out.length ? out : undefined;
 	}
 
 	/** Unlinked notes by the page ID their `bookstack` property names (setting on), built once per run. */
@@ -2239,7 +2679,8 @@ export class SyncEngine {
 			this.unlinkedById = new Map();
 			for (const n of this.local.values()) {
 				if (n.role !== "page" || this.state.getByPath(n.path)) continue;
-				const nid = noteIdOf(await this.readText(n.path));
+				const t = await this.readIfThere(n.path);
+				const nid = t === null ? null : noteIdOf(t);
 				if (nid !== null) this.unlinkedById.set(nid, [...(this.unlinkedById.get(nid) ?? []), n.path]);
 			}
 		}
@@ -2292,7 +2733,7 @@ export class SyncEngine {
 			const mtime = await this.verifiedMtime(target, hash);
 			this.trackLocal(target, "file", mtime ?? 0);
 			this.textCache.set(target, text);
-			const e = this.link(r, target, { rev: rc.rev, hash, mtime, name: rc.name, rhash: remoteContentHash(rc.markdown, rc.tags) });
+			const e = this.link(r, target, { rev: rc.rev, hash, mtime, name: rc.name, remote: rc });
 			e.assets = assets;
 			e.tagNames = rememberTags(rc.tags);
 			e.vhash = visibleHash(text);
@@ -2317,22 +2758,36 @@ export class SyncEngine {
 		}
 		const text = await this.readText(l.path);
 		const rc = await this.api.getPageContent(r.id);
-		const pulled = await this.localBody({ id: r.id, path: l.path }, rc, undefined);
+		const assets = await this.matchFiles(l.path, text, rc.markdown);
+		const pulled = await this.localBody({ id: r.id, path: l.path }, rc, assets);
 		if (sameContent(text, pulled.body, rc.tags)) {
 			const linked = this.link(r, l.path, {
 				rev: rc.rev,
 				hash: hashText(text),
 				mtime: l.mtime,
 				name: rc.name,
-				rhash: remoteContentHash(rc.markdown, rc.tags),
+				remote: rc,
 			});
 			linked.tagNames = rememberTags(rc.tags);
 			linked.vhash = visibleHash(text);
+			linked.assets = assets;
 			await this.recordPulledLinks(linked, pulled);
 			this.blocked.delete(l.path);
 			this.report.linked++;
 			const e = this.state.get(r.key)!;
 			if (this.canPush && (await this.assetsDirty(e, text))) await this.pushContent(e);
+			return;
+		}
+		if (!this.pairsDone) {
+			this.pendingPairs.push({ r, l }); // stays blocked: never created in BookStack meanwhile
+			return;
+		}
+		if (this.opts.direction !== "both") {
+			// one-way: the side mirrored wins, nothing to choose
+			const e = this.link(r, l.path, { rev: "first-sync", hash: "first-sync", mtime: undefined, name: rc.name });
+			e.assets = assets;
+			this.blocked.delete(l.path);
+			await this.mirrorOneWay(e, rc, hashText(text), l.mtime);
 			return;
 		}
 		const choice = await this.opts.resolveConflict({
@@ -2349,6 +2804,7 @@ export class SyncEngine {
 		// Baseline that makes both sides look changed: if applying the choice is interrupted,
 		// the next run asks again instead of silently picking a side.
 		const e = this.link(r, l.path, { rev: "first-sync", hash: "first-sync", mtime: undefined, name: rc.name });
+		e.assets = assets; // the files both sides already have: neither uploaded nor downloaded again
 		this.blocked.delete(l.path);
 		await this.applyChoice(e, choice, rc, hashText(text), l.mtime);
 	}
@@ -2356,9 +2812,9 @@ export class SyncEngine {
 	private link(
 		r: RemoteNode,
 		path: string,
-		page?: { rev: string; hash: string; mtime: number | undefined; name: string; rhash?: string },
+		page?: { rev: string; hash: string; mtime: number | undefined; name: string; remote?: { markdown: string; tags: ApiTag[] } },
 	): Entry {
-		return this.state.add({
+		const e = this.state.add({
 			type: r.type,
 			id: r.id,
 			path,
@@ -2368,8 +2824,9 @@ export class SyncEngine {
 			rev: page?.rev,
 			hash: page?.hash,
 			mtime: page?.mtime,
-			rhash: page?.rhash,
 		});
+		if (page?.remote) this.rememberRemote(e, page.remote.markdown, page.remote.tags);
+		return e;
 	}
 
 	// ====================================================== local → remote
@@ -2465,14 +2922,22 @@ export class SyncEngine {
 			e.rev = pageRev(p);
 			e.hash = hashText(text);
 			e.mtime = n.mtime;
-			e.rhash = remoteContentHash(note.body, note.tags);
+			this.rememberRemote(e, note.body, note.tags);
 			e.tagNames = rememberTags(note.tags);
 			e.vhash = visibleHash(text);
 			this.cacheHeadings(p.id, p);
 			if (findAssetRefs(note.body).length > 0 || findNoteLinks(note.body).length > 0) {
-				// the page must exist before files can be attached to it, or links point to its headings
+				// the page must exist before files can be attached to it, or links point to its headings.
+				// Until they are in, the page is NOT in sync: saved as pending, so an interruption or an
+				// error here leads to a full push next time (never raw ![[…]] / [[…]] left in BookStack)
+				const synced = e.hash;
+				const syncedMtime = e.mtime;
+				const syncedVhash = e.vhash;
+				e.hash = "unsynced";
+				e.mtime = undefined;
+				e.vhash = undefined; // or "only properties changed" would take it for sent
 				await this.checkpoint(true);
-				const upd = await this.attempt("update", n.path, e.hash, async () => {
+				const upd = await this.attempt("update", n.path, synced, async () => {
 					const assets = await this.syncAssets(e, note.body);
 					const linked = await this.linkRemote(e, assets.body);
 					if (linked.markdown === note.body) return { assets, linked, page: undefined };
@@ -2488,18 +2953,17 @@ export class SyncEngine {
 				if (upd.ok) {
 					const { assets, linked, page } = upd.value;
 					await assets.commit();
+					e.hash = synced;
+					e.mtime = syncedMtime;
+					e.vhash = syncedVhash;
 					e.links = linked.records.length ? linked.records : undefined;
 					e.linkDeps = linked.deps.length ? linked.deps : undefined;
 					if (page) {
 						e.rev = pageRev(page);
-						e.rhash = remoteContentHash(linked.markdown, note.tags);
+						this.rememberRemote(e, linked.markdown, note.tags);
 					}
-				} else {
-					// the page exists but its files and links could not be added: keep it pending
-					// (no mtime either, or the unchanged file would look in sync)
-					e.hash = "unsynced";
-					e.mtime = undefined;
 				}
+				// else: BookStack refused adding the files and links — it stays pending (see above)
 			}
 		}
 		this.report.createdRemote++;

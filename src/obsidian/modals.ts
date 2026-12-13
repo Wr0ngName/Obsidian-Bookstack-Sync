@@ -3,6 +3,20 @@ import { changedLines, diffLines } from "../core/diff";
 import type { Conflict, PlannedDeletion, Resolution } from "../core/engine";
 import type { SyncDirection } from "../settings";
 
+/** This plugin's dialogs that are open: all closed when the plugin unloads (see closeAllDialogs). */
+const openDialogs = new Set<Modal>();
+
+/** Called by every dialog of the plugin when it opens / closes. */
+export function trackDialog(m: Modal, open: boolean): void {
+	if (open) openDialogs.add(m);
+	else openDialogs.delete(m);
+}
+
+/** Close every open dialog (plugin unloading): a question left open would act on a stopped plugin. */
+export function closeAllDialogs(): void {
+	for (const m of Array.from(openDialogs)) m.close();
+}
+
 /**
  * Base for modals that resolve a promise. Closing the modal any way (Esc, click
  * outside, X) resolves with the fallback — v1 modals could hang forever.
@@ -28,6 +42,7 @@ abstract class PromiseModal<T> extends Modal {
 	}
 
 	override onClose(): void {
+		trackDialog(this, false);
 		this.contentEl.empty();
 		if (!this.settled) {
 			this.settled = true;
@@ -36,6 +51,7 @@ abstract class PromiseModal<T> extends Modal {
 	}
 
 	openAndWait(): Promise<T> {
+		trackDialog(this, true);
 		this.open();
 		return this.result;
 	}
@@ -127,9 +143,14 @@ export class ConflictModal extends PromiseModal<ConflictAnswer> {
 					: `"${c.path}" was modified both in Obsidian and in BookStack since the last sync. Which version should be kept?`,
 		});
 		renderDiff(contentEl, c.localText, c.remoteText);
-		if (this.remaining > 0) {
+		// remaining: how many more conflicts follow (-1: unknown — "Sync now" finds them one by one)
+		if (this.remaining !== 0) {
 			new Setting(contentEl)
-				.setName("Apply to all remaining conflicts of this sync")
+				.setName(
+					this.remaining > 0
+						? `Apply to the ${this.remaining} other conflict(s) of this sync`
+						: "Apply to any other conflict this sync finds",
+				)
 				.addToggle((t) => t.setValue(false).onChange((v) => (this.applyToAll = v)));
 		}
 		new Setting(contentEl)
@@ -194,6 +215,7 @@ export class ReportModal extends Modal {
 		super(app);
 	}
 	override onOpen(): void {
+		trackDialog(this, true);
 		this.contentEl.createEl("h3", { text: this.title });
 		for (const section of this.lines) {
 			if (section.items.length === 0) continue;
@@ -204,6 +226,7 @@ export class ReportModal extends Modal {
 		}
 	}
 	override onClose(): void {
+		trackDialog(this, false);
 		this.contentEl.empty();
 	}
 }

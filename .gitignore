@@ -8,3 +8,6 @@ bookstack-sync.json
 *.log
 .DS_Store
 .smoke/
+.upgrade/
+.matrix*.log
+coverage/

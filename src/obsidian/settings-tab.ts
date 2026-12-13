@@ -88,7 +88,7 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 							setting.addComponent((el) =>
 								new SecretComponent(this.app, el).setValue(this.plugin.settings.apiTokenSecretName).onChange((name) => {
 									this.plugin.settings.apiTokenSecretName = name ?? "";
-									void this.plugin.saveSettings();
+									this.plugin.background(this.plugin.saveSettings(), "could not save the settings");
 								}),
 							);
 						},
@@ -183,14 +183,17 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 								t.setPlaceholder("(vault root)").setValue(this.plugin.settings.syncRoot);
 								// apply on Enter / leaving the field, never on each keystroke
 								t.inputEl.addEventListener("change", () => {
-									void this.plugin.setSyncRoot(t.inputEl.value).then((err) => {
-										if (err) {
-											new Notice(`BookStack Sync: ${err}`, 8000);
-											t.setValue(this.plugin.settings.syncRoot);
-										} else {
-											this.update(); // the shelf list below depends on it
-										}
-									});
+									this.plugin.background(
+										this.plugin.setSyncRoot(t.inputEl.value).then((err) => {
+											if (err) {
+												new Notice(`BookStack Sync: ${err}`, 8000);
+												t.setValue(this.plugin.settings.syncRoot);
+											} else {
+												this.update(); // the shelf list below depends on it
+											}
+										}),
+										"could not change the sync folder",
+									);
 								});
 							});
 						},
@@ -224,7 +227,7 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 						desc: 'Notes synced by earlier versions may end with a "Tags: #…" line. They keep working as they are; this moves those tags into the tags property, after showing how many notes it concerns and asking. Nothing else in the notes changes; BookStack is not modified.',
 						aliases: ["tags", "properties", "frontmatter", "migrate"],
 						render: (setting) => {
-							setting.addButton((b) => b.setButtonText("Check and convert…").onClick(() => void this.plugin.convertTagLines()));
+							setting.addButton((b) => b.setButtonText("Check and convert…").onClick(() => this.plugin.background(this.plugin.convertTagLines(), "could not move the tags")));
 						},
 					},
 					{
@@ -241,14 +244,17 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 									.setButtonText("Reset")
 									.setDestructive()
 									.onClick(() => {
-										void new ConfirmModal(
-											this.app,
-											"Reset sync state?",
-											"Links will be rebuilt on the next sync by matching paths. Items that cannot be matched are created on the other side.",
-											"Reset",
-										)
-											.openAndWait()
-											.then((ok) => (ok ? this.plugin.resetState() : undefined));
+										this.plugin.background(
+											new ConfirmModal(
+												this.app,
+												"Reset sync state?",
+												"Links will be rebuilt on the next sync by matching paths. Items that cannot be matched are created on the other side.",
+												"Reset",
+											)
+												.openAndWait()
+												.then((ok) => (ok ? this.plugin.resetState() : undefined)),
+											"could not reset the sync state",
+										);
 									}),
 							);
 						},

@@ -6,7 +6,7 @@
  * Contract: a transport resolves with the response for ANY HTTP status and
  * only rejects on network-level failures (DNS, refused connection, timeout).
  */
-export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
+export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "DELETE";
 
 export interface HttpRequest {
 	method: HttpMethod;
@@ -14,6 +14,8 @@ export interface HttpRequest {
 	headers: Record<string, string>;
 	/** JSON text, or raw bytes for multipart uploads. */
 	body?: string | Uint8Array;
+	/** Give up (reject, as a network failure) after this long without an answer. */
+	timeoutMs?: number;
 }
 
 export interface HttpResponse {

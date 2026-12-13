@@ -9,6 +9,13 @@ export default defineConfig({
 	test: {
 		// the integration suite shares one BookStack instance: never run files in parallel
 		fileParallelism: false,
+		// with --coverage (npm run coverage:*): what src/ code the tests ran, as istanbul JSON for
+		// scripts/coverage-report.mjs (merged with the e2e run's) and a summary
+		coverage: {
+			provider: "v8",
+			include: ["src/**/*.ts"],
+			reporter: ["json", "text-summary"],
+		},
 		projects: [
 			{
 				resolve: { alias: { obsidian: obsidianMock } },

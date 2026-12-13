@@ -1,4 +1,5 @@
 import { App, Modal, Notice, Setting } from "obsidian";
+import { trackDialog } from "./modals";
 import { Action, actionsFor, PermissionsForm } from "../core/permissions";
 
 const LABEL: Record<Action, string> = { view: "View", create: "Create", update: "Edit", delete: "Delete" };
@@ -21,10 +22,12 @@ export class PermissionsModal extends Modal {
 	}
 
 	override onOpen(): void {
+		trackDialog(this, true);
 		this.render();
 	}
 
 	override onClose(): void {
+		trackDialog(this, false);
 		this.contentEl.empty();
 	}
 
