@@ -15,6 +15,7 @@ export default defineConfig([
 		"scripts",
 		"test",
 		"docker",
+		"coverage",
 	]),
 	...obsidianmd.configs.recommended,
 	{

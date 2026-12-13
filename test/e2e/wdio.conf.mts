@@ -1,4 +1,6 @@
+import * as fs from "fs";
 import * as path from "path";
+import { browser } from "@wdio/globals";
 
 const root = path.resolve(import.meta.dirname, "../..");
 
@@ -35,4 +37,13 @@ export const config: WebdriverIO.Config = {
 	cacheDir: process.env.OBSIDIAN_CACHE ?? path.resolve(import.meta.dirname, ".obsidian-cache"),
 	mochaOpts: { ui: "bdd", timeout: 120000 },
 	logLevel: "warn",
+	// COVERAGE_DIR set (with an instrumented main.js, scripts/instrument-coverage.mjs): what the
+	// plugin ran inside this Obsidian is saved after each spec file, for scripts/coverage-report.mjs
+	after: async () => {
+		const dir = process.env.COVERAGE_DIR;
+		if (!dir) return;
+		const json = await browser.executeObsidian(() => JSON.stringify((globalThis as { __coverage__?: unknown }).__coverage__ ?? {}));
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, `e2e-${process.pid}-${Date.now()}.json`), json);
+	},
 };

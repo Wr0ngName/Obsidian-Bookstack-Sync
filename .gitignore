@@ -10,3 +10,4 @@ bookstack-sync.json
 .smoke/
 .upgrade/
 .matrix*.log
+coverage/

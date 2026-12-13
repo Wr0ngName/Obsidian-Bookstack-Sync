@@ -33,7 +33,8 @@ const context = await esbuild.context({
 	format: "cjs",
 	target: "es2020",
 	logLevel: "info",
-	sourcemap: prod ? false : "inline",
+	// COVERAGE=1: a source map even in production, so instrumented code maps back to src/
+	sourcemap: prod && !process.env.COVERAGE ? false : "inline",
 	treeShaking: true,
 	minify: false,
 	outfile: "main.js",
