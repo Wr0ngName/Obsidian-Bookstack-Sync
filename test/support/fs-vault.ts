@@ -70,12 +70,19 @@ export class FsVault implements VaultAdapter {
 		const stem = (p: string) => (p.split("/").pop() ?? p).replace(/\.md$/i, "");
 		const [oldName, newName] = [stem(from), stem(to)];
 		if (oldName === newName) return;
-		const esc = oldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		const re = new RegExp(`\\[\\[${esc}(?=[\\]|#])`, "g");
+		const escRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const wiki = new RegExp(`\\[\\[${escRe(oldName)}(?=[\\]|#])`, "g");
+		// markdown links: ](<Old.md…>) and ](Old%20name.md…)
+		const angle = new RegExp(`\\]\\(<${escRe(oldName)}\\.md`, "g");
+		const enc = (x: string) => encodeURI(x).replace(/\(/g, "%28").replace(/\)/g, "%29");
+		const plain = new RegExp(`\\]\\(${escRe(enc(oldName))}\\.md`, "g");
 		for (const f of await this.tree()) {
 			if (!f.endsWith(".md")) continue;
 			const text = await this.read(f);
-			const next = text.replace(re, `[[${newName}`);
+			const next = text
+				.replace(wiki, `[[${newName}`)
+				.replace(angle, `](<${newName}.md`)
+				.replace(plain, `](${enc(newName)}.md`);
 			if (next !== text) await this.write(f, next);
 		}
 	}

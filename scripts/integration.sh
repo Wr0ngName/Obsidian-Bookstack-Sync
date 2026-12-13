@@ -99,3 +99,22 @@ docker run --rm --network "$NET" \
 	-v "$PWD:/app" -w /app \
 	"$NODE_IMAGE" \
 	sh -c "npm ci --no-audit --no-fund && npx vitest run --project integration --reporter=default --reporter=junit --outputFile.junit=junit-integration.xml"
+
+# Upgrade check: the previous release (its own engine) syncs a realistic vault, then this version
+# syncs it with that sync data and must change nothing (test/integration/upgrade.test.ts).
+PREV=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD 2>/dev/null || true)
+if [ -n "$PREV" ]; then
+	echo "Upgrade check from $PREV"
+	rm -rf .upgrade && mkdir -p .upgrade/prev
+	git archive "$PREV" | tar -x -C .upgrade/prev
+	cp test/upgrade/make-fixture.test.ts .upgrade/prev/test/integration/
+	docker run --rm --network "$NET" \
+		-u "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
+		-e BOOKSTACK_URL=http://bookstack -e UPGRADE_FIXTURE=/app/.upgrade/fixture \
+		-v "$PWD:/app" -w /app \
+		"$NODE_IMAGE" \
+		sh -c "cd .upgrade/prev && npm ci --no-audit --no-fund >/dev/null && npx vitest run --project integration test/integration/make-fixture.test.ts && cd /app && npx vitest run --project integration test/integration/upgrade.test.ts"
+	rm -rf .upgrade
+else
+	echo "Upgrade check skipped: no earlier release tag"
+fi

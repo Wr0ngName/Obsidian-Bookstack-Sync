@@ -68,10 +68,12 @@ integration:
   resource_group: bookstack-integration
   variables:
     GIT_CLEAN_FLAGS: none
+    GIT_DEPTH: "0" # the upgrade check needs the previous release tag
   before_script:
     # files created inside containers may belong to another uid on reused checkouts
     - docker run --rm -v "$CI_PROJECT_DIR:/app" alpine chown -R "$(id -u):$(id -g)" /app || true
     - git clean -ffdx -e .npm/ || true
+    - git fetch --tags --quiet || true
   script:
     - sh scripts/integration.sh
   after_script:
