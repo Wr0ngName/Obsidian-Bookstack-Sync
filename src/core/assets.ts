@@ -10,6 +10,9 @@
  * The mapping is stored per page (AssetRecord) so pulling converts remote URLs back
  * into the exact local syntax, keeping notes stable across round trips.
  */
+import { markdownLinks, maskCode, replaceOutsideCode, wikiLinks } from "./markdown";
+
+export { maskCode } from "./markdown";
 
 export const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 
@@ -70,23 +73,18 @@ function originalImagePath(path: string): string {
 
 /** BookStack-hosted images and attachment links in remote markdown, outside code. */
 export function findRemoteAssetRefs(markdown: string): RemoteAssetRef[] {
-	const masked = maskCode(markdown);
 	const out: RemoteAssetRef[] = [];
 	const seen = new Set<string>();
-	const re = PATTERNS[1];
-	re.lastIndex = 0;
-	for (const m of masked.matchAll(re)) {
-		let url = markdown.slice(m.index, m.index + m[0].length).match(/\]\(\s*<?([^)\s>]+)/)?.[1] ?? "";
-		url = url.trim();
+	for (const l of markdownLinks(markdown)) {
+		const url = l.target.trim();
 		if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
-		const isImage = m[0].startsWith("!");
 		const clean = url.split(/[?#]/)[0];
-		if (isImage) {
+		if (l.embed) {
 			const i = clean.indexOf("/uploads/images/");
 			if (i === -1) continue;
 			seen.add(url);
 			const ref: RemoteAssetRef = { kind: "image", url, imagePath: originalImagePath(clean.slice(i)) };
-			if (m.index > 0 && masked[m.index - 1] === "[") ref.inLink = true;
+			if (l.index > 0 && markdown[l.index - 1] === "[") ref.inLink = true;
 			out.push(ref);
 		} else {
 			const a = /\/attachments\/(\d+)$/.exec(clean);
@@ -118,55 +116,30 @@ function isAssetTarget(linkpath: string): boolean {
 	return ext !== "" && ext !== "md";
 }
 
-/** Replace fenced code and inline code with same-length blanks so offsets stay valid. */
-export function maskCode(body: string): string {
-	const blank = (m: string) => m.replace(/[^\n]/g, " ");
-	return body.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, blank).replace(/`[^`\n]*`/g, blank);
-}
-
-const PATTERNS: RegExp[] = [
-	/!?\[\[([^\n]+?)\]\](?!\])/g, // wiki embed / link (a name may contain "]": ends at the last "]]")
-	// markdown image / link; a link whose label is an image, `[![alt](img)](target)`, is not read
-	// as one link: the image inside it is found on its own (the link around it stays as it is)
-	// (the target may hold balanced parentheses, as Obsidian writes them: "Tools%20(old)/a.png")
-	/!?\[(?!!\[)([^\]\n]*)\]\(\s*(<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\)/g,
-];
-
 /** All asset references outside code, in order of appearance (duplicates kept). */
 export function findAssetRefs(body: string): AssetRef[] {
 	const masked = maskCode(body);
 	const found: { index: number; ref: AssetRef }[] = [];
-	for (const re of PATTERNS) {
-		re.lastIndex = 0;
-		for (const m of masked.matchAll(re)) {
-			const token = body.slice(m.index, m.index + m[0].length);
-			let linkpath: string;
-			let label: string;
-			if (m[0].includes("[[")) {
-				const inner = m[1];
-				linkpath = inner.split("|")[0].split("#")[0].trim();
-				label = linkpath.split("/").pop() ?? linkpath;
-			} else {
-				let target = m[2];
-				if (target.startsWith("<")) target = target.slice(1, -1);
-				if (isExternal(target)) continue;
-				// strip a real #anchor first, then decode each segment (%23 is a literal "#")
-				linkpath = target
-					.split("#")[0]
-					.split("/")
-					.map((seg) => {
-						try {
-							return decodeURIComponent(seg);
-						} catch {
-							return seg;
-						}
-					})
-					.join("/");
-				label = m[1] || (linkpath.split("/").pop() ?? linkpath);
-			}
-			if (!linkpath || !isAssetTarget(linkpath)) continue;
-			found.push({ index: m.index, ref: { token, linkpath, label } });
-		}
+	for (const w of wikiLinks(body, masked)) {
+		if (!isAssetTarget(w.linkpath)) continue;
+		found.push({ index: w.index, ref: { token: w.token, linkpath: w.linkpath, label: w.linkpath.split("/").pop() ?? w.linkpath } });
+	}
+	for (const l of markdownLinks(body, masked)) {
+		if (isExternal(l.target)) continue;
+		// strip a real #anchor first, then decode each segment (%23 is a literal "#")
+		const linkpath = l.target
+			.split("#")[0]
+			.split("/")
+			.map((seg) => {
+				try {
+					return decodeURIComponent(seg);
+				} catch {
+					return seg;
+				}
+			})
+			.join("/");
+		if (!linkpath || !isAssetTarget(linkpath)) continue;
+		found.push({ index: l.index, ref: { token: l.token, linkpath, label: l.label || (linkpath.split("/").pop() ?? linkpath) } });
 	}
 	return found.sort((a, b) => a.index - b.index).map((f) => f.ref);
 }
@@ -211,30 +184,26 @@ export function isMarkdownToken(token: string): boolean {
 	return /^!?\[(?!\[)[^\]\n]*\]\(/.test(token);
 }
 
-function escapeLabel(s: string): string {
+function plainLabel(s: string): string {
 	return s.replace(/[[\]]/g, "");
 }
 
 export function remoteToken(kind: "image" | "file", label: string, url: string): string {
-	return kind === "image" ? `![${escapeLabel(label)}](${url})` : `[${escapeLabel(label)}](${url})`;
+	return kind === "image" ? `![${plainLabel(label)}](${url})` : `[${plainLabel(label)}](${url})`;
 }
 
 /** Rewrite local tokens to their remote form (outside code). */
 export function toRemoteMarkdown(body: string, replacements: Map<string, string>): string {
 	if (replacements.size === 0) return body;
 	const masked = maskCode(body);
-	let out = "";
-	let last = 0;
-	for (const re of PATTERNS) re.lastIndex = 0;
 	const hits: { start: number; end: number; text: string }[] = [];
-	for (const re of PATTERNS) {
-		for (const m of masked.matchAll(re)) {
-			const token = body.slice(m.index, m.index + m[0].length);
-			const rep = replacements.get(token);
-			if (rep !== undefined) hits.push({ start: m.index, end: m.index + m[0].length, text: rep });
-		}
+	for (const t of [...wikiLinks(body, masked), ...markdownLinks(body, masked)]) {
+		const rep = replacements.get(t.token);
+		if (rep !== undefined) hits.push({ start: t.index, end: t.index + t.token.length, text: rep });
 	}
 	hits.sort((a, b) => a.start - b.start);
+	let out = "";
+	let last = 0;
 	for (const h of hits) {
 		if (h.start < last) continue;
 		out += body.slice(last, h.start) + h.text;
@@ -247,7 +216,7 @@ function escapeRe(s: string): string {
 	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Rewrite remote URLs we uploaded back to the local syntax recorded for them. */
+/** Rewrite remote URLs we uploaded back to the local syntax recorded for them (never inside code). */
 export function toLocalMarkdown(markdown: string, assets: AssetRecord[] | undefined): string {
 	if (!assets || assets.length === 0) return markdown;
 	let out = markdown;
@@ -255,10 +224,10 @@ export function toLocalMarkdown(markdown: string, assets: AssetRecord[] | undefi
 		if (isMarker(a) || a.id === 0) continue;
 		const url = escapeRe(a.url);
 		if (a.kind === "image") {
-			out = out.replace(new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g"), () => a.token);
+			out = replaceOutsideCode(out, new RegExp(`!\\[[^\\]\\n]*\\]\\(<?${url}>?(?:\\s+"[^"\\n]*")?\\)`, "g"), () => a.token);
 		} else {
 			// a link, not an image embed (no lookbehind: older iOS cannot run it)
-			out = out.replace(new RegExp(`(!?)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g"), (m: string, bang: string) => (bang ? m : a.token));
+			out = replaceOutsideCode(out, new RegExp(`(!?)\\[[^\\]\\n]*\\]\\(<?${url}>?\\)`, "g"), (m) => (m[1] ? undefined : a.token));
 		}
 	}
 	return out;

@@ -13,8 +13,10 @@
  * Tags typed in Obsidian go to BookStack exactly as typed (`a/b` = name a, value b).
  */
 import type { ApiTag } from "./bookstack-api";
+import { maskCode } from "./markdown";
 
-const FOOTER_RE = /^Tags:((?:\s+#\S+)*)\s*$/;
+// at least one tag: a last line that is just "Tags:" is the user's text, not a tag line
+const FOOTER_RE = /^Tags:((?:\s+#\S+)+)\s*$/;
 // What Obsidian itself takes as a tag (verified against its own parser, getAllTags, in
 // test/e2e/specs/tags.e2e.ts): letters, digits, marks, emoji, "_", "-", "/"; the "#" at the
 // start of a line, after a space, after "[" or right after formatting marks (**#bold**, _#i_,
@@ -93,34 +95,45 @@ function dedupeTokens(tokens: string[]): string[] {
 
 /** The exact BookStack tags to remember for a note. */
 export function rememberTags(tags: ApiTag[]): TagNames {
-	const out: TagNames = {};
+	// keys are tag texts: "#__proto__" or "#constructor" are tags like any other
+	const out = Object.create(null) as TagNames;
 	for (const t of dedupeTags(tags)) out[tagText(t).toLowerCase()] = t;
 	return out;
+}
+
+/** The remembered tag for a tag text (own entries only: never something inherited by every object). */
+function knownTag(names: TagNames | undefined, text: string): ApiTag | undefined {
+	return names && Object.prototype.hasOwnProperty.call(names, text) ? names[text] : undefined;
 }
 
 /** BookStack tags for Obsidian tag texts: the remembered exact tag, else the text as typed. */
 export function toApiTags(tokens: string[], names: TagNames | undefined): ApiTag[] {
 	const out: ApiTag[] = [];
 	for (const tok of tokens) {
-		const known = names?.[tok.replace(/^#/, "").toLowerCase()];
+		const known = knownTag(names, tok.replace(/^#/, "").toLowerCase());
 		const t = known ?? decodeTag(tok);
 		if (t) out.push(t);
 	}
 	return dedupeTags(out);
 }
 
-/** Remove code (fenced, inline) and link targets before scanning for hashtags. */
-function stripCode(body: string): string {
-	return body
-		.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, "")
-		.replace(/`[^`\n]*`/g, "")
-		.replace(/<!--[\s\S]*?-->/g, "") // Obsidian ignores tags in HTML comments (not in %% comments)
-		.replace(/\]\([^)\n]*\)/g, "]"); // [text](#heading) is a link, not a tag
+/**
+ * The text scanned for hashtags: code, HTML comments, [[wikilinks]] and link targets blanked
+ * (same length) with a character that is neither a space nor a mark, so blanked text never
+ * makes what follows it a tag either ("`x`#a" is not a tag in Obsidian, nor "]]#a").
+ */
+function tagScanText(body: string): string {
+	const fill = "\u0001";
+	const blank = (m: string) => m.replace(/[^\n]/g, fill);
+	return maskCode(body, fill)
+		.replace(/<!--[\s\S]*?-->/g, blank) // Obsidian ignores tags in HTML comments (not in %% comments)
+		.replace(/\[\[[^\n]+?\]\](?!\])/g, blank) // [[#Heading]], [[Note|#x]] are links, not tags
+		.replace(/\]\([^)\n]*\)/g, (m) => "]" + blank(m.slice(1))); // [text](#heading) is a link, not a tag
 }
 
 function inlineTokens(body: string): string[] {
 	const out: string[] = [];
-	const text = stripCode(body);
+	const text = tagScanText(body);
 	for (const m of text.matchAll(INLINE_TAG_RE)) {
 		let raw = m[2];
 		if (m[1] === "_") {
@@ -186,9 +199,12 @@ function findTagsProperty(lines: string[]): { start: number; end: number; items:
 	const inline = (TAG_KEY_RE.exec(lines[start])?.[2] ?? "").replace(/\s+#.*$/, "").trim();
 	let end = start + 1;
 	const items: string[] = [];
-	if (inline !== "") {
+	if (/^(null|~)$/i.test(inline)) {
+		// YAML for "no value": no tags (not a tag named "null")
+	} else if (inline !== "") {
 		const flow = /^\[(.*)\]$/.exec(inline);
-		items.push(...(flow ? splitFlow(flow[1]) : inline.split(/[,\s]+/)));
+		// a list [a, b], or a text "a, b" / a b (quoted or not) holding one or more tags
+		items.push(...(flow ? splitFlow(flow[1]) : unquote(inline).split(/[,\s]+/)));
 	} else {
 		// block sequence: "- item" lines, until the next property
 		while (end < lines.length && isBlockLine(lines[end])) {
@@ -377,11 +393,20 @@ export function renderNote(markdown: string, tags: ApiTag[], prefix = "", legacy
 		const inProperty = new Set((fm ? (findTagsProperty(fm.lines)?.items ?? []) : []).map((t) => t.toLowerCase()));
 		const footer = shown.filter((t) => !inProperty.has(t.toLowerCase()));
 		const parts = [body, ...(footer.length ? [`Tags: ${footer.map((t) => `#${t}`).join(" ")}`] : [])].filter((p) => p !== "");
-		return prefix + (parts.length ? parts.join("\n\n") + "\n" : "");
+		return keepBody(prefix, body) + (parts.length ? parts.join("\n\n") + "\n" : "");
 	}
-	const head = withPropertyTags(fm, shown);
+	const head = keepBody(withPropertyTags(fm, shown), body);
 	if (body === "") return head;
 	return head + body + "\n";
+}
+
+/**
+ * A page whose text starts like properties ("---", lines, "---": e.g. a horizontal rule, text and
+ * another rule) would be read back as the note's properties — its text lost, never synced back.
+ * Without properties of its own, the note gets an empty property block first, so the text stays text.
+ */
+function keepBody(head: string, body: string): string {
+	return head === "" && splitFrontmatter(body).fm !== null ? "---\n---\n" : head;
 }
 
 /** Compare tags through their encoded form, so lossy encodings don't cause ping-pong. */

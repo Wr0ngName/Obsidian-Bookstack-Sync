@@ -155,3 +155,52 @@ describe("a parked note keeps its page (code review)", () => {
 		expect(await ctx.vault.read("BookStack/Shelf/Book A/Chapter 1/Details.md")).toBe("Chapter page body\n");
 	});
 });
+
+describe("text read and written exactly (code review)", () => {
+	it("a BookStack page that starts like properties (---, lines, ---) stays text in the note, and nothing loops", async () => {
+		const md = "---\ntitle: not a property\n---\nThe rest of the page.";
+		await ctx.api.updatePage(seed.p1.id, { markdown: md });
+		await ctx.sync();
+		const note = await ctx.vault.read(INTRO);
+		// the page's tags are the note's properties; the "---" text follows them, as text
+		expect(note).toMatch(/^---\ntags:\n(?: {2}- .*\n)+---\n---\ntitle: not a property\n---\nThe rest of the page\.\n$/);
+		await ctx.api.updatePage(seed.p1.id, { markdown: md, tags: [] });
+		await ctx.sync();
+		expect(await ctx.vault.read(INTRO)).toBe(`---\n---\n${md}\n`); // no properties: an empty block keeps it text
+		const plain = await ctx.vault.read(INTRO);
+		const r = await ctx.sync(); // stable: nothing pushed back, nothing pulled again
+		expect([r.pushed, r.pulled, r.conflicts]).toEqual([0, 0, 0]);
+		expect((await ctx.api.getPageContent(seed.p1.id)).markdown).toBe(md);
+		// an edit in Obsidian goes to BookStack with the "---" text intact
+		await ctx.vault.put(INTRO, plain.replace("The rest", "Edited: the rest"));
+		await ctx.sync();
+		expect((await ctx.api.getPageContent(seed.p1.id)).markdown).toBe(md.replace("The rest", "Edited: the rest"));
+	});
+
+	it("tags named like object properties and links that look like tags sync exactly", async () => {
+		await ctx.sync();
+		await ctx.vault.put(INTRO, "See [[#Own heading]] and [[Intro#x|#alias]]. Tags #constructor #__proto__\n\n# Own heading\n");
+		await ctx.sync();
+		const page = await ctx.api.getPage(seed.p1.id);
+		expect((page.tags ?? []).map((t) => t.name).sort()).toEqual(["__proto__", "constructor"]);
+		const r = await ctx.sync();
+		expect([r.pushed, r.pulled, r.conflicts]).toEqual([0, 0, 0]);
+	});
+
+	it("an Obsidian link kept from the last sync follows the note when it now names another page", async () => {
+		await ctx.sync();
+		await ctx.vault.put("Shelf/Book A/Target.md", "Target v1\n");
+		await ctx.vault.put(INTRO, "Go to [[Target]]\n");
+		await ctx.sync();
+		const first = (await ctx.state()).all().find((e) => e.path === "Shelf/Book A/Target.md")!.id;
+		// the target note is replaced: deleted in BookStack (trashed locally), a new note of that name made
+		await ctx.api.deletePage(first);
+		await ctx.sync();
+		await ctx.vault.put("Shelf/Book A/Target.md", "Target v2\n");
+		await ctx.vault.put(INTRO, "Go to [[Target]] now\n");
+		await ctx.sync();
+		const second = (await ctx.state()).all().find((e) => e.path === "Shelf/Book A/Target.md")!.id;
+		expect(second).not.toBe(first);
+		expect((await ctx.api.getPageContent(seed.p1.id)).markdown).toContain(`/link/${second})`);
+	});
+});

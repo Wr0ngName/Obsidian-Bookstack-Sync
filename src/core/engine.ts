@@ -2047,6 +2047,7 @@ export class SyncEngine {
 			headings: (id) => this.headingsOf(id),
 			ownHeadings: async () => (this.remoteAll.has(keyOf("page", e.id)) || this.headingsCache.has(e.id) ? this.headingsOf(e.id) : null),
 			records: e.links,
+			idOfSlug: (book, page) => this.pageSlugs.get(`${book}/${page}`) ?? null,
 		});
 	}
 

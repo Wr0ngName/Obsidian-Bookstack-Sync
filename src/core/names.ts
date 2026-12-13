@@ -15,8 +15,11 @@ const FULLWIDTH_HASH = "＃";
 
 /** Turn a BookStack name into a safe, linkable file/folder name (no extension). */
 export function sanitizeName(name: string | undefined | null): string {
-	return legacySanitizeName(String(name ?? "").replace(/#/g, FULLWIDTH_HASH));
+	// names Windows reserves for devices ("CON", "aux.txt"…) cannot be files there: "CON_"
+	return legacySanitizeName(String(name ?? "").replace(/#/g, FULLWIDTH_HASH)).replace(WINDOWS_RESERVED, "$1_");
 }
+
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)/i;
 
 /** The BookStack name for a local file/folder name ("＃" back to "#"). */
 export function remoteNameOf(localName: string): string {
@@ -34,7 +37,8 @@ export function legacySanitizeName(name: string | undefined | null): string {
 		.trim();
 	n = n.replace(/[. ]+$/, ""); // Windows strips trailing dots/spaces
 	if (n.startsWith(".")) n = "_" + n.slice(1); // dot-files are hidden from Obsidian
-	if (Array.from(n).length > MAX_SEGMENT) n = Array.from(n).slice(0, MAX_SEGMENT).join("").trim();
+	// cut, then again no trailing dot/space: the cut may end on one
+	if (Array.from(n).length > MAX_SEGMENT) n = Array.from(n).slice(0, MAX_SEGMENT).join("").replace(/[. ]+$/, "").trim();
 	return n === "" ? "Untitled" : n;
 }
 

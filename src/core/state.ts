@@ -125,7 +125,7 @@ export class StateStore {
 	clearRefusal(op: RefusalOp, path: string): void {
 		if (this.refusals.delete(refusalKey(op, path))) this.dirty = true;
 	}
-	/** Refusals concerning `path` (or, for folders, anything below it). */
+	/** Refusals recorded for exactly this item (not for items below a folder). */
 	refusalsFor(path: string): Refusal[] {
 		return Array.from(this.refusals.values()).filter((r) => r.path === path);
 	}

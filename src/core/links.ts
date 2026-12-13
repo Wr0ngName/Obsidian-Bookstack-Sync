@@ -15,7 +15,7 @@
  * includes) to synced pages become [[…]] links. Code is never touched.
  * Anchors are BookStack's real heading ids, read from the target page's HTML.
  */
-import { maskCode } from "./assets";
+import { markdownLinks, maskCode, wikiLinks } from "./markdown";
 import { remoteNameOf } from "./names";
 
 export interface NoteLink {
@@ -39,12 +39,6 @@ export interface LinkRecord {
 	remote: string;
 }
 
-// a name may contain "]" ("Notes [draft]", "Café [beta]/…"): the link ends at the LAST "]]" of a run
-// of brackets (Obsidian reads [[Notes [draft]]] as "Notes [draft]"); no lookbehind (older iOS)
-const WIKI = /(!?)\[\[([^\n]+?)\]\](?!\])/g;
-// the target may hold balanced parentheses: Obsidian writes "Tools%20(old)/Page.md" unencoded
-const MD = /(!?)\[((?:\\.|[^\]\n\\])*)\]\(\s*(<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\)/g;
-
 function decodeSeg(s: string): string {
 	try {
 		return decodeURIComponent(s);
@@ -65,36 +59,18 @@ function splitSubpath(sub: string): { heading: string | null; block: string | nu
 export function findNoteLinks(body: string): NoteLink[] {
 	const masked = maskCode(body);
 	const out: NoteLink[] = [];
-	for (const m of masked.matchAll(WIKI)) {
-		const token = body.slice(m.index, m.index + m[0].length);
-		const inner = token.slice(m[1].length + 2, -2).replace(/\\\|/g, "|"); // "\|" in tables
-		const bar = inner.indexOf("|");
-		const target = bar === -1 ? inner : inner.slice(0, bar);
-		const alias = bar === -1 ? null : inner.slice(bar + 1);
-		const hash = target.indexOf("#");
-		const linkpath = (hash === -1 ? target : target.slice(0, hash)).trim();
-		const sub = splitSubpath(hash === -1 ? "" : target.slice(hash + 1));
-		out.push({ token, start: m.index, end: m.index + token.length, embed: m[1] === "!", form: "wiki", linkpath, ...sub, alias });
+	for (const w of wikiLinks(body, masked)) {
+		const { token, index, embed, linkpath, alias } = w;
+		out.push({ token, start: index, end: index + token.length, embed, form: "wiki", linkpath, ...splitSubpath(w.subpath), alias });
 	}
-	for (const m of masked.matchAll(MD)) {
-		const token = body.slice(m.index, m.index + m[0].length);
-		let target = m[3];
-		if (target.startsWith("<")) target = target.slice(1, -1);
+	for (const l of markdownLinks(body, masked)) {
+		const target = l.target;
 		if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("//")) continue; // external
 		const hash = target.indexOf("#");
 		const path = hash === -1 ? target : target.slice(0, hash);
 		const linkpath = path.split("/").map(decodeSeg).join("/").trim();
 		const sub = splitSubpath(hash === -1 ? "" : decodeSeg(target.slice(hash + 1)));
-		out.push({
-			token,
-			start: m.index,
-			end: m.index + token.length,
-			embed: m[1] === "!",
-			form: "md",
-			linkpath,
-			...sub,
-			alias: m[2].replace(/\\([[\]\\])/g, "$1"),
-		});
+		out.push({ token: l.token, start: l.index, end: l.index + l.token.length, embed: l.embed, form: "md", linkpath, ...sub, alias: l.label });
 	}
 	return out.sort((a, b) => a.start - b.start);
 }
@@ -189,6 +165,16 @@ export interface ToRemoteContext {
 	ownHeadings(): Promise<PageHeading[] | null>;
 	/** the page's links at the last sync: a link still written the same way keeps BookStack's exact text */
 	records?: LinkRecord[];
+	/** page id for a /books/<book>/page/<page> URL (to tell whether a kept link still goes to the same page) */
+	idOfSlug?(book: string, page: string): number | null;
+}
+
+/** The page a link written in BookStack goes to, when it says (/link/<id>, {{@<id>}}, /books/…/page/…). */
+function linkedPageId(remote: string, ctx: ToRemoteContext): number | null {
+	const m = /\{\{@(\d+)|\/link\/(\d+)|\/books\/([^/#?)\s]+)\/page\/([^/#?)\s]+)/.exec(remote);
+	if (!m) return null;
+	if (m[1] ?? m[2]) return Number(m[1] ?? m[2]);
+	return ctx.idOfSlug?.(decodeSeg(m[3]), decodeSeg(m[4])) ?? null;
 }
 
 export interface LinkDep {
@@ -225,6 +211,7 @@ export async function linksToRemote(body: string, ctx: ToRemoteContext): Promise
 	for (const l of findNoteLinks(body)) {
 		if (l.start < last) continue;
 		let rep: string | null = null;
+		let targetId: number | null = null;
 		if (l.linkpath === "") {
 			// a heading of this very note
 			if (!l.embed && l.heading) {
@@ -239,6 +226,7 @@ export async function linksToRemote(body: string, ctx: ToRemoteContext): Promise
 			} else {
 				deps.push({ linkpath: l.linkpath, path: t.path, id: t.id });
 				if (t.id !== null) {
+					targetId = t.id;
 					if (l.embed && !l.heading && !l.block) rep = `{{@${t.id}}}`;
 					else {
 						const anchor = l.heading ? anchorOf(await ctx.headings(t.id), l.heading) : null;
@@ -252,7 +240,10 @@ export async function linksToRemote(body: string, ctx: ToRemoteContext): Promise
 			}
 		}
 		if (rep === null) continue; // not a synced note: exactly as written
-		rep = previous.get(l.token)?.shift() ?? rep;
+		// the text BookStack had for it — unless the note now resolves to another page (the note
+		// it named was replaced): a kept link would still go to the old page
+		const kept = previous.get(l.token)?.shift();
+		if (kept !== undefined && (targetId === null || (linkedPageId(kept, ctx) ?? targetId) === targetId)) rep = kept;
 		out += body.slice(last, l.start) + rep;
 		last = l.end;
 		records.push({ local: l.token, remote: rep });
@@ -317,8 +308,10 @@ async function noteLink(ctx: ToLocalContext, path: string, heading: string | nul
 
 export async function linksToLocal(markdown: string, ctx: ToLocalContext): Promise<ToLocalResult> {
 	const md = markdown;
+	const masked = maskCode(md);
 	const hits: { start: number; end: number; text: string }[] = [];
-	const taken = (s: number, e: number) => hits.some((h) => s < h.end && e > h.start);
+	// a range overlapping a conversion already made, or code (never touched)
+	const taken = (s: number, e: number) => hits.some((h) => s < h.end && e > h.start) || masked.slice(s, e) !== md.slice(s, e);
 	// 1. what we wrote ourselves goes back exactly as it was written. Matched in order: two
 	//    links that look the same in BookStack ([[Details]], [[Shelf/…/Details]]) each get theirs.
 	const byRemote = new Map<string, string[]>();
@@ -344,7 +337,6 @@ export async function linksToLocal(markdown: string, ctx: ToLocalContext): Promi
 	const pageUrl = new RegExp(`^(?:${bases || "(?!)"})?/(?:link/(\\d+)|books/([^/#?]+)/page/([^/#?]+))/?(?:#(.+))?$`, "i");
 	const records: LinkRecord[] = [];
 	const unresolved = new Set<number>();
-	const masked = maskCode(md);
 	// links (images are files: handled elsewhere). No lookbehind: older iOS cannot run it.
 	const MDL = /(!?)\[((?:\\.|[^\]\n\\])*)\]\(\s*<?([^)\s>]+)>?\s*\)/g;
 	for (const m of masked.matchAll(MDL)) {
