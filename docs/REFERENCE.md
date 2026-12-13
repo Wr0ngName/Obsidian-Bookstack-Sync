@@ -23,10 +23,7 @@ The shelves are folders directly inside the **sync folder** (setting; empty = va
 
 - Paths are tracked relative to the sync folder, so renaming or moving it (or a folder containing it) in Obsidian is followed without any re-sync.
 - If the folder is missing (renamed outside Obsidian, not created yet), syncing pauses with a message instead of treating every note as deleted.
-- **Moving a note or folder out** of the synced shelves:
-  - with a sync folder set, moving it to a folder **inside the sync folder** that is not a selected shelf **parks** it: BookStack keeps the page as it was, the note is reported as "not synced", and moving it back resumes syncing (deleting it where it is parked deletes it in BookStack, with the usual safety rules);
-  - moving it **out of the sync folder** — or, with no sync folder set, into a top-level folder that is not a selected shelf — removes it from BookStack, like deleting it; the local copy is kept. Same safety rules as deletions; if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page.
-  - Deselecting a shelf or changing the sync folder setting never deletes anything.
+- **Moving a note or folder out** of the synced shelves — out of the sync folder, or into any folder that is not a selected shelf (inside the sync folder or not) — removes it from BookStack, exactly like deleting it: nothing syncs it where it is now. The local copy is never touched. Same safety rules as deletions (threshold, confirmation); if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page (the old one is in BookStack's recycle bin). Deselecting a shelf or changing the sync folder setting never deletes anything.
 - **Moving a dedicated BookStack vault into another vault** without re-uploading: close Obsidian; move the shelf folders (and the images they use) into a folder of the target vault, e.g. `BookStack/`; copy the old vault's `.obsidian/plugins/bookstack-sync/` folder into the target vault's `.obsidian/plugins/`; open the target vault, set **Sync folder** to `BookStack`, run **Sync now**. Nothing is transferred: everything is re-linked in place.
 
 ## Content

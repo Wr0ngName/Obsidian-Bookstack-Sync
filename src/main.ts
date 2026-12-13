@@ -469,7 +469,6 @@ export default class BookStackSyncPlugin extends Plugin {
 			confirmAllDeletions: s.confirmNextDeletions,
 			// a manual "Sync now" retries what BookStack refused before (permissions may have changed)
 			retryRefused: interactive,
-			hasSyncFolder: s.syncRoot !== "",
 			idProperty: s.idProperty,
 			ignore: s.ignorePatterns,
 			maxDownloadBytes: s.maxDownloadMB * 1024 * 1024,

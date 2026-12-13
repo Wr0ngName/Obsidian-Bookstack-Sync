@@ -132,27 +132,37 @@ describe("never overwrite, never resurrect (code review)", () => {
 	});
 });
 
-describe("a parked note keeps its page (code review)", () => {
-	it("deleting the folder a parked note came from does not delete its page in BookStack", async () => {
+describe("moved out of the synced shelves = deleted in BookStack, the note kept", () => {
+	it("a note moved to an unselected folder, then the chapter it came from deleted: both leave BookStack in one sync, the note stays", async () => {
 		await ctx.cleanup();
 		ctx = await makeCtx(["Shelf"], { root: "BookStack" });
 		await ctx.vault.mkdir("BookStack");
 		await ctx.sync();
-		// moved to a folder inside the sync folder that is not a shelf ("parked"), then its chapter folder deleted
 		await ctx.vault.mkdir("BookStack/Elsewhere");
 		await ctx.vault.rename("BookStack/Shelf/Book A/Chapter 1/Details.md", "BookStack/Elsewhere/Details.md");
 		ctx.hint("Shelf/Book A/Chapter 1/Details.md", "Elsewhere/Details.md");
 		await ctx.vault.rm("BookStack/Shelf/Book A/Chapter 1");
 		const r = await ctx.sync();
 		expect(r.errors).toEqual([]);
-		expect((await ctx.api.getPageContent(seed.p2.id)).markdown).toBe("Chapter page body"); // still in BookStack
-		expect((await ctx.api.listChapters()).length).toBe(1); // its chapter too, while it is parked
-		// moved back: it syncs again (and is never trashed)
-		await ctx.vault.mkdir("BookStack/Shelf/Book A/Chapter 1");
-		await ctx.vault.rename("BookStack/Elsewhere/Details.md", "BookStack/Shelf/Book A/Chapter 1/Details.md");
-		ctx.hint("Elsewhere/Details.md", "Shelf/Book A/Chapter 1/Details.md");
+		expect((await ctx.api.listPages()).map((p) => p.id)).toEqual([seed.p1.id]);
+		expect(await ctx.api.listChapters()).toEqual([]);
+		expect(await ctx.vault.read("BookStack/Elsewhere/Details.md")).toBe("Chapter page body\n");
+		expect(r.warnings.join("\n")).not.toMatch(/postponed/);
+		const again = await ctx.sync();
+		expect([again.pushed, again.pulled, again.createdLocal, again.createdRemote, again.deletedLocal, again.deletedRemote]).toEqual([0, 0, 0, 0, 0, 0]);
+	});
+
+	it("a note moved to another synced place before its folder is deleted keeps its page (moved, not deleted)", async () => {
 		await ctx.sync();
-		expect(await ctx.vault.read("BookStack/Shelf/Book A/Chapter 1/Details.md")).toBe("Chapter page body\n");
+		await ctx.vault.rename("Shelf/Book A/Chapter 1/Details.md", "Shelf/Book A/Details.md");
+		ctx.hint("Shelf/Book A/Chapter 1/Details.md", "Shelf/Book A/Details.md");
+		await ctx.vault.rm("Shelf/Book A/Chapter 1");
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		const page = await ctx.api.getPage(seed.p2.id);
+		expect(page.chapter_id || null).toBeNull(); // moved out of the chapter first…
+		expect(await ctx.api.listChapters()).toEqual([]); // …then the chapter deleted
+		expect((await ctx.api.getPageContent(seed.p2.id)).markdown).toBe("Chapter page body");
 	});
 });
 

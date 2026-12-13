@@ -121,12 +121,6 @@ export interface EngineOptions {
 	vault: VaultAdapter;
 	state: StateStore;
 	/**
-	 * A sync folder is used (paths are relative to it, "/…" = outside it). Then only leaving the
-	 * sync folder takes a note out of BookStack; a note moved to a place inside it where
-	 * BookStack has no room for it is kept (not synced there, never deleted).
-	 */
-	hasSyncFolder?: boolean;
-	/**
 	 * Setting "Keep the BookStack ID in each note": every synced note carries `bookstack: page/<id>`,
 	 * which recognises it for certain when the sync data is lost or it was moved outside Obsidian
 	 * and edited; a copy (same ID) becomes a new page.
@@ -323,7 +317,6 @@ export class SyncEngine {
 			this.stopIfCancelled();
 			await this.detectLocalMoves();
 			this.stopIfCancelled();
-			await this.findParked();
 
 			for (const e of this.sortedEntries()) await this.reconcileEntry(e);
 			this.stopIfCancelled();
@@ -1012,13 +1005,10 @@ export class SyncEngine {
 		if (!this.inTargets(e.path)) {
 			// A deselected shelf or a changed sync folder leave paths as they were: never here.
 			if (!this.inTargets(e.syncedPath) || this.isBlocked(e.path)) return;
-			if (this.opts.hasSyncFolder && !e.path.startsWith("/")) {
-				await this.parked(e);
-				return;
-			}
-			// Moved out of the synced folders (the move was reported, so the last synced path is
-			// still inside them): it leaves BookStack too, exactly like a local deletion. The local
-			// copy, wherever it went, is never touched.
+			// Moved out of the synced shelves (the move was reported, so the last synced path is
+			// still inside them) — out of the sync folder, or into a folder that is not a selected
+			// shelf: nothing syncs it any more, so it leaves BookStack, exactly like a local
+			// deletion (same safety rules). The local copy, wherever it went, is never touched.
 			await this.movedOut(e);
 			return;
 		}
@@ -1061,44 +1051,6 @@ export class SyncEngine {
 				if (e.type === "page") await this.reconcileContent(e, r);
 			}
 		});
-	}
-
-	/** Notes parked (see parked()) and still on disk, found before reconciling (containers come first). */
-	private parkedKeys = new Set<string>();
-
-	private async findParked(): Promise<void> {
-		if (!this.opts.hasSyncFolder) return;
-		for (const e of this.state.all()) {
-			if (e.path.startsWith("/") || this.inTargets(e.path) || !this.inTargets(e.syncedPath)) continue;
-			if (await this.vault.stat(e.path)) this.parkedKeys.add(keyOf(e.type, e.id));
-		}
-	}
-
-	/**
-	 * Moved somewhere inside the sync folder where BookStack has no place for it (e.g. a folder
-	 * that is not a selected shelf). Still the user's synced note: BookStack keeps it as it was,
-	 * the link is kept, and moving it back resumes syncing. Only deleting it deletes it.
-	 */
-	private async parked(e: Entry): Promise<void> {
-		if (await this.vault.stat(e.path)) {
-			const parent = this.state.getByPath(dirname(e.path));
-			// one line for a moved folder, not one per note inside it
-			if (!parent || this.inTargets(parent.path)) {
-				this.report.notSynced.push({
-					path: e.path,
-					reason:
-						"moved to a place that is not synced (not inside a selected shelf): it is kept as it was in BookStack and syncs again once moved back",
-				});
-			}
-			return;
-		}
-		// deleted where it was parked: an ordinary local deletion
-		const r = this.remote.get(keyOf(e.type, e.id));
-		if (!r) {
-			if (!this.remoteAll.has(keyOf(e.type, e.id))) this.forgetTree(e);
-			return;
-		}
-		await this.guarded(e.path, () => this.localGone(e, r));
 	}
 
 	private async movedOut(e: Entry): Promise<void> {
@@ -1214,8 +1166,8 @@ export class SyncEngine {
 		};
 		for (const n of this.remoteDescendants(r.key)) {
 			const d = this.state.get(n.key);
-			// moved out locally (into another synced place, or parked where BookStack has no room for it)
-			const movedAway = d && (this.localFor(d) || this.parkedKeys.has(n.key));
+			// moved out locally into another synced place (moved anywhere else, it is deleted anyway)
+			const movedAway = d && this.localFor(d);
 			if (d && movedAway && !isSameOrUnder(d.path, e.path) && inside(d.parent)) return true;
 		}
 		return false;

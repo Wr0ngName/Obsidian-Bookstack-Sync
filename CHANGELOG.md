@@ -10,7 +10,7 @@ A full code review of 1.1.1, with a regression test for every fix (most against 
 - An edit saved in Obsidian while a page (and its images) was downloading is never overwritten.
 - An image changed in Obsidian while the page's text was edited in BookStack: both are kept (BookStack's text, your image). Before, this was a conflict, and "Keep Obsidian version" discarded the BookStack text.
 - A book deleted in BookStack whose folder still holds other files is no longer re-created in BookStack.
-- A note moved out of the selected shelves inside the sync folder ("parked") keeps its page when the folder it came from is deleted.
+- One rule for moving a note out of the synced shelves: wherever it goes (out of the sync folder, or into a folder that is not a selected shelf), its page leaves BookStack, exactly like a deletion (threshold and confirmation included); the note itself is never touched. Since 1.0.0 a note moved to such a folder *inside* the sync folder was instead kept in BookStack, not synced. Notes left that way are removed from BookStack at the first sync (asked first if there are more than the deletion threshold).
 - The deletion threshold counts every deletion of a sync, not each list separately; several lists held by background syncs are asked about together, and each answer applies to its own list.
 - A new note whose images or links could not be sent is retried, instead of keeping BookStack's raw version as "synced".
 - A note that cannot be read or written (locked file) no longer stops the whole sync.
