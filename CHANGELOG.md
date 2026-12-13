@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.2
 
 A full code review of 1.1.1, with a regression test for every fix (most against a real BookStack).
 
