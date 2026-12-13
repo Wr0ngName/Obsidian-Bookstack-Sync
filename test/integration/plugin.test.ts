@@ -439,6 +439,46 @@ describe("plugin end-to-end", () => {
 		expect((plugin as unknown as { data: { syncTargets: string[] } }).data.syncTargets).toEqual([]); // saved
 	});
 
+	it("unloading the plugin during a sync stops it: nothing more is done, nothing is shown", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings());
+		const create = app.vault.create.bind(app.vault);
+		let created = 0;
+		app.vault.create = (async (p: string, data: string) => {
+			const f = await create(p, data);
+			if (++created === 1) plugin.onunload(); // e.g. Obsidian updating the plugin mid-sync
+			return f;
+		}) as typeof app.vault.create;
+		notices.length = 0;
+		await within(plugin.syncNow());
+		expect(created).toBe(1); // the second note was never written
+		expect(notices).toEqual([]); // no report from an unloaded plugin
+	});
+
+	it("a failed save of the sync data stops the sync with a clear message (never carries on as if saved)", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings());
+		const write = app.vault.adapter.write.bind(app.vault.adapter);
+		app.vault.adapter.write = (async (p: string, data: string) => {
+			if (p.endsWith("bookstack-sync.json.tmp")) throw new Error("ENOSPC: no space left on device");
+			return write(p, data);
+		}) as typeof app.vault.adapter.write;
+		notices.length = 0;
+		await within(plugin.syncNow());
+		expect(notices.join("\n")).toMatch(/could not save the sync data \(bookstack-sync\.json\): ENOSPC/);
+		app.vault.adapter.write = write;
+		await within(plugin.syncNow()); // can save again: syncs normally
+		expect(app.vault.text("Shelf/Book A/Intro.md")).toBeTruthy();
+	});
+
+	it("settings changed on disk (synced from another device) are used, not written back over", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings());
+		(plugin as unknown as { data: Record<string, unknown> }).data = { ...settings(), syncTargets: ["Shelf", "Other"], apiTokenSecretName: "bookstack-sync-token" };
+		await plugin.onExternalSettingsChange();
+		expect(plugin.settings.syncTargets).toEqual(["Shelf", "Other"]);
+	});
+
 	it("reports configuration problems instead of crashing", async () => {
 		await start(settings({ apiTokenSecret: "" }));
 		await within(plugin.syncNow());

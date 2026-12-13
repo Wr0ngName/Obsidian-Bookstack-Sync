@@ -14,6 +14,8 @@ export interface HttpRequest {
 	headers: Record<string, string>;
 	/** JSON text, or raw bytes for multipart uploads. */
 	body?: string | Uint8Array;
+	/** Give up (reject, as a network failure) after this long without an answer. */
+	timeoutMs?: number;
 }
 
 export interface HttpResponse {

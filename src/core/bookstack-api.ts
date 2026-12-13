@@ -149,6 +149,10 @@ export interface ClientOptions {
 
 export const MAX_NAME_LENGTH = 255;
 const PAGE_SIZE = 500;
+/** Without an answer after this long, a request fails (a hung connection must not freeze syncing). */
+const REQUEST_TIMEOUT_MS = 60_000;
+/** Uploads and downloads of files (up to the download limit) on slow connections. */
+const UPLOAD_TIMEOUT_MS = 300_000;
 
 /** Page revision marker: `updated_at` alone has 1s resolution, revision_count disambiguates. */
 export function pageRev(p: { updated_at: string; revision_count?: number }): string {
@@ -220,12 +224,18 @@ export class BookStackClient {
 			payload = JSON.stringify(body);
 		}
 
+		// A POST creates something (page, image, attachment…): after a lost answer, a timeout or a
+		// server error it may have been done already — repeating it could create a duplicate. It is
+		// only repeated when BookStack says it did nothing (429); the next sync reconciles the rest.
+		const repeatable = method !== "POST";
+		// uploads and downloads may legitimately take long; anything else answers quickly
+		const timeoutMs = raw === "bytes" || body instanceof MultipartBody ? UPLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
 		for (let attempt = 0; ; attempt++) {
 			let res;
 			try {
-				res = await this.transport({ method, url, headers, body: payload });
+				res = await this.transport({ method, url, headers, body: payload, timeoutMs });
 			} catch (e) {
-				if (attempt < this.maxRetries) {
+				if (repeatable && attempt < this.maxRetries) {
 					const wait = this.backoff(attempt);
 					this.log.warn(`${method} ${path}: network error, retrying in ${wait}ms`, e);
 					await this.sleep(wait);
@@ -236,7 +246,7 @@ export class BookStackClient {
 
 			const { status } = res;
 			if (status === 429 || status === 502 || status === 503 || status === 504) {
-				if (attempt < this.maxRetries) {
+				if ((repeatable || status === 429) && attempt < this.maxRetries) {
 					const wait = this.backoff(attempt, res.headers["retry-after"]);
 					this.log.warn(`${method} ${path}: HTTP ${status}, retrying in ${wait}ms`);
 					await this.sleep(wait);
@@ -280,6 +290,14 @@ export class BookStackClient {
 					status,
 				);
 			}
+			// the token itself cannot be used (no API access, or expired): nothing can work with it
+			if (status === 403 && /expired/i.test(message)) {
+				throw new BookStackError(
+					"auth",
+					`BookStack's API token has expired (HTTP 403): ${message}. Create a new token in BookStack (your profile → API Tokens) and enter it in the plugin settings.`,
+					status,
+				);
+			}
 			if (status === 403 && /make API calls|access the API|API access/i.test(message)) {
 				throw new BookStackError(
 					"auth",
@@ -289,14 +307,14 @@ export class BookStackClient {
 			}
 			if (status === 403) {
 				// a permission on THIS action is missing: the rest of the sync can go on
-				throw new BookStackError("forbidden", `BookStack refused this action — no permission (${method} ${path})`, status);
+				throw new BookStackError("forbidden", `BookStack refused this action — no permission (${method} ${path}): ${message}`, status);
 			}
 			if (status === 404) throw new BookStackError("not_found", `${method} ${path}: ${message}`, status);
 			if (status === 422) {
 				const v = details ? ` ${JSON.stringify(details)}` : "";
 				throw new BookStackError("validation", `${method} ${path}: ${message}${v}`, status, details);
 			}
-			if (status >= 500 && attempt < this.maxRetries) {
+			if (status >= 500 && repeatable && attempt < this.maxRetries) {
 				const wait = this.backoff(attempt);
 				this.log.warn(`${method} ${path}: HTTP ${status}, retrying in ${wait}ms`);
 				await this.sleep(wait);
@@ -308,7 +326,9 @@ export class BookStackClient {
 
 	private async listAll<T>(endpoint: string): Promise<T[]> {
 		const out: T[] = [];
-		for (let offset = 0; ; offset += PAGE_SIZE) {
+		// BookStack may return fewer than asked (its API_MAX_ITEM_COUNT can be lower than PAGE_SIZE):
+		// advance by what actually came back, or items would be skipped (and taken for deleted)
+		for (let offset = 0; ; ) {
 			const res = await this.request<{ data?: T[]; total?: number }>(
 				"GET",
 				`${endpoint}?count=${PAGE_SIZE}&offset=${offset}`,
@@ -317,8 +337,14 @@ export class BookStackClient {
 				throw new BookStackError("config", `Unexpected listing response for ${endpoint}`);
 			}
 			out.push(...res.data);
+			offset += res.data.length;
 			const total = typeof res.total === "number" ? res.total : out.length;
-			if (res.data.length === 0 || out.length >= total) break;
+			if (out.length >= total) break;
+			if (res.data.length === 0) {
+				// fewer than BookStack announced (deleted meanwhile?): an incomplete list must not
+				// make items look deleted — stop this sync, the next one lists again
+				throw new BookStackError("server", `BookStack listed ${out.length} of ${total} ${endpoint}; syncing stopped (nothing changed), will retry`);
+			}
 		}
 		return out;
 	}

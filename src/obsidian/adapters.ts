@@ -4,16 +4,30 @@ import { attachmentFolderFor, fixMarkdownLinkPercent, resolveLinkAmong, VaultAda
 
 /** HTTP through Obsidian's requestUrl: no CORS restrictions, works on desktop and mobile. */
 export const obsidianTransport: Transport = async (req) => {
-	const res = await requestUrl({
-		url: req.url,
-		method: req.method,
-		headers: req.headers,
-		body:
-			req.body instanceof Uint8Array
-				? (req.body.buffer.slice(req.body.byteOffset, req.body.byteOffset + req.body.byteLength) as ArrayBuffer)
-				: req.body,
-		throw: false,
+	// requestUrl has no timeout: without one, a server that accepts the connection and never answers
+	// (or a phone switching networks) would keep the sync busy until Obsidian restarts
+	let timer: number | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		if (req.timeoutMs) timer = window.setTimeout(() => reject(new Error(`no answer within ${Math.round(req.timeoutMs! / 1000)} s`)), req.timeoutMs);
 	});
+	let res;
+	try {
+		res = await Promise.race([
+			requestUrl({
+				url: req.url,
+				method: req.method,
+				headers: req.headers,
+				body:
+					req.body instanceof Uint8Array
+						? (req.body.buffer.slice(req.body.byteOffset, req.body.byteOffset + req.body.byteLength) as ArrayBuffer)
+						: req.body,
+				throw: false,
+			}),
+			timeout,
+		]);
+	} finally {
+		if (timer !== undefined) window.clearTimeout(timer);
+	}
 	let bytes: Uint8Array | undefined;
 	try {
 		bytes = new Uint8Array(res.arrayBuffer);

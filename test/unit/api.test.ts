@@ -188,3 +188,55 @@ describe("helpers", () => {
 		expect(stripExportHeader("# Title", "Title")).toBe("");
 	});
 });
+
+describe("BookStackClient robustness (code review)", () => {
+	it("pages by what BookStack returned: a server capped below 500 items per page lists everything", async () => {
+		const items = (from: number, n: number) => Array.from({ length: n }, (_, k) => ({ id: from + k, name: `S${from + k}` }));
+		const { c, calls } = client([
+			(r) => json(200, { data: items(Number(/offset=(\d+)/.exec(r.url)![1]), 100), total: 250 }),
+			(r) => json(200, { data: items(Number(/offset=(\d+)/.exec(r.url)![1]), 100), total: 250 }),
+			(r) => json(200, { data: items(Number(/offset=(\d+)/.exec(r.url)![1]), 50), total: 250 }),
+		]);
+		const all = await c.listShelves();
+		expect(all.map((s) => s.id)).toEqual(Array.from({ length: 250 }, (_, k) => k));
+		expect(calls.map((r) => /offset=(\d+)/.exec(r.url)![1])).toEqual(["0", "100", "200"]);
+	});
+
+	it("a listing that ends short of its announced total stops the sync instead of looking like deletions", async () => {
+		const { c } = client([() => json(200, { data: [{ id: 1, name: "A" }], total: 3 }), () => json(200, { data: [], total: 3 })]);
+		await expect(c.listShelves()).rejects.toThrow(/listed 1 of 3/);
+	});
+
+	it("never repeats a creating request after a lost answer or a server error (it may have been done)", async () => {
+		for (const failure of [new Error("connection reset"), json(504, "gateway timeout"), json(500, { error: { message: "boom" } })]) {
+			const { c, calls } = client([() => failure, () => json(200, { id: 9, name: "P" })]);
+			await expect(c.createPage({ book_id: 1 }, "P", "x", [])).rejects.toBeInstanceOf(BookStackError);
+			expect(calls).toHaveLength(1);
+		}
+		// "too many requests": nothing was done, repeated after waiting
+		const { c, calls } = client([() => json(429, "slow down", { "retry-after": "1" }), () => json(200, { id: 9, name: "P" })]);
+		expect((await c.createPage({ book_id: 1 }, "P", "x", [])).id).toBe(9);
+		expect(calls).toHaveLength(2);
+	});
+
+	it("reading requests are still retried after a server error", async () => {
+		const { c, calls } = client([() => json(503, "busy"), () => json(200, { data: [], total: 0 })]);
+		await c.listShelves();
+		expect(calls).toHaveLength(2);
+	});
+
+	it("an expired token is said as such (auth, stops the sync); a refusal keeps BookStack's own words", async () => {
+		const { c } = client([() => json(403, { error: { message: "The authorization token used has expired" } })]);
+		await expect(c.listShelves()).rejects.toMatchObject({ kind: "auth", message: expect.stringMatching(/API token has expired/) });
+		const { c: c2 } = client([() => json(403, { error: { message: "You do not have permission to access the requested page." } })]);
+		await expect(c2.getPage(5)).rejects.toMatchObject({ kind: "forbidden", message: expect.stringMatching(/You do not have permission/) });
+	});
+
+	it("every request has a time limit; downloads and uploads a longer one", async () => {
+		const { c, calls } = client([() => json(200, { data: [], total: 0 }), () => ({ status: 200, headers: {}, text: "", bytes: new Uint8Array([1]) })]);
+		await c.listShelves();
+		await c.downloadImage(3);
+		expect(calls[0].timeoutMs).toBe(60_000);
+		expect(calls[1].timeoutMs).toBe(300_000);
+	});
+});

@@ -103,3 +103,20 @@ export function uniquePath(dir: string, name: string, ext: string, taken: (lower
 	}
 	throw new Error(`Cannot find a free name for ${joinPath(dir, name + ext)}`);
 }
+
+/**
+ * The "Ignored files and folders" setting as a name matcher: `*` and `?` wildcards, matched
+ * against one file/folder name, case-insensitive. One rule for the sync and the note status.
+ */
+export function ignoreMatcher(patterns: string[]): (name: string) => boolean {
+	const res = patterns
+		.map((g) => g.trim())
+		.filter((g) => g !== "")
+		.map((g) => new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "i"));
+	return (name) => res.some((re) => re.test(name));
+}
+
+/** Below a hidden folder (".…") or an ignored name, at any level: not BookStack's business. */
+export function isIgnoredPath(path: string, ignored: (name: string) => boolean): boolean {
+	return path.split("/").some((s) => s !== "" && (s.startsWith(".") || ignored(s)));
+}

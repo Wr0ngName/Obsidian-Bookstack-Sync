@@ -55,6 +55,7 @@ import {
 	depth,
 	dirname,
 	isMarkdown,
+	ignoreMatcher,
 	isSameOrUnder,
 	joinPath,
 	legacySanitizeName,
@@ -150,6 +151,8 @@ export interface EngineOptions {
 	ignore?: string[];
 	/** A shelf was renamed remotely and its target folder renamed locally. */
 	onTargetRenamed?: (from: string, to: string) => void;
+	/** True once the run must stop (the plugin is being unloaded): checked before each item. */
+	isCancelled?: () => boolean;
 	logger?: Logger;
 	now?: () => number;
 }
@@ -211,6 +214,14 @@ const REFUSAL_MESSAGES: Record<RefusalOp, string> = {
 };
 
 /** Errors that must stop the run: auth/network/config API errors, sync folder gone, … */
+/** The run was stopped from outside (plugin unloaded): nothing more is done. */
+export class SyncCancelled extends Error {
+	readonly fatal = true;
+	constructor() {
+		super("sync stopped: the plugin is being unloaded");
+	}
+}
+
 function isFatal(e: unknown): boolean {
 	return (e as { fatal?: boolean } | null)?.fatal === true;
 }
@@ -288,9 +299,12 @@ export class SyncEngine {
 			return this.report;
 		}
 		try {
+			this.stopIfCancelled();
 			await this.finishPendingRenames();
 			this.state.applyHints();
+			this.stopIfCancelled();
 			await this.repairFileLinks();
+			this.stopIfCancelled();
 			await this.snapshotLocal();
 			// absorb renames that happened while we were listing
 			if (this.state.applyHints() > 0) await this.snapshotLocal();
@@ -302,22 +316,33 @@ export class SyncEngine {
 					reason: "BookStack pages must be inside a book: Shelf/Book/Note.md or Shelf/Book/Chapter/Note.md",
 				});
 			}
+			this.stopIfCancelled();
 			await this.snapshotRemote();
 
 			this.initLegacyEntries();
+			this.stopIfCancelled();
 			await this.detectLocalMoves();
+			this.stopIfCancelled();
 			await this.findParked();
 
 			for (const e of this.sortedEntries()) await this.reconcileEntry(e);
+			this.stopIfCancelled();
 			await this.executeDeletions();
+			this.stopIfCancelled();
 			await this.createFromRemote();
+			this.stopIfCancelled();
 			await this.createFromLocal();
 			for (const e of this.deferred) await this.guarded(e.path, () => this.retryDeferred(e));
+			this.stopIfCancelled();
 			await this.retryPostponedDeletions();
 			// once everything is paired and created: names with "#" renamed to the linkable "＃"
+			this.stopIfCancelled();
 			await this.renameForLinks();
+			this.stopIfCancelled();
 			await this.relink();
+			this.stopIfCancelled();
 			await this.stampIds();
+			this.stopIfCancelled();
 			await this.findGoneTargets();
 			this.pruneRefusals();
 
@@ -405,7 +430,12 @@ export class SyncEngine {
 	}
 
 	/** Run one item operation; record non-fatal errors and continue, rethrow fatal ones. */
+	private stopIfCancelled(): void {
+		if (this.opts.isCancelled?.()) throw new SyncCancelled();
+	}
+
 	private async guarded(path: string, fn: () => Promise<void>): Promise<void> {
+		this.stopIfCancelled();
 		try {
 			await fn();
 		} catch (e) {
@@ -464,24 +494,12 @@ export class SyncEngine {
 
 	private unsupportedNotes: string[] = [];
 
-	private ignoreRes: RegExp[] | null = null;
+	private ignoredName: ((name: string) => boolean) | null = null;
 
-	/** Name-level glob match against the ignore list (`*` and `?` wildcards, case-insensitive). */
+	/** Name-level match against the ignore list (shared rule: names.ts ignoreMatcher). */
 	private ignored(name: string): boolean {
-		this.ignoreRes ??= (this.opts.ignore ?? []).map(
-			(g) =>
-				new RegExp(
-					"^" +
-						g
-							.trim()
-							.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-							.replace(/\*/g, ".*")
-							.replace(/\?/g, ".") +
-						"$",
-					"i",
-				),
-		);
-		return this.ignoreRes.some((re) => re.test(name));
+		this.ignoredName ??= ignoreMatcher(this.opts.ignore ?? []);
+		return this.ignoredName(name);
 	}
 
 	private async snapshotRemote(): Promise<void> {
