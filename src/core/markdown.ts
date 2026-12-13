@@ -12,8 +12,11 @@
  *   fence of the same kind and at least the same length — or the end of the note if none;
  * - inline code: a run of backticks up to the next run of the same length on the line.
  */
-export function maskCode(text: string, fill = " "): string {
+export function maskCode(text: string, fill = " ", inlineEnd = fill): string {
 	const blank = (s: string) => s.replace(/[^\n]/g, fill);
+	// inline code: its last character can be told apart (`inlineEnd`) — what follows a code span
+	// is read as if after a space by Obsidian's tag parser
+	const blankInline = (s: string) => blank(s.slice(0, -1)) + inlineEnd;
 	let fence: string | null = null;
 	const lines = text.split("\n").map((line) => {
 		const m = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
@@ -23,7 +26,7 @@ export function maskCode(text: string, fill = " "): string {
 				fence = m[1];
 				return blank(line);
 			}
-			return maskInlineCode(line, blank);
+			return maskInlineCode(line, blankInline);
 		}
 		if (m && m[1][0] === fence[0] && m[1].length >= fence.length && m[2].trim() === "") fence = null;
 		return blank(line);

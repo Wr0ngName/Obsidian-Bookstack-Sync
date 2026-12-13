@@ -119,16 +119,19 @@ export function toApiTags(tokens: string[], names: TagNames | undefined): ApiTag
 
 /**
  * The text scanned for hashtags: code, HTML comments, [[wikilinks]] and link targets blanked
- * (same length) with a character that is neither a space nor a mark, so blanked text never
- * makes what follows it a tag either ("`x`#a" is not a tag in Obsidian, nor "]]#a").
+ * (same length) with a character that is neither a space nor a mark, so nothing inside them is
+ * a tag. Right AFTER a code span or a link, Obsidian does start a tag ("`x`#a", "[[N]]#a",
+ * "[x](N.md)#a" are tags — checked in a real Obsidian, test/e2e/specs/tags.e2e.ts): those end
+ * with a space.
  */
 function tagScanText(body: string): string {
 	const fill = "\u0001";
 	const blank = (m: string) => m.replace(/[^\n]/g, fill);
-	return maskCode(body, fill)
+	const inline = (m: string) => blank(m.slice(0, -1)) + " ";
+	return maskCode(body, fill, " ")
 		.replace(/<!--[\s\S]*?-->/g, blank) // Obsidian ignores tags in HTML comments (not in %% comments)
-		.replace(/\[\[[^\n]+?\]\](?!\])/g, blank) // [[#Heading]], [[Note|#x]] are links, not tags
-		.replace(/\]\([^)\n]*\)/g, (m) => "]" + blank(m.slice(1))); // [text](#heading) is a link, not a tag
+		.replace(/\[\[[^\n]+?\]\](?!\])/g, inline) // [[#Heading]], [[Note|#x]] are links, not tags
+		.replace(/\]\([^)\n]*\)/g, (m) => "]" + inline(m.slice(1))); // [text](#heading) is a link, not a tag
 }
 
 function inlineTokens(body: string): string[] {

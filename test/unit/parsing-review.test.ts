@@ -15,10 +15,12 @@ describe("tags", () => {
 	it("[[#Heading]] and [[Note|#x]] are links, not tags; a tag next to a link still is one", () => {
 		expect(names("See [[#Setup]] and [[Note#Part|#alias]] [[Other]] #real")).toEqual(["real"]);
 		expect(names("[#bracketed] text")).toEqual(["bracketed"]); // "[" before "#" still makes a tag
+		// right after a link, "#" starts a tag in Obsidian (verified in tags.e2e.ts)
+		expect(names("[[Intro]]#afterlink [x](Intro.md)#aftermd")).toEqual(["afterlink", "aftermd"]);
 	});
 
-	it("code next to a hashtag does not make it a tag (`x`#a), code never holds tags", () => {
-		expect(names("`code`#notatag #yes")).toEqual(["yes"]);
+	it("code never holds tags; right after a code span, '#' starts one (as in Obsidian)", () => {
+		expect(names("`#incode`#aftercode #yes")).toEqual(["aftercode", "yes"]);
 		expect(names("``a ` b`` #after")).toEqual(["after"]); // double-backtick code with a backtick inside
 		expect(names("```\n#incode\n```\n#out")).toEqual(["out"]);
 		expect(names("  ```js\n#indented\n  ```\n#out")).toEqual(["out"]); // fence inside a list

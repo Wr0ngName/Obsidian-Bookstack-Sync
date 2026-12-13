@@ -28,7 +28,7 @@ A full code review of 1.1.1, with a regression test for every fix (most against 
 - On phones, configuration problems are shown once as a notice (there is no status bar). The permissions dialog checks the connection settings first.
 
 **Text read and written exactly**
-- `[[#Heading]]` and `[[Note|#alias]]` are links, no longer sent as tags; "`code`#x" is not a tag; tags named like `#constructor` or `#__proto__` work.
+- `[[#Heading]]` and `[[Note|#alias]]` are links, no longer sent as tags; a tag written right after a link (`[[Note]]#x`, `[text](Note.md)#x`) is now sent, as Obsidian counts it (checked in a real Obsidian); tags named like `#constructor` or `#__proto__` work.
 - A BookStack page starting with `---` lines is kept as text, not turned into note properties.
 - A last line `Tags:` without tags is kept as text. Quoted (`tags: "a, b"`) and empty (`tags: null`) tags properties are read correctly.
 - `![[image.png\|300]]` in tables, links with escaped brackets in their text, and BookStack image addresses with parentheses now work.
