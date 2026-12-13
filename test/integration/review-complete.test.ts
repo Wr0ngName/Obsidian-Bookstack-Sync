@@ -67,7 +67,10 @@ describe("links rewritten by Obsidian are not edits", () => {
 		await ctx.sync("pull");
 		await ctx.sync("pull");
 		const text = await ctx.vault.read("Shelf/Book A/Zed linker.md");
-		expect(text).toBe("See [[Renamed target]].\n");
+		// Obsidian's rewrite, taken as is — or, when BookStack itself touched the linking page on the
+		// rename (some versions do), BookStack's text: either way a link to the renamed note
+		expect(text).toMatch(/^See \[\[Renamed target(\|Target)?\]\]\.\n$/);
+		expect(ctx.conflicts).toEqual([]);
 		expect((await ctx.state()).getByPath("Shelf/Book A/Zed linker.md")!.hash).toBe(hashText(text)); // in sync, as it is
 		const get = vi.spyOn(ctx.api, "getPageContent");
 		expect(changes(await ctx.sync("pull"))).toBe(0);
