@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.3
 
 From a risk analysis of real use (docs/RISKS.md), each risk tested in a real Obsidian or against a real BookStack.
 
