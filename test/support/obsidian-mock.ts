@@ -412,8 +412,17 @@ export class App {
 	workspace = new Workspace();
 	fileManager = new FileManager(this.vault);
 	secretStorage = new SecretStorage();
+	/** Obsidian's per-device, per-vault local storage (a new App = another device). */
+	private localStore = new Map<string, unknown>();
 	constructor() {
 		this.fileManager.metadataCache = this.metadataCache;
+	}
+	loadLocalStorage(key: string): unknown {
+		return this.localStore.has(key) ? this.localStore.get(key) : null;
+	}
+	saveLocalStorage(key: string, data: unknown): void {
+		if (data === null) this.localStore.delete(key);
+		else this.localStore.set(key, data);
 	}
 }
 

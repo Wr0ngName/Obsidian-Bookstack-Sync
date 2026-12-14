@@ -249,7 +249,9 @@ describe("plugin end-to-end", () => {
 		expect(plugin.syncState.size).toBe(5);
 		const adapter = app.vault.adapter as unknown as { files: Map<string, string> };
 		expect(adapter.files.has(`${MANIFEST.dir}/bookstack-sync.v1-backup.json`)).toBe(true);
-		expect(JSON.parse(adapter.files.get(`${MANIFEST.dir}/bookstack-sync.json`)!).version).toBe(2);
+		// migrated into this device's own sync data file (the shared v1 file is left as it was)
+		const own = [...adapter.files.keys()].find((k) => /\/bookstack-sync\.[0-9a-f-]{36}\.json$/.test(k))!;
+		expect(JSON.parse(adapter.files.get(own)!).version).toBe(2);
 	});
 
 	it("uploads a linked file through the Obsidian adapter (metadataCache, readBinary, requestUrl multipart)", async () => {
@@ -475,6 +477,29 @@ describe("plugin end-to-end", () => {
 		expect(plugin.syncState.vanished.size + plugin.syncState.appeared.size).toBe(0);
 	});
 
+	it("each device keeps its own sync data; data shared by an earlier version is adopted without ever deleting a note missing here", async () => {
+		const seed = await seedRemote(api, "Shelf");
+		await start(settings());
+		await within(plugin.syncNow());
+		const files = () => (app.vault.adapter as unknown as { files: Map<string, string> }).files;
+		const ownOf = (m: Map<string, string>) => [...m.keys()].filter((k) => /\/bookstack-sync\.[0-9a-f-]{36}\.json$/.test(k));
+		const own = ownOf(files());
+		expect(own).toHaveLength(1);
+		expect(files().has(`${MANIFEST.dir}/bookstack-sync.json`)).toBe(false); // nothing written for other devices to pick up
+		// another device: Obsidian Sync has copied the plugin folder (this device's file, and the
+		// shared file an earlier version left), but only one of the two notes so far
+		const data = files().get(own[0])!;
+		await start(settings(), {
+			"Shelf/Book A/Intro.md": app.vault.text("Shelf/Book A/Intro.md")!,
+			[own[0]]: data,
+			[`${MANIFEST.dir}/bookstack-sync.json`]: data,
+		});
+		await within(plugin.syncNow());
+		expect((await api.listPages()).map((p) => p.id).sort()).toEqual([seed.p1.id, seed.p2.id].sort()); // nothing deleted
+		expect(app.vault.text("Shelf/Book A/Chapter 1/Details.md")).toBe("Chapter page body\n"); // downloaded, the same note
+		expect(ownOf(files())).toHaveLength(2); // the other device's file (copied, never read here) and this one's
+	});
+
 	it("unloading the plugin during a sync stops it: nothing more is done, nothing is shown", async () => {
 		await seedRemote(api, "Shelf");
 		await start(settings());
@@ -496,12 +521,12 @@ describe("plugin end-to-end", () => {
 		await start(settings());
 		const write = app.vault.adapter.write.bind(app.vault.adapter);
 		app.vault.adapter.write = (async (p: string, data: string) => {
-			if (p.endsWith("bookstack-sync.json.tmp")) throw new Error("ENOSPC: no space left on device");
+			if (/bookstack-sync\.[^/]*json\.tmp$/.test(p)) throw new Error("ENOSPC: no space left on device");
 			return write(p, data);
 		}) as typeof app.vault.adapter.write;
 		notices.length = 0;
 		await within(plugin.syncNow());
-		expect(notices.join("\n")).toMatch(/could not save the sync data \(bookstack-sync\.json\): ENOSPC/);
+		expect(notices.join("\n")).toMatch(/could not save the sync data \(bookstack-sync\.[0-9a-f-]+\.json\): ENOSPC/);
 		app.vault.adapter.write = write;
 		await within(plugin.syncNow()); // can save again: syncs normally
 		expect(app.vault.text("Shelf/Book A/Intro.md")).toBeTruthy();

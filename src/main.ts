@@ -15,7 +15,10 @@ import { NoteStatus, noteStatus } from "./core/note-status";
 import { ignoreMatcher, isIgnoredPath, rebase } from "./core/names";
 import { BookStackSyncSettings, isInTargets, legacyTokenSecret, normalizeSettings } from "./settings";
 
-const STATE_FILE = "bookstack-sync.json";
+/** The sync data shared by all devices up to 1.1.2 (adopted once by each device, see loadStateFile). */
+const SHARED_STATE_FILE = "bookstack-sync.json";
+/** This device's id, kept in Obsidian's per-device local storage (never in the vault). */
+const DEVICE_KEY = "bookstack-sync-device";
 /** Name the API token secret gets in Obsidian's secret storage when moved out of data.json. */
 const TOKEN_SECRET_NAME = "bookstack-sync-token";
 
@@ -66,6 +69,7 @@ export default class BookStackSyncPlugin extends Plugin {
 
 	override async onload(): Promise<void> {
 		await this.loadSettings();
+		this.deviceId = this.loadDeviceId();
 		await this.loadStateFile();
 
 		this.scheduler = new SyncScheduler(
@@ -859,17 +863,52 @@ export default class BookStackSyncPlugin extends Plugin {
 
 	// =================================================================== state
 
+	private deviceId = "";
+
+	/** This device's id (created once): its sync data is its own, never another device's. */
+	private loadDeviceId(): string {
+		const known: unknown = this.app.loadLocalStorage(DEVICE_KEY);
+		if (typeof known === "string" && /^[A-Za-z0-9-]{8,64}$/.test(known)) return known;
+		const id =
+			typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+				? crypto.randomUUID()
+				: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+		this.app.saveLocalStorage(DEVICE_KEY, id);
+		return id;
+	}
+
+	/**
+	 * The sync data belongs to the device (as Syncthing's or Remotely Save's records do): what this
+	 * device last synced. The plugin's folder is copied between devices by Obsidian Sync: each
+	 * device keeps its own file there, and reads only its own.
+	 */
+	private stateFile(): string {
+		return `bookstack-sync.${this.deviceId}.json`;
+	}
+
 	private statePath(): string {
-		return normalizePath(`${this.manifest.dir}/${STATE_FILE}`);
+		return normalizePath(`${this.manifest.dir}/${this.stateFile()}`);
 	}
 
 	private async loadStateFile(): Promise<void> {
 		const a = this.app.vault.adapter;
-		const p = this.statePath();
-		const tmp = `${p}.tmp`;
+		let p = this.statePath();
 		let raw: string | null = null;
-		if (await a.exists(p)) raw = await a.read(p);
-		else if (await a.exists(tmp)) raw = await a.read(tmp); // crash between write and rename
+		let adopted = false;
+		const readFrom = async (path: string): Promise<string | null> => {
+			if (await a.exists(path)) return a.read(path);
+			if (await a.exists(`${path}.tmp`)) return a.read(`${path}.tmp`); // crash between write and rename
+			return null;
+		};
+		raw = await readFrom(p);
+		if (raw === null) {
+			// none of this device's own yet: the data shared by earlier versions (made here, or on
+			// another device — unknown): used, but a note missing here is not taken for deleted until
+			// a sync completes on this device
+			p = normalizePath(`${this.manifest.dir}/${SHARED_STATE_FILE}`);
+			raw = await readFrom(p);
+			adopted = raw !== null;
+		}
 		const res = loadState(raw);
 		if (res.corrupt && raw !== null) {
 			const backup = normalizePath(`${this.manifest.dir}/bookstack-sync.corrupt-${Date.now()}.json`);
@@ -880,6 +919,11 @@ export default class BookStackSyncPlugin extends Plugin {
 			const backup = normalizePath(`${this.manifest.dir}/bookstack-sync.v1-backup.json`);
 			if (!(await a.exists(backup))) await a.write(backup, raw);
 			this.logger.info(`migrated v1 sync database (${res.state.size} links kept); backup at ${backup}`);
+		}
+		if (adopted && res.state.size > 0) {
+			res.state.fromAnotherDevice = true;
+			res.state.dirty = true;
+			this.logger.info(`using the sync data shared by an earlier version (${res.state.size} links) as this device's own`);
 		}
 		this.syncState = res.state;
 	}
@@ -906,7 +950,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			.catch((e: unknown) => {
 				const msg = e instanceof Error ? e.message : String(e);
 				this.logger.error("could not save the sync data", e);
-				throw new Error(`could not save the sync data (${STATE_FILE}): ${msg}`);
+				throw new Error(`could not save the sync data (${this.stateFile()}): ${msg}`);
 			});
 		this.saveChain = save.catch(() => undefined); // the next save still runs after a failure
 		return save;
