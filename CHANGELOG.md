@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.3
+
+From a risk analysis of real use (docs/RISKS.md), each risk tested in a real Obsidian or against a real BookStack.
+
+- Fixed: with Obsidian Sync (or any tool that copies the `.obsidian` folder), a device could receive the plugin's sync data before all the notes, take the notes not copied yet for deleted, and delete their pages in BookStack — without asking when fewer than the deletion threshold. Each device now keeps its own sync data (as Syncthing and other sync tools do): a new device pairs its notes with their pages and downloads what is missing, never deleting. The sync data shared by earlier versions is taken over by each device, and until a sync completes there, a missing note is downloaded again, never deleted (a note you meant to delete just needs deleting again).
+- Fixed: a page saved in BookStack (by a colleague) at the very moment the sync was sending the same note was overwritten. The sync now checks just before sending; it becomes a conflict at the next sync.
+- Fixed: when the connection dropped right after an image was uploaded, the image could stay in BookStack unused, and a second copy was uploaded by the next sync. Such uploads are now noted and removed by the next sync.
+- Tests: the connection lost or BookStack failing at successive points of a sync (nothing duplicated or lost after the next one), pages written with BookStack's visual editor (never re-sent unless edited), a note with everything Obsidian users write (unchanged both ways), two devices sharing notes through Obsidian Sync, the new per-device sync data — in a real Obsidian, desktop and phone, and against a real BookStack.
+
 ## 1.1.2
 
 A full code review of 1.1.1, with a regression test for every fix (most against a real BookStack).

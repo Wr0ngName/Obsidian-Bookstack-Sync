@@ -115,7 +115,8 @@ When BookStack refuses an action, the sync goes on with everything else and noth
 
 ## Sync data
 
-- The links between notes and BookStack items, and what each side looked like at the last sync, are kept in `.obsidian/plugins/bookstack-sync/bookstack-sync.json` — not in your notes (unless you turn on *Keep the BookStack ID in each note*).
+- The links between notes and BookStack items, and what each side looked like at the last sync, are kept in the plugin folder, one file per device: `.obsidian/plugins/bookstack-sync/bookstack-sync.<device>.json` — not in your notes (unless you turn on *Keep the BookStack ID in each note*). The device is identified in Obsidian's own per-device storage, never in the vault.
+- **Several devices** (Obsidian Sync, or any tool that copies the vault): each device reads only its own sync data, even when the files of the others are copied to it. A device whose own data is not there yet (a new device) pairs its notes with their pages and downloads what is missing — it never takes a note that has not been copied yet for deleted. The single `bookstack-sync.json` of versions up to 1.1.2 is taken over by each device; until a sync completes on that device, a note missing there is downloaded again, never deleted.
 - **Reset sync state** (settings) forgets all links; the next sync re-pairs items by path and content, asking when they differ. It never deletes anything.
 - Installs of the plugin's earlier versions (before 1.0.0) are migrated automatically on first load; a backup is kept as `bookstack-sync.v1-backup.json` in the plugin folder. Migration never deletes anything.
 
@@ -124,7 +125,7 @@ When BookStack refuses an action, the sync goes on with everything else and noth
 Stable versions are on [GitHub releases](https://github.com/Wr0ngName/Obsidian-Bookstack-Sync/releases) and [GitLab releases](https://dev.web.wr0ng.name/wrongname/obsidian-bookstack-sync/-/releases); GitLab also has release candidates (`X.Y.Z-rc.N`, test builds).
 
 1. Download `bookstack-sync-<version>.zip` (or `main.js`, `manifest.json` and `styles.css`).
-2. Close Obsidian (or disable the plugin) and extract the zip into `<vault>/.obsidian/plugins/` (it contains a `bookstack-sync/` folder). Your settings (`data.json`) and sync data (`bookstack-sync.json`) are kept.
+2. Close Obsidian (or disable the plugin) and extract the zip into `<vault>/.obsidian/plugins/` (it contains a `bookstack-sync/` folder). Your settings (`data.json`) and sync data (`bookstack-sync.*.json`) are kept.
 3. Start Obsidian, enable **BookStack Sync** in *Settings → Community plugins*, and run **Sync now**.
 
 Requires Obsidian 1.13 or later, desktop or mobile.

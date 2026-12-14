@@ -322,6 +322,7 @@ export class SyncEngine {
 			await this.detectLocalMoves();
 			this.state.clearSeen();
 			this.stopIfCancelled();
+			await this.removeOrphans(); // left by a sync that lost its connection
 
 			for (const e of this.sortedEntries()) await this.reconcileEntry(e);
 			this.stopIfCancelled();
@@ -344,6 +345,16 @@ export class SyncEngine {
 			await this.findGoneTargets();
 			this.pruneRefusals();
 
+			if (this.restoredNotHere > 0) {
+				this.report.warnings.push(
+					`${this.restoredNotHere} item(s) missing in this vault were downloaded again, not deleted: the sync data came from another device (Obsidian Sync may still be copying notes). Delete them again if you meant to.`,
+				);
+			}
+			// a sync completed on this device: from now on its sync data is this device's own
+			if (this.state.fromAnotherDevice) {
+				this.state.fromAnotherDevice = false;
+				this.state.dirty = true;
+			}
 			if (this.report.errors.length === 0) this.state.lastSuccess = new Date(this.now()).toISOString();
 		} finally {
 			await this.checkpoint(true);
@@ -1233,6 +1244,9 @@ export class SyncEngine {
 		}
 	}
 
+	/** Items missing here not taken for deleted, the sync data coming from another device. */
+	private restoredNotHere = 0;
+
 	/** Items deleted (or about to be) by this run, across its deletion lists: the threshold is per sync. */
 	private deletedThisRun = 0;
 
@@ -1267,6 +1281,14 @@ export class SyncEngine {
 	private async localGone(e: Entry, r: RemoteNode, how = "deleted locally"): Promise<void> {
 		if (!this.canPush) {
 			this.forgetTree(e); // pull mirror: re-download
+			return;
+		}
+		if (this.state.fromAnotherDevice) {
+			// The sync data comes from another device: this note may just not have arrived here yet
+			// (Obsidian Sync still copying). Never a deletion: it is downloaded again (it is the same
+			// note when it arrives); a note really deleted here is deleted by a later sync.
+			this.forgetTree(e);
+			this.restoredNotHere++;
 			return;
 		}
 		if (e.type !== "page" && this.stillHoldsMovedItems(e, r)) {
@@ -1492,7 +1514,7 @@ export class SyncEngine {
 		const linksOnly = localChanged && !filesOnly && (await this.onlyLinksChanged(e, localText));
 
 		if (localChanged && !remoteChanged) {
-			if (this.canPush) await this.pushContent(e); // (the links' new text goes to BookStack)
+			if (this.canPush) await this.pushContent(e, r.rev); // as BookStack is in this sync (push only: also a change already reported)
 			else if (linksOnly) await this.adoptLocal(e, localText, localHash, l.mtime); // pull only: nothing to send
 			return;
 		}
@@ -1516,7 +1538,7 @@ export class SyncEngine {
 		if (localChanged && isRecordedRemote(e.rhash, rc.markdown, rc.tags)) {
 			// Only the revision moved (rename/move in BookStack): the text there is what we
 			// last synced, so this is a plain local edit — not a conflict.
-			if (this.canPush) await this.pushContent(e);
+			if (this.canPush) await this.pushContent(e, rc.rev);
 			return;
 		}
 		if (!localChanged) {
@@ -1747,19 +1769,12 @@ export class SyncEngine {
 		const pendingReplace: { rec: AssetRecord; path: string; data: Uint8Array; hash: string }[] = [];
 		const previousIds = new Set(previous.filter((a) => a.id !== 0).map((a) => `${a.kind}:${a.id}`));
 		const rollback = async () => {
-			// files uploaded for an update BookStack then refused: remove them again
-			for (const k of kept.values()) {
-				if (k.id === 0 || !k.owned || previousIds.has(`${k.kind}:${k.id}`)) continue;
-				try {
-					if (k.kind === "image") await this.api.deleteImage(k.id);
-					else await this.api.deleteAttachment(k.id);
-				} catch (err) {
-					if (isFatal(err)) throw err;
-					this.report.warnings.push(
-						`${e.path}: ${k.path} was uploaded for an update BookStack then refused, and could not be removed again (${(err as Error).message}): it stays in BookStack unused`,
-					);
-				}
-			}
+			// files uploaded for an update that then failed: remove them again. Noted first, so that if
+			// the removal fails too (connection lost), the next sync removes them
+			const uploaded = Array.from(kept.values()).filter((k) => k.id !== 0 && k.owned && !previousIds.has(`${k.kind}:${k.id}`));
+			for (const k of uploaded) this.state.orphans.push({ kind: k.kind, id: k.id });
+			if (uploaded.length) this.state.dirty = true;
+			await this.removeOrphans();
 		};
 		for (const ref of refs) {
 			if (replacements.has(ref.token)) continue;
@@ -1867,6 +1882,28 @@ export class SyncEngine {
 			this.state.dirty = true;
 		};
 		return { body: toRemoteMarkdown(body, replacements), commit, rollback };
+	}
+
+	/**
+	 * Remove the uploaded files no page uses (an update failed after they were sent). Gone
+	 * already or not ours to remove any more: forgotten. A lost connection stops here (fatal):
+	 * the rest is removed by a later sync.
+	 */
+	private async removeOrphans(): Promise<void> {
+		for (const o of [...this.state.orphans]) {
+			try {
+				if (o.kind === "image") await this.api.deleteImage(o.id);
+				else await this.api.deleteAttachment(o.id);
+			} catch (err) {
+				if (isFatal(err)) throw err;
+				if (!(err instanceof BookStackError && (err.kind === "not_found" || err.kind === "forbidden"))) {
+					this.report.warnings.push(`an unused ${o.kind} uploaded to BookStack could not be removed (${(err as Error).message}); tried again next sync`);
+					continue;
+				}
+			}
+			this.state.orphans = this.state.orphans.filter((x) => x !== o);
+			this.state.dirty = true;
+		}
 	}
 
 	private assetUsedElsewhere(e: Entry, a: AssetRecord): boolean {
@@ -2218,7 +2255,8 @@ export class SyncEngine {
 				this.report.warnings.push(`${e.path}: changed in BookStack while you were choosing — nothing applied, asked again`);
 				return;
 			}
-			if (!(await this.pushContent(e))) {
+			// (checked just above: not again, a mismatch here would read as a refusal)
+			if (!(await this.pushContent(e, null))) {
 				// BookStack refused the local version: keep it locally (still pending, retried on
 				// "Sync now"), but acknowledge the remote change so the conflict is not asked again
 				e.rev = rc.rev;
@@ -2411,7 +2449,21 @@ export class SyncEngine {
 	}
 
 	/** Returns false when BookStack refused (or a refusal is held): the local version stays as is. */
-	private async pushContent(e: Entry): Promise<boolean> {
+	/**
+	 * Send the note to its page. `expectedRev`: the BookStack revision this decision was made
+	 * against — if the page was saved in BookStack since (a colleague, while this sync ran),
+	 * nothing is sent: it is a conflict, asked at the next sync, never an overwrite. `null`: the
+	 * caller has just checked it (not again). (Not `undefined`: that would mean "the default".)
+	 */
+	private async pushContent(e: Entry, expectedRev: string | null | undefined = e.rev): Promise<boolean> {
+		if (expectedRev !== null && expectedRev !== undefined) {
+			const now = pageRev(await this.api.getPage(e.id));
+			if (now !== expectedRev) {
+				this.blocked.add(e.path);
+				this.report.warnings.push(`${e.path}: changed in BookStack while syncing — nothing sent; the next sync compares both versions`);
+				return false;
+			}
+		}
 		// Read fresh (stat before read): the baseline must describe exactly what was sent.
 		const st = await this.vault.stat(e.path);
 		const text = await this.vault.read(e.path);

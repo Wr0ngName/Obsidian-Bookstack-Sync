@@ -101,6 +101,14 @@ export interface StateData {
 	hints: RenameHint[];
 	lastSuccess?: string;
 	refusals?: Refusal[];
+	/**
+	 * This sync data was made on another device (adopted: shared by an earlier version, or copied
+	 * by a sync tool): until a sync completes here, a note missing in this vault may just not have
+	 * arrived yet — never taken for deleted.
+	 */
+	fromAnotherDevice?: boolean;
+	/** Files uploaded for an update that then failed, not removed yet (removed by the next sync). */
+	orphans?: { kind: "image" | "file"; id: number }[];
 	/** Notes Obsidian saw disappear / appear since the last sync (path → epoch ms): see noteVanished. */
 	vanished?: Record<string, number>;
 	appeared?: Record<string, number>;
@@ -114,6 +122,10 @@ export class StateStore {
 	private byKey = new Map<string, Entry>();
 	private byPath = new Map<string, Entry>();
 	hints: RenameHint[] = [];
+	/** See StateData.fromAnotherDevice: cleared once a sync completes on this device. */
+	fromAnotherDevice = false;
+	/** Uploaded files no page uses (their update failed, and so did their removal): removed by the next sync. */
+	orphans: { kind: "image" | "file"; id: number }[] = [];
 	lastSuccess?: string;
 	readonly refusals = new Map<string, Refusal>();
 	/**
@@ -129,6 +141,8 @@ export class StateStore {
 		if (data) {
 			for (const e of data.entries) this.add(e);
 			this.hints = [...(data.hints ?? [])];
+			this.fromAnotherDevice = data.fromAnotherDevice === true;
+			this.orphans = (data.orphans ?? []).filter((o) => o && (o.kind === "image" || o.kind === "file") && typeof o.id === "number");
 			this.lastSuccess = data.lastSuccess;
 			for (const [k, v] of Object.entries(data.vanished ?? {})) if (typeof v === "number") this.vanished.set(k, v);
 			for (const [k, v] of Object.entries(data.appeared ?? {})) if (typeof v === "number") this.appeared.set(k, v);
@@ -311,6 +325,8 @@ export class StateStore {
 			hints: this.hints,
 			lastSuccess: this.lastSuccess,
 			refusals: Array.from(this.refusals.values()),
+			...(this.orphans.length ? { orphans: this.orphans } : {}),
+			...(this.fromAnotherDevice ? { fromAnotherDevice: true } : {}),
 			...(this.vanished.size ? { vanished: Object.fromEntries(this.vanished) } : {}),
 			...(this.appeared.size ? { appeared: Object.fromEntries(this.appeared) } : {}),
 		};
@@ -420,6 +436,8 @@ export function loadState(raw: string | null): LoadResult {
 				hints: obj.hints ?? [],
 				lastSuccess: obj.lastSuccess,
 				refusals: Array.isArray(obj.refusals) ? obj.refusals : [],
+				orphans: Array.isArray(obj.orphans) ? obj.orphans : undefined,
+				fromAnotherDevice: obj.fromAnotherDevice === true,
 				vanished: isRecord(obj.vanished) ? obj.vanished : undefined,
 				appeared: isRecord(obj.appeared) ? obj.appeared : undefined,
 			}),
