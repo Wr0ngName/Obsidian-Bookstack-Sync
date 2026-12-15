@@ -766,6 +766,9 @@ export class SyncEngine {
 					this.report.warnings.push(
 						`${from}: an interrupted rename left it as "${p.tmp}", and both "${p.to}" and "${from}" are taken now: rename it by hand`,
 					);
+					// its note is under the temporary name: what is at its old name now is another
+					// file — never synced as this item (nor taken for deleted) until it is resolved
+					this.blocked.add(from);
 					continue;
 				}
 				try {
@@ -773,6 +776,7 @@ export class SyncEngine {
 				} catch (err) {
 					if (isFatal(err)) throw err;
 					this.report.warnings.push(`${from}: could not finish an interrupted rename (${(err as Error).message}); will retry`);
+					this.blocked.add(from); // its note is still under the temporary name: not deleted, retried next sync
 					continue;
 				}
 				to = dest;
@@ -1360,7 +1364,10 @@ export class SyncEngine {
 			}
 			if (e.type === "bookshelf" && pullName && sanitizeName(r.name) !== e.path) {
 				const newTop = sanitizeName(r.name);
-				if (newTop.toLowerCase() === e.path.toLowerCase() || !this.takenLower(newTop.toLowerCase())) {
+				// a top-level folder of that name may be anything of the user's (outside the shelves the
+				// sync lists): asked to the vault itself
+				const taken = this.takenLower(newTop.toLowerCase()) || (await this.vault.stat(newTop)) !== null;
+				if (newTop.toLowerCase() === e.path.toLowerCase() || !taken) {
 					const old = e.path;
 					await this.renameOnDisk(old, newTop);
 					this.targets.delete(old);

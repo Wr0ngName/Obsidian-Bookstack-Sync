@@ -38,7 +38,12 @@ function summary(name, map) {
 	console.log(`${name.padEnd(9)} lines ${pct("lines").padEnd(20)} branches ${pct("branches").padEnd(20)} functions ${pct("functions")}`);
 }
 
-const layers = process.argv.slice(2).map((a) => a.split("=")).filter(([, p]) => p && existsSync(p));
+const showUncovered = process.argv.includes("--uncovered");
+const layers = process.argv
+	.slice(2)
+	.filter((a) => a.includes("="))
+	.map((a) => a.split("="))
+	.filter(([, p]) => p && existsSync(p));
 const all = libCoverage.createCoverageMap({});
 console.log("Coverage of src/ (per layer, then combined)");
 for (const [name, p] of layers) {
@@ -51,3 +56,14 @@ const context = libReport.createContext({ dir: path.join(root, "coverage", "comb
 reports.create("text", { skipFull: false }).execute(context);
 reports.create("html").execute(context);
 reports.create("json-summary").execute(context);
+
+// --uncovered: every line no test ran, with its source, per file
+if (showUncovered) {
+	for (const f of all.files().sort()) {
+		const lines = all.fileCoverageFor(f).getUncoveredLines().map(Number).sort((a, b) => a - b);
+		if (lines.length === 0) continue;
+		const src = readFileSync(f, "utf8").split("\n");
+		console.log(`\n## ${path.relative(root, f).replace(/\\/g, "/")} — ${lines.length} line(s)`);
+		for (const n of lines) console.log(`${String(n).padStart(5)}  ${src[n - 1]?.trimEnd() ?? ""}`);
+	}
+}
