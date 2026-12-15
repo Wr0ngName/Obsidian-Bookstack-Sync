@@ -26,6 +26,7 @@ import {
 	exists,
 	finishSync,
 	isMobile,
+	lastReport,
 	modalText,
 	modify,
 	notices,
@@ -44,11 +45,7 @@ let ids: Awaited<ReturnType<typeof seed>>;
 const INTRO = "Shelf/Book A/Intro.md";
 
 /** What the last sync did (the plugin's own report). */
-const report = () =>
-	browser.executeObsidian(({ app }) => {
-		const r = (app as AnyApp).plugins.plugins["bookstack-sync"].lastReport;
-		return r as { pushed: number; pulled: number; createdLocal: number; createdRemote: number; conflicts: number; warnings: string[]; errors: { path: string; message: string }[] };
-	});
+const report = lastReport;
 const changed = async () => {
 	const r = await report();
 	return r.pushed + r.pulled + r.createdLocal + r.createdRemote;

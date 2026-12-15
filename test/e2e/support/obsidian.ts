@@ -122,3 +122,40 @@ export async function clickWhenStill(el: ChainablePromiseElement): Promise<void>
 export async function until(fn: () => Promise<boolean>, what: string, timeout = 20000): Promise<void> {
 	await browser.waitUntil(fn, { timeout, interval: 300, timeoutMsg: `timed out waiting for: ${what}` });
 }
+
+/** The plugin's report of its last sync (what "Show last sync report" lists). */
+export interface Report {
+	pushed: number;
+	pulled: number;
+	createdLocal: number;
+	createdRemote: number;
+	deletedLocal: number;
+	deletedRemote: number;
+	renamedOrMoved: number;
+	downloaded: number;
+	repairedLinks: number;
+	conflicts: number;
+	skippedDeletions: number;
+	errors: { path: string; message: string }[];
+	warnings: string[];
+	refused: { path: string; op: string; held?: boolean }[];
+	notSynced: { path: string; reason: string }[];
+}
+export const lastReport = () =>
+	browser.executeObsidian(({ app }) => JSON.parse(JSON.stringify((app as AnyApp).plugins.plugins["bookstack-sync"].lastReport)) as Report);
+
+/** The plugin's settings as they are now (a copy). */
+export const pluginSettings = () =>
+	browser.executeObsidian(({ app }) => JSON.parse(JSON.stringify((app as AnyApp).plugins.plugins["bookstack-sync"].settings)) as Record<string, AnyApp>);
+
+/** Restart the plugin as Obsidian does at start (after its last save), with its saved settings and sync data. */
+export async function restartPlugin(): Promise<void> {
+	await browser.executeObsidian(async ({ app }) => {
+		const plugins = (app as AnyApp).plugins;
+		const instance = plugins.plugins["bookstack-sync"];
+		await plugins.disablePlugin("bookstack-sync");
+		await instance.saveChain;
+		await plugins.enablePlugin("bookstack-sync");
+	});
+	await until(async () => (await browser.executeObsidian(({ app }) => !!(app as AnyApp).plugins.plugins["bookstack-sync"]?.syncState)) === true, "restarted");
+}

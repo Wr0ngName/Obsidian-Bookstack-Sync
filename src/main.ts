@@ -436,7 +436,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		const renamed: [string, string][] = [];
 		const moved: string[] = [];
 		const targets = s.syncTargets.map((t) => {
-			const placed = Object.prototype.hasOwnProperty.call(s.shelfFolders, t);
+			const placed = before.places.has(t);
 			const folder = rootAfterRename(before.shelfFolder(t), oldPath, newPath, isFolder);
 			if (folder === null) {
 				// not this folder: its location may have moved (even before the shelf folder exists)
@@ -547,21 +547,27 @@ export default class BookStackSyncPlugin extends Plugin {
 		);
 	}
 
+	/** A folder typed in the settings: its exact path ("" = vault root), or why it cannot be used. */
+	private typedFolder(input: string): { path: string } | { error: string } {
+		const norm = normalizeRoot(input);
+		if (norm === null) return { error: `"${input}" is not a valid folder path (no "..", no hidden folders).` };
+		if (norm === "") return { path: "" };
+		const match = this.app.vault.getAllLoadedFiles().find((f) => f instanceof TFolder && f.path.toLowerCase() === norm.toLowerCase());
+		return match ? { path: match.path } : { error: `Folder "${norm}" does not exist in this vault.` }; // exact casing
+	}
+
 	/** Validate and set the sync folder (from the settings tab). Returns an error message or null. */
 	async setSyncRoot(input: string): Promise<string | null> {
-		const norm = normalizeRoot(input);
-		if (norm === null) return `"${input}" is not a valid folder path (no "..", no hidden folders).`;
-		let root = norm;
-		if (root !== "") {
-			const match = this.app.vault
-				.getAllLoadedFiles()
-				.find((f) => f instanceof TFolder && f.path.toLowerCase() === root.toLowerCase());
-			if (!match) return `Folder "${root}" does not exist in this vault.`;
-			root = match.path; // exact casing
-		}
+		const typed = this.typedFolder(input);
+		if ("error" in typed) return typed.error;
+		const root = typed.path;
 		if (root === this.settings.syncRoot) return null;
+		const problem = new Layout(root, this.settings.shelfFolders).problem(this.settings.syncTargets);
+		if (problem) return problem.charAt(0).toUpperCase() + problem.slice(1) + ".";
 		if (this.scheduler.busy) return "A sync is running; try again when it has finished.";
 		this.settings.syncRoot = root;
+		// a shelf placed in what is now the sync folder is simply in the sync folder
+		for (const [shelf, parent] of Object.entries(this.settings.shelfFolders)) if (parent === root) delete this.settings.shelfFolders[shelf];
 		// Links are relative to the sync folder: if this points at different content, linked notes
 		// would look deleted. The next sync therefore confirms every deletion, whatever the threshold.
 		if (this.syncState.size > 0) this.settings.confirmNextDeletions = true;
@@ -579,16 +585,9 @@ export default class BookStackSyncPlugin extends Plugin {
 		if (!s.syncTargets.includes(shelf)) return `"${shelf}" is not a synced shelf.`;
 		let parent = s.syncRoot;
 		if (input.trim() !== "") {
-			const norm = normalizeRoot(input);
-			if (norm === null) return `"${input}" is not a valid folder path (no "..", no hidden folders).`;
-			parent = norm;
-			if (parent !== "") {
-				const match = this.app.vault
-					.getAllLoadedFiles()
-					.find((f) => f instanceof TFolder && f.path.toLowerCase() === parent.toLowerCase());
-				if (!match) return `Folder "${parent}" does not exist in this vault.`;
-				parent = match.path; // exact casing
-			}
+			const typed = this.typedFolder(input);
+			if ("error" in typed) return typed.error;
+			parent = typed.path;
 		}
 		const from = this.layout().shelfFolder(shelf);
 		const places = { ...s.shelfFolders };
@@ -707,7 +706,7 @@ export default class BookStackSyncPlugin extends Plugin {
 			onTargetRenamed: (from, to) => {
 				this.settings.syncTargets = this.settings.syncTargets.map((t) => (t === from ? to : t));
 				const places = this.settings.shelfFolders;
-				if (Object.prototype.hasOwnProperty.call(places, from)) {
+				if (this.layout().places.has(from)) {
 					places[to] = places[from]; // a shelf renamed in BookStack stays where its folder is
 					delete places[from];
 				}
@@ -794,17 +793,17 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		if (s.syncTargets.length === 0) return "no shelves selected";
 		// never sync against a missing folder: every note would look deleted
-		const placed = (t: string) => Object.prototype.hasOwnProperty.call(s.shelfFolders, t);
-		if (s.syncRoot !== "" && s.syncTargets.some((t) => !placed(t)) && !this.isFolder(s.syncRoot)) {
+		const layout = this.layout();
+		if (s.syncRoot !== "" && s.syncTargets.some((t) => !layout.places.has(t)) && !this.isFolder(s.syncRoot)) {
 			return `sync folder "${s.syncRoot}" not found — nothing was synced`;
 		}
 		for (const t of s.syncTargets) {
-			const where = placed(t) ? s.shelfFolders[t] : "";
+			const where = layout.places.get(t) ?? "";
 			if (where !== "" && !this.isFolder(where)) {
 				return `folder "${where}" (where shelf "${t}" is) not found — nothing was synced; move the shelf's folder back or change its location in the plugin settings`;
 			}
 		}
-		return this.layout().problem(s.syncTargets);
+		return layout.problem(s.syncTargets);
 	}
 
 	/** What the status bar's ⚠ stands for. */

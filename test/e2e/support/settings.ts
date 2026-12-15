@@ -1,5 +1,6 @@
 /** The plugin's settings tab, as the user opens it: its own window on desktop, the app's window on phones. */
 import { $, browser } from "@wdio/globals";
+import { clickWhenStill } from "./obsidian";
 
 type AnyApp = any;
 let mainWindow = "";
@@ -24,7 +25,11 @@ export async function openPluginSettings(): Promise<void> {
 export async function closeSettings(): Promise<void> {
 	await browser.switchToWindow(mainWindow);
 	await browser.executeObsidian(({ app }) => (app as AnyApp).setting.close());
+	if (settingsWindow !== mainWindow) await browser.waitUntil(async () => (await browser.getWindowHandles()).length === 1, { timeout: 10000 });
 }
+
+export const toMainWindow = () => browser.switchToWindow(mainWindow);
+export const toSettingsWindow = () => browser.switchToWindow(settingsWindow);
 
 /** Run checks in the main window (the plugin, the vault), then come back to the settings. */
 export async function inMainWindow<T>(fn: () => Promise<T>): Promise<T> {
@@ -37,27 +42,20 @@ export async function inMainWindow<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** Notices shown in the settings window (Obsidian shows them in the window you are in). */
-export const settingsNotices = async () =>
-	(await browser.execute(() => [...document.querySelectorAll(".notice")].map((n) => n.textContent ?? ""))).join("\n");
+export async function settingsNotices(): Promise<string> {
+	await browser.switchToWindow(settingsWindow);
+	return (await browser.execute(() => [...document.querySelectorAll(".notice")].map((n) => n.textContent ?? ""))).join("\n");
+}
 
-/** Type into a text field of the settings and leave it (applied on "change", like Enter or leaving the field). */
+/** Type into a text field of the settings with the keyboard, as a person does, and press Enter (applied then). */
 export async function typeInto(selector: string, value: string): Promise<void> {
-	await $(selector).waitForExist({ timeout: 10000 });
-	// found and changed in one step: the tab is redrawn when the shelves it lists change
-	await browser.execute(
-		(sel, v) => {
-			const el = (
-				sel.startsWith("/")
-					? document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
-					: document.querySelector(sel)
-			) as HTMLInputElement;
-			el.scrollIntoView({ block: "center" });
-			el.value = v;
-			el.dispatchEvent(new Event("change"));
-		},
-		selector,
-		value,
-	);
+	const input = $(selector);
+	await input.waitForExist({ timeout: 10000 });
+	await input.scrollIntoView({ block: "center" });
+	await clickWhenStill(input);
+	await browser.keys(["Control", "a"]); // select what is there
+	await browser.keys(value === "" ? ["Backspace"] : [...value]);
+	await browser.keys(["Enter"]);
 }
 
 /** The text field of a setting, by the setting's name (no single quote in it). */

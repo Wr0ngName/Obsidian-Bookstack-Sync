@@ -5,27 +5,15 @@
  */
 import { $, browser, expect } from "@wdio/globals";
 import { bs, listPages, seed, wipe } from "../support/bookstack";
-import { clickModalButton, clickWhenStill, modalText, notices, openNote, setSetting, syncNow, until } from "../support/obsidian";
+import { clickModalButton, clickWhenStill, lastReport, modalText, notices, openNote, pluginSettings, restartPlugin, setSetting, syncNow, until } from "../support/obsidian";
 import { closeSettings, inMainWindow, openPluginSettings, settingsNotices, typeInto } from "../support/settings";
 
 type AnyApp = any;
 const SYNC_FOLDER = 'input[placeholder="(vault root)"]';
 let ids: Awaited<ReturnType<typeof seed>>;
 
-const settings = () => browser.executeObsidian(({ app }) => ({ ...(app as AnyApp).plugins.plugins["bookstack-sync"].settings }));
-const report = () => browser.executeObsidian(({ app }) => (app as AnyApp).plugins.plugins["bookstack-sync"].lastReport as { errors: unknown[]; createdLocal: number; createdRemote: number; deletedLocal: number; deletedRemote: number } | null);
-
-/** Restart the plugin (as Obsidian does at start), after its last save. */
-async function restartPlugin(): Promise<void> {
-	await browser.executeObsidian(async ({ app }) => {
-		const plugins = (app as AnyApp).plugins;
-		const instance = plugins.plugins["bookstack-sync"];
-		await plugins.disablePlugin("bookstack-sync");
-		await instance.saveChain;
-		await plugins.enablePlugin("bookstack-sync");
-	});
-	await until(async () => (await browser.executeObsidian(({ app }) => !!(app as AnyApp).plugins.plugins["bookstack-sync"]?.syncState)) === true, "restarted");
-}
+const settings = pluginSettings;
+const report = lastReport;
 
 describe("user actions (real Obsidian)", () => {
 	before(async () => {

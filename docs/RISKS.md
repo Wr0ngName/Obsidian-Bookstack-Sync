@@ -35,11 +35,12 @@ Obsidian, desktop + phone), X upgrade check. ✅ covered · ⚠ partly · ❌ no
 | D2 | A note deleted on one side, edited on the other | 4 | 3 | 12 | ✅ I deletion |
 | D3 | Second device with Obsidian Sync: the plugin's sync data arrives before (some of) the notes → the notes look deleted | 4 | 3 | 12 | ✅ I devices, plugin · E risks — **was a bug** (pages deleted without asking), fixed: each device keeps its own sync data |
 | D4 | The sync folder renamed or missing (other program, partial sync) | 4 | 2 | 8 | ✅ I plugin-sync-folder, sync-folder |
-| D5 | A note moved out of the synced shelves (rule: leaves BookStack) | 3 | 3 | 9 | ✅ I sync-folder, review-matrix · E review, roles |
+| D5 | A note moved out of the synced shelves (rule: leaves BookStack) | 3 | 3 | 9 | ✅ I sync-folder, review-matrix · E review, roles, locations (from and to a shelf placed elsewhere) |
 | D6 | Moves and renames done outside Obsidian (file manager, git) | 3 | 3 | 9 | ✅ I structure, review-complete |
 | D7 | A note deleted, another with the same text created later (templates) | 3 | 3 | 9 | ✅ I review-complete, review-matrix · E review |
 | D8 | Container deleted while its contents were moved elsewhere | 4 | 2 | 8 | ✅ I container-deletions |
-| D9 | A shelf folder moved or renamed in the file explorer (or a folder holding it) taken for a deleted shelf | 4 | 3 | 12 | ✅ U rooted-vault · E locations (followed: nothing changes in BookStack) |
+| D9 | A shelf folder moved or renamed in the file explorer (or a folder holding it, or the sync folder at the same time) taken for a deleted shelf | 4 | 3 | 12 | ✅ U rooted-vault · E locations (followed: nothing changes in BookStack; after a restart too) |
+| D13 | Notes in a shelf placed elsewhere: created, edited (also Live mode), deleted, moved to another shelf, the whole shelf folder deleted (must ask) | 4 | 3 | 12 | ✅ I locations · E locations |
 | D10 | A shelf placed outside the sync folder, its location missing (settings from another device, renamed outside Obsidian) → its notes look deleted | 4 | 2 | 8 | ✅ U rooted-vault (stops mid-sync) · E locations (paused, said) |
 | D11 | A shelf folder moved inside another shelf's folder: whose notes are they? | 4 | 2 | 8 | ✅ U rooted-vault · E locations (refused in the settings; paused, said; moved back: nothing deleted) |
 | D12 | A folder in the sync folder named like a shelf placed elsewhere taken for that shelf | 3 | 2 | 6 | ✅ U rooted-vault · I locations (never synced, never deleted) |
