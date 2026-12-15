@@ -1364,7 +1364,8 @@ export class SyncEngine {
 			}
 			if (e.type === "bookshelf" && pullName && sanitizeName(r.name) !== e.path) {
 				const newTop = sanitizeName(r.name);
-				// a top-level folder of that name may be anything of the user's (outside the shelves the
+				this.vault.followShelf?.(e.path, newTop); // the renamed folder stays where the shelf is
+				// a folder of that name next to it may be anything of the user's (outside the shelves the
 				// sync lists): asked to the vault itself
 				const taken = this.takenLower(newTop.toLowerCase()) || (await this.vault.stat(newTop)) !== null;
 				if (newTop.toLowerCase() === e.path.toLowerCase() || !taken) {

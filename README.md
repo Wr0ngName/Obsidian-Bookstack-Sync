@@ -20,7 +20,7 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 
 | | |
 |---|---|
-| ![A synced note with its status in the status bar](https://raw.githubusercontent.com/Wr0ngName/Obsidian-Bookstack-Sync/main/docs/screenshots/note.png) | ![The plugin settings](https://raw.githubusercontent.com/Wr0ngName/Obsidian-Bookstack-Sync/main/docs/screenshots/settings.png) |
+| ![A synced note with its status in the status bar; the synced shelf folder has a mark in the file explorer](https://raw.githubusercontent.com/Wr0ngName/Obsidian-Bookstack-Sync/main/docs/screenshots/note.png) | ![The plugin settings](https://raw.githubusercontent.com/Wr0ngName/Obsidian-Bookstack-Sync/main/docs/screenshots/settings.png) |
 
 ## Quick start
 
@@ -31,6 +31,8 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 5. **Sync** — click the BookStack item in the status bar, or run **Sync now** from the command palette. Choose *Live* mode to sync automatically after edits and every few minutes.
 
 > Tip: set a **Sync folder** (e.g. `BookStack/`) to keep your wiki in one folder of a larger vault. Nothing outside it is ever synced, renamed, moved or deleted.
+>
+> Shelves can also live anywhere else in your vault, each in its own place: give a shelf a **Location** in the settings (optional), or simply move its folder in the file explorer — the sync follows. Every synced shelf folder carries a small mark in the file explorer, so you always see what syncs.
 
 ## How your vault maps to BookStack
 
@@ -43,6 +45,7 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
         <Page>.md                    → page in the chapter
 ```
 
+- A shelf can sit somewhere else than the sync folder (its **Location**): `Work/Projects/<Shelf>/…` — the rest is the same.
 - Only Markdown notes become pages. Folders without notes (e.g. `_attachments`) never become books or chapters.
 - A note placed where BookStack cannot have it (directly in a shelf folder, or deeper than a chapter) is not synced — the plugin says so as soon as you put it there.
 - Names that cannot be file names keep their exact BookStack name; locally, `\ / : * ? " < > |` become `_`, and `#` becomes the look-alike `＃` (Obsidian cannot link to a name with `#`).
@@ -64,7 +67,7 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 | Deletion safety threshold | Above this many deletions in one sync, ask first. |
 | Download limit | Images and files larger than this stay BookStack links (0 = never download). |
 | Keep the BookStack ID in each note | Optional: adds `bookstack: page/123` to each synced note, so a note is recognised for certain after it was moved outside Obsidian and edited, or if the plugin's sync data is lost. Off by default. |
-| Sync folder / shelves | Where your shelves live, and which ones sync. |
+| Sync folder / shelves | Where your shelves live (one sync folder, and optionally a location per shelf), and which ones sync. |
 | Ignored files and folders | Never synced (default `*.excalidraw.md`). |
 
 ## Commands
@@ -78,7 +81,7 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 - Connects **only to the BookStack server you configure**, with your API token, to read and write the shelves you select.
 - No telemetry, no analytics, no third-party services.
 - The token secret is kept in Obsidian's secret storage on each device, outside the vault (it does not travel with Obsidian Sync, git or backups).
-- Writes in your vault only inside the sync folder, plus downloaded images and files in your attachment folder.
+- Writes in your vault only inside the synced shelves' folders, plus downloaded images and files in your attachment folder.
 
 ## Limitations
 
@@ -91,11 +94,13 @@ BookStack Sync mirrors your [BookStack](https://www.bookstackapp.com/) shelves, 
 
 **Will installing or updating change my notes?** No note is rewritten and no page is re-sent just because of a new version; new behaviour applies to a note the next time it is edited. When an update does need to touch notes (e.g. repairing links), the sync notice says how many.
 
-**Can I use it on several devices?** Yes. Enter the token secret once on each device. If you sync the `.obsidian` folder between devices, the plugin's sync data travels too: let one device sync at a time (e.g. *Live* mode on one, *Manual* on the others). *Keep the BookStack ID in each note* additionally lets any device recognise every note for certain.
+**Can I use it on several devices?** Yes. Enter the token secret once on each device. Each device keeps its own sync data, so a new device, or one receiving notes through Obsidian Sync, pairs its notes with their pages and never takes a note not copied yet for deleted. *Keep the BookStack ID in each note* additionally lets any device recognise every note for certain.
 
 **What happens if I rename or move a note?** The page is renamed or moved in BookStack (links to it keep working: BookStack links use permanent IDs). The same goes the other way.
 
-**And if I move a note out of the synced shelves?** Out of the sync folder, or into a folder that is not a selected shelf: nothing syncs it there, so its page leaves BookStack, like a deletion (recycle bin, large numbers ask first). The note itself stays exactly as it is.
+**And if I move a note out of the synced shelves?** Into any folder that is not a selected shelf: nothing syncs it there, so its page leaves BookStack, like a deletion (recycle bin, large numbers ask first). The note itself stays exactly as it is.
+
+**Can my shelves be in different folders?** Yes. A shelf is in the sync folder unless you give it a *Location* (settings → Synced shelves), or move its folder elsewhere in the file explorer: the sync follows the folder, and nothing changes in BookStack. A shelf's folder keeps the shelf's name, and cannot be inside another shelf's folder (the sync stops and says so).
 
 **I deleted a lot of notes by mistake.** If the deletion was above the safety threshold, the plugin asked before deleting anything in BookStack. Otherwise the pages are in BookStack's recycle bin, and your notes in your trash.
 

@@ -4,7 +4,7 @@ How the plugin behaves in every case. For an overview and a quick start, see the
 
 ## Vault layout
 
-The shelves are folders directly inside the **sync folder** (setting; empty = vault root). Nothing outside the sync folder is ever synced, renamed, moved or deleted.
+The shelves are folders directly inside the **sync folder** (setting; empty = vault root), or wherever you placed them (see [Shelf locations](#shelf-locations)). Nothing outside the shelves' folders is ever synced, renamed, moved or deleted.
 
 ```
 <Shelf>/                           → shelf
@@ -23,8 +23,21 @@ The shelves are folders directly inside the **sync folder** (setting; empty = va
 
 - Paths are tracked relative to the sync folder, so renaming or moving it (or a folder containing it) in Obsidian is followed without any re-sync.
 - If the folder is missing (renamed outside Obsidian, not created yet), syncing pauses with a message instead of treating every note as deleted.
-- **Moving a note or folder out** of the synced shelves — out of the sync folder, or into any folder that is not a selected shelf (inside the sync folder or not) — removes it from BookStack, exactly like deleting it: nothing syncs it where it is now. The local copy is never touched. Same safety rules as deletions (threshold, confirmation); if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page (the old one is in BookStack's recycle bin). Deselecting a shelf or changing the sync folder setting never deletes anything.
+- **Moving a note or folder out** of the synced shelves — into any folder that is not a selected shelf (inside the sync folder or not) — removes it from BookStack, exactly like deleting it: nothing syncs it where it is now. The local copy is never touched. Same safety rules as deletions (threshold, confirmation); if the page was edited in BookStack meanwhile it is restored instead. Moving it back later creates a new page (the old one is in BookStack's recycle bin). Deselecting a shelf or changing the sync folder setting never deletes anything.
 - **Moving a dedicated BookStack vault into another vault** without re-uploading: close Obsidian; move the shelf folders (and the images they use) into a folder of the target vault, e.g. `BookStack/`; copy the old vault's `.obsidian/plugins/bookstack-sync/` folder into the target vault's `.obsidian/plugins/`; open the target vault, set **Sync folder** to `BookStack`, run **Sync now**. Nothing is transferred: everything is re-linked in place.
+
+## Shelf locations
+
+Optional: by default every shelf is in the sync folder; a shelf can be anywhere else in the vault.
+
+- **Location of "<shelf>"** (settings → Synced shelves, under each selected shelf): the folder its shelf folder is in. Empty = the sync folder; `/` = the vault root. Changing it moves the shelf folder there, exactly like moving it in the file explorer.
+- **Moving a shelf folder** in the file explorer (or a folder that holds it) is followed: the shelf keeps syncing from its new place, nothing changes in BookStack, and a notice says where it now syncs from. Moved back into the sync folder, it is in the sync folder again.
+- **Renaming a shelf folder** renames the shelf in BookStack, wherever the folder is; a shelf renamed in BookStack renames its folder where it is.
+- A shelf's folder always has the shelf's name. In the sync folder, a folder named like a shelf placed elsewhere is not that shelf: it is not synced (and never deleted).
+- A shelf's folder cannot be inside another shelf's folder: the setting refuses it, and if a folder is moved there, syncing pauses with a message until it is moved out (nothing is deleted).
+- If a shelf's location is missing (renamed outside Obsidian, or settings from another device), syncing pauses with a message, as for a missing sync folder.
+- Notes move between shelves in different places like anywhere else (the page changes book), and links between them work as usual.
+- **The mark**: every synced shelf folder has a small mark next to its name in the file explorer, wherever it is.
 
 ## Content
 

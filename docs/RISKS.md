@@ -39,6 +39,10 @@ Obsidian, desktop + phone), X upgrade check. ✅ covered · ⚠ partly · ❌ no
 | D6 | Moves and renames done outside Obsidian (file manager, git) | 3 | 3 | 9 | ✅ I structure, review-complete |
 | D7 | A note deleted, another with the same text created later (templates) | 3 | 3 | 9 | ✅ I review-complete, review-matrix · E review |
 | D8 | Container deleted while its contents were moved elsewhere | 4 | 2 | 8 | ✅ I container-deletions |
+| D9 | A shelf folder moved or renamed in the file explorer (or a folder holding it) taken for a deleted shelf | 4 | 3 | 12 | ✅ U rooted-vault · E locations (followed: nothing changes in BookStack) |
+| D10 | A shelf placed outside the sync folder, its location missing (settings from another device, renamed outside Obsidian) → its notes look deleted | 4 | 2 | 8 | ✅ U rooted-vault (stops mid-sync) · E locations (paused, said) |
+| D11 | A shelf folder moved inside another shelf's folder: whose notes are they? | 4 | 2 | 8 | ✅ U rooted-vault · E locations (refused in the settings; paused, said; moved back: nothing deleted) |
+| D12 | A folder in the sync folder named like a shelf placed elsewhere taken for that shelf | 3 | 2 | 6 | ✅ U rooted-vault · I locations (never synced, never deleted) |
 
 ## Several devices and settings
 

@@ -53,6 +53,7 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 		}
 		await this.plugin.saveSettings(); // normalises again, applies the schedule and log level
 		if (key === "syncMode") this.refreshDomState(); // shows/hides the live-mode settings
+		if (key.startsWith(SHELF)) this.update(); // shows/hides the shelf's location
 	}
 
 	override getSettingDefinitions(): SettingDefinitionItem[] {
@@ -177,7 +178,7 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: "Sync folder",
-						desc: "Vault folder that contains your shelves (empty = vault root). Nothing outside it is ever synced, renamed or deleted. Renaming or moving this folder in Obsidian updates this setting automatically. Each folder selected below is a BookStack shelf of the same name: Shelf/Book/Note.md, Shelf/Book/Chapter/Note.md.",
+						desc: "Vault folder that contains your shelves (empty = vault root). Nothing outside it is ever synced, renamed or deleted (except shelves you place elsewhere, below). Renaming or moving this folder in Obsidian updates this setting automatically. Each folder selected below is a BookStack shelf of the same name: Shelf/Book/Note.md, Shelf/Book/Chapter/Note.md. Synced shelf folders have a mark in the file explorer.",
 						render: (setting) => {
 							setting.addText((t) => {
 								t.setPlaceholder("(vault root)").setValue(this.plugin.settings.syncRoot);
@@ -270,19 +271,26 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 		return f instanceof TFolder ? f : null;
 	}
 
-	/** One toggle per folder of the sync folder, BookStack shelf (after "Test connection") or selected target. */
+	/**
+	 * One toggle per folder of the sync folder, BookStack shelf (after "Test connection") or
+	 * selected target; under each selected one, where its folder is (optional).
+	 */
 	private shelfToggles(): SettingDefinition[] {
 		const s = this.plugin.settings;
-		const local = (this.syncRootFolder()?.children ?? [])
+		const layout = this.plugin.layout();
+		const isFolder = (p: string) => this.app.vault.getAbstractFileByPath(p) instanceof TFolder;
+		const inSyncFolder = (this.syncRootFolder()?.children ?? [])
 			.filter((c): c is TFolder => c instanceof TFolder && !c.name.startsWith("."))
-			.map((f) => f.name);
-		const names = Array.from(new Set([...local, ...(this.remoteShelves ?? []), ...s.syncTargets])).sort((a, b) => a.localeCompare(b));
-		return names.map((name) => {
+			.map((f) => f.name)
+			.filter((n) => !layout.places.has(n)); // a folder named like a shelf placed elsewhere is not that shelf
+		const local = [...inSyncFolder, ...s.syncTargets.filter((t) => layout.places.has(t) && isFolder(layout.shelfFolder(t)))];
+		const names = Array.from(new Set([...inSyncFolder, ...(this.remoteShelves ?? []), ...s.syncTargets])).sort((a, b) => a.localeCompare(b));
+		return names.flatMap((name) => {
 			const where = [local.includes(name) ? "vault" : null, this.remoteShelves?.includes(name) ? "BookStack" : null]
 				.filter(Boolean)
 				.join(" + ");
 			const selectedButGone = !where && s.syncTargets.includes(name);
-			return {
+			const toggle: SettingDefinition = {
 				name,
 				desc: where
 					? `Shelf folder — exists in: ${where}`
@@ -294,6 +302,37 @@ export class BookStackSyncSettingTab extends PluginSettingTab {
 				aliases: ["shelf", "target"],
 				control: { type: "toggle", key: `${SHELF}${name}` },
 			};
+			if (!s.syncTargets.includes(name)) return [toggle];
+			const place = layout.places.get(name);
+			const location: SettingDefinition = {
+				name: `Location of "${name}"`,
+				desc: `Optional: the folder its shelf folder is in (now ${layout.shelfFolder(name)}). Empty: the sync folder; "/": the vault root. Changing it moves the folder there, like moving it in the file explorer (which also changes this).`,
+				aliases: ["location", "place", "folder", "shelf"],
+				render: (setting) => {
+					setting.addText((t) => {
+						const shown = () => {
+							const p = this.plugin.layout().places.get(name);
+							return p === undefined ? "" : p === "" ? "/" : p;
+						};
+						t.setPlaceholder("(sync folder)").setValue(place === undefined ? "" : place === "" ? "/" : place);
+						// applied on Enter / leaving the field, never on each keystroke
+						t.inputEl.addEventListener("change", () => {
+							this.plugin.background(
+								this.plugin.setShelfLocation(name, t.inputEl.value).then((err) => {
+									if (err) {
+										new Notice(`BookStack Sync: ${err}`, 8000);
+										t.setValue(shown());
+									} else {
+										this.update();
+									}
+								}),
+								"could not change the shelf's location",
+							);
+						});
+					});
+				},
+			};
+			return [toggle, location];
 		});
 	}
 }

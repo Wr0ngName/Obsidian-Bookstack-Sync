@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- New: shelves can live anywhere in the vault. Optional — by default every shelf is still in the sync folder. Give a shelf a **Location** (settings → Synced shelves), or just move its folder in the file explorer: the sync follows the folder, and nothing changes in BookStack. Renaming a shelf folder still renames the shelf, wherever it is. A shelf folder cannot be inside another shelf's folder (the setting refuses it; if moved there, syncing pauses and says so). Before, moving a whole shelf folder out of the sync folder removed its pages from BookStack (after asking); now the shelf simply syncs from its new place.
+- New: every synced shelf folder has a small mark in the file explorer, wherever it is, so you always see what syncs.
+- Fixed: the shelf list in the settings showed the shelves as they were when Obsidian started — a shelf folder created, renamed or moved since, or a shelf selected by a sync rename, appeared only after a restart. It is now kept up to date, also while the settings are open.
+- Docs: the FAQ on several devices now describes the per-device sync data of 1.1.3.
+
 ## 1.1.4
 
 Found by testing the last code lines no test ran (each now covered by a test against a real BookStack, or clicked in a real Obsidian):
