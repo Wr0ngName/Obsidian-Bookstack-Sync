@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.4
+
+Found by testing the last code lines no test ran (each now covered by a test against a real BookStack, or clicked in a real Obsidian):
+
+- Fixed: a case-only rename interrupted by a crash, when both the old and the new name had been taken by other notes meanwhile, could send one of those other notes' text over the page. The note now stays under its temporary name, with a warning to rename it by hand.
+- Fixed: a case-only rename interrupted by a crash that could not be finished at the next start (file locked) could take the note for deleted and delete its page. It is now retried at the next sync.
+- Fixed: a shelf renamed in BookStack to the name of a folder already in the vault (not a synced shelf) gave an error at every sync. The folder is left alone, with a warning.
+- Tests: the first-start dialog, the "Last sync" report (and its long lists), changing the sync folder, *Reset sync state* and removing a role in the permissions dialog, clicked in a real Obsidian, desktop and phone; permissions BookStack refuses or cannot be reached; Push only re-sending a page deleted in BookStack; Pull only keeping an edited note whose page was deleted; renames that cannot happen as planned.
+
 ## 1.1.3
 
 From a risk analysis of real use (docs/RISKS.md), each risk tested in a real Obsidian or against a real BookStack.

@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { App, Menu, notices, openedModals, TFile } from "../support/obsidian-mock";
 import BookStackSyncPlugin from "../../src/main";
 import { hashText } from "../../src/core/content";
+import { BookStackClient, BookStackError } from "../../src/core/bookstack-api";
 import { BOOKSTACK_URL, makeClient, seedRemote, TOKEN_ID, TOKEN_SECRET, waitForBookStack, wipeBookStack } from "../support/harness";
 
 const MANIFEST = { id: "bookstack-sync", dir: ".obsidian/plugins/bookstack-sync", version: "test" };
@@ -359,6 +360,30 @@ describe("plugin end-to-end", () => {
 		notices.length = 0;
 		expect(await plugin.openPermissions("Shelf/Book A")).toBeNull();
 		expect(notices.join("\n")).toMatch(/may not manage the permissions of this book/);
+	});
+
+	it("permissions saved but refused by BookStack: a precise message, the dialog stays open with the changes", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings());
+		await within(plugin.syncNow());
+		const modal = (await plugin.openPermissions("Shelf/Book A/Intro.md"))!;
+		expect(modal).not.toBeNull();
+		const refuse = vi.spyOn(BookStackClient.prototype, "setPermissions").mockRejectedValue(new BookStackError("forbidden", "This action is unauthorized", 403));
+		notices.length = 0;
+		expect(await modal.save()).toBe(false);
+		expect(notices.join("\n")).toMatch(/could not save permissions — BookStack refused the change: the API token's user may not change the permissions of this item/);
+		refuse.mockRestore();
+	});
+
+	it("permissions cannot be read because BookStack cannot be reached: says so (no dialog)", async () => {
+		await seedRemote(api, "Shelf");
+		await start(settings());
+		await within(plugin.syncNow());
+		const down = vi.spyOn(BookStackClient.prototype, "getPermissions").mockRejectedValue(new BookStackError("network", "Cannot reach BookStack at http://bookstack: offline", undefined));
+		notices.length = 0;
+		expect(await plugin.openPermissions("Shelf/Book A/Intro.md")).toBeNull();
+		expect(notices.join("\n")).toMatch(/cannot open permissions — Cannot reach BookStack at .*: offline/);
+		down.mockRestore();
 	});
 
 	it("moves the API token secret out of the vault (data.json) into Obsidian's secret storage on update", async () => {

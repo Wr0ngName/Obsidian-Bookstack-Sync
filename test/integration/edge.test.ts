@@ -175,6 +175,20 @@ describe("migration from the v1 database", () => {
 		expect(changes(await ctx.sync())).toBe(0);
 	});
 
+	it("a page renamed in BookStack after the v1 sync: renamed in the vault at migration, never taken for a local rename", async () => {
+		const { p1 } = await seedRemote(ctx.api, "Shelf");
+		await ctx.sync();
+		const v1 = await v1Db(new Date(Date.now() + 5000));
+		await ctx.api.updatePage(p1.id, { name: "Introduction" });
+		ctx.saved = JSON.stringify(v1);
+		const r = await ctx.sync();
+		expect(r.errors).toEqual([]);
+		expect(await ctx.vault.exists("Shelf/Book A/Introduction.md")).toBe(true);
+		expect(await ctx.vault.exists("Shelf/Book A/Intro.md")).toBe(false);
+		expect((await ctx.api.getPage(p1.id)).name).toBe("Introduction"); // BookStack's name kept
+		expect(changes(await ctx.sync())).toBe(0);
+	});
+
 	it("never deletes on migration even if v1 points at missing files", async () => {
 		await seedRemote(ctx.api, "Shelf");
 		await ctx.sync();

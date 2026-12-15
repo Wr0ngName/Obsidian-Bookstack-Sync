@@ -1,10 +1,10 @@
 /** Unit checks for the rest of the 1.1.1 review (pure functions). */
 import { describe, expect, it } from "vitest";
 import { findAssetRefs, toLocalMarkdown, toRemoteMarkdown, type AssetRecord } from "../../src/core/assets";
-import { isRecordedRemote, remoteContentHash, remoteIdentity } from "../../src/core/content";
-import { findNoteLinks, linksToRemote } from "../../src/core/links";
+import { isRecordedRemote, parseNote, remoteContentHash, remoteIdentity } from "../../src/core/content";
+import { findNoteLinks, linksToLocal, linksToRemote } from "../../src/core/links";
 import { markdownLinks } from "../../src/core/markdown";
-import { remoteNameFor } from "../../src/core/names";
+import { remoteNameFor, uniquePath } from "../../src/core/names";
 import { fileIndex, resolveLinkAmong } from "../../src/core/vault";
 
 describe("BookStack names kept through a rename in the vault", () => {
@@ -70,6 +70,31 @@ describe("links whose text is an image", () => {
 		];
 		expect(toLocalMarkdown(remote, recs)).toBe(local);
 		expect(toLocalMarkdown(remote, [...recs].reverse())).toBe(local);
+	});
+});
+
+describe("defensive fallbacks (never reached by real data so far, so checked here)", () => {
+	it('a quoted tags property with an invalid escape ("bad\\x") is read as written, not dropped', () => {
+		expect(parseNote('---\ntags: "bad\\x"\n---\ntext').propertyTags).toEqual(["bad\\x"]);
+	});
+
+	it("a kept link written as a /books/…/page/… address is checked like the others: renamed note → written anew", async () => {
+		const r = await linksToLocal("See [T](https://bs/books/b/page/p).", {
+			bases: ["https://bs"],
+			selfId: 1,
+			records: [{ local: "[[Old]]", remote: "[T](https://bs/books/b/page/p)" }],
+			pathOf: (id) => (id === 5 ? "New.md" : null),
+			idOfSlug: (book, page) => (book === "b" && page === "p" ? 5 : null),
+			headings: async () => [],
+			link: async (path, _sub, alias) => `[[${path.replace(/\.md$/, "")}${alias ? `|${alias}` : ""}]]`,
+			selfPath: "Self.md",
+			targetOf: async (lp) => (lp === "New" ? "New.md" : null), // "Old" leads nowhere now
+		});
+		expect(r.markdown).toBe("See [[New|T]].");
+	});
+
+	it("no free name at all (999 taken): a clear error, never an endless loop", () => {
+		expect(() => uniquePath("Shelf", "Page", ".md", () => true)).toThrow("Cannot find a free name for Shelf/Page.md");
 	});
 });
 
