@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.4
 
 Found by testing the last code lines no test ran (each now covered by a test against a real BookStack, or clicked in a real Obsidian):
 
