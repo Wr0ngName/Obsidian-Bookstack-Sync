@@ -3,7 +3,8 @@ import { tmpdir } from "os";
 import * as nodePath from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { wikilinkSafeFileName } from "../../src/core/engine";
-import { isInsideRoot, normalizeRoot, RootedVault, rootAfterRename, toEnginePath, toVaultPath } from "../../src/core/rooted-vault";
+import { isInsideRoot, Layout, normalizeRoot, RootedVault, rootAfterRename, SyncFolderMissingError, toEnginePath, toVaultPath } from "../../src/core/rooted-vault";
+import { shelfMarkerCss } from "../../src/obsidian/shelf-marker";
 import { isInTargets, normalizeSettings } from "../../src/settings";
 import { FsVault } from "../support/fs-vault";
 
@@ -176,5 +177,87 @@ describe("settings", () => {
 		expect(normalizeSettings({ syncRoot: "/Notes\\BookStack/" }).syncRoot).toBe("Notes/BookStack");
 		expect(normalizeSettings({ syncRoot: "../x" }).syncRoot).toBe("");
 		expect(normalizeSettings({}).syncRoot).toBe("");
+	});
+});
+
+describe("shelves placed outside the sync folder", () => {
+	// sync folder "Wiki"; shelf "Eng" placed in "Work/Teams", shelf "Home" in the vault root, "Docs" in the sync folder
+	const layout = new Layout("Wiki", { Eng: "Work/Teams", Home: "" });
+
+	it("maps each shelf's folder wherever it is, and back", () => {
+		expect(layout.toEngine("Work/Teams/Eng/Book/x.md")).toBe("Eng/Book/x.md");
+		expect(layout.toEngine("Work/Teams/Eng")).toBe("Eng");
+		expect(layout.toEngine("Home/Book/x.md")).toBe("Home/Book/x.md");
+		expect(layout.toEngine("Wiki/Docs/Book/x.md")).toBe("Docs/Book/x.md");
+		expect(layout.toVault("Eng/Book/x.md")).toBe("Work/Teams/Eng/Book/x.md");
+		expect(layout.toVault("Home/Book/x.md")).toBe("Home/Book/x.md");
+		expect(layout.toVault("Docs/Book/x.md")).toBe("Wiki/Docs/Book/x.md");
+		expect(layout.toVault("")).toBe("Wiki");
+		for (const p of ["Work/Teams/Eng/B/x.md", "Home/B/y.md", "Wiki/Docs/B/z.md", "Work/other.md", "_attachments/a.png"]) {
+			expect(layout.toVault(layout.toEngine(p))).toBe(p);
+		}
+	});
+
+	it("anything else is outside every shelf: next to a shelf, a same-named folder elsewhere, the folder holding it", () => {
+		expect(layout.toEngine("Work/Teams/notes.md")).toBe("/Work/Teams/notes.md");
+		expect(layout.toEngine("Work/Teams/Engineering/x.md")).toBe("/Work/Teams/Engineering/x.md"); // prefix, not the folder
+		expect(layout.toEngine("Wiki/Eng/Book/x.md")).toBe("/Wiki/Eng/Book/x.md"); // "Eng" in the sync folder is not the shelf
+		expect(layout.toEngine("Other/Home/x.md")).toBe("/Other/Home/x.md");
+	});
+
+	it("a shelf folder renamed by the sync stays where it is", () => {
+		const l = new Layout("Wiki", { Eng: "Work" });
+		l.follow("Eng", "Engineering");
+		expect(l.toVault("Engineering/B/x.md")).toBe("Work/Engineering/B/x.md");
+		l.follow("Docs", "Documents"); // in the sync folder: nothing to carry
+		expect(l.toVault("Documents/B/x.md")).toBe("Wiki/Documents/B/x.md");
+		l.follow("Eng/B", "Eng/C"); // not a shelf folder
+		expect(l.places.has("Eng/C")).toBe(false);
+	});
+
+	it("a shelf folder inside another shelf's folder is refused (the sync would not know whose notes they are)", () => {
+		expect(layout.problem(["Eng", "Home", "Docs"])).toBeNull();
+		expect(new Layout("", { B: "A/Book" }).problem(["A", "B"])).toMatch(/the folder of shelf "B" \(A\/Book\/B\) is inside the folder of shelf "A"/);
+		expect(new Layout("", { B: "a" }).problem(["A", "B"])).toMatch(/inside the folder of shelf "A"/); // whatever the capitals
+		expect(new Layout("Wiki", { B: "Wiki/A" }).problem(["A", "B"])).toMatch(/shelf "B"/);
+		expect(new Layout("", { B: "AB" }).problem(["A", "B"])).toBeNull(); // "AB/B" is not inside "A"
+	});
+
+	it("before a change in a shelf placed elsewhere, its folder's location must still exist", async () => {
+		const dir = await mkdtemp(nodePath.join(tmpdir(), "bsync-places-"));
+		try {
+			const fsv = new FsVault(dir);
+			await fsv.put("Work/Eng/Book/a.md", "a");
+			const v = new RootedVault(fsv, new Layout("", { Eng: "Work" }));
+			await v.write("Eng/Book/a.md", "b");
+			expect(await fsv.read("Work/Eng/Book/a.md")).toBe("b");
+			await fsv.rename("Work", "Elsewhere");
+			await expect(v.write("Eng/Book/a.md", "c")).rejects.toThrow(SyncFolderMissingError);
+			await expect(v.create("Eng/Book/n.md", "n")).rejects.toThrow(/the folder "Work" \(where shelf "Eng" is\) was moved or removed/);
+			expect(await fsv.exists("Work")).toBe(false); // never recreated
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("settings: a location is kept for selected shelves only, and must be a valid folder path", () => {
+		const s = normalizeSettings({ syncTargets: ["Eng", "Home", "Docs"], shelfFolders: { Eng: "/Work\\Teams/", Home: "/", Gone: "X", Docs: "../x" } });
+		expect(s.shelfFolders).toEqual({ Eng: "Work/Teams", Home: "" });
+		// a data.json crafted with "__proto__" never changes what the object is
+		const odd = normalizeSettings({ syncTargets: ["__proto__"], shelfFolders: JSON.parse('{"__proto__": "X"}') });
+		expect(Object.keys(odd.shelfFolders)).toEqual([]);
+		expect(Object.getPrototypeOf(odd.shelfFolders)).toBe(Object.prototype);
+		expect(normalizeSettings({ syncTargets: ["A"], shelfFolders: ["A"] }).shelfFolders).toEqual({});
+		expect(normalizeSettings({}).shelfFolders).toEqual({});
+	});
+});
+
+describe("the mark on shelf folders in the file explorer", () => {
+	it("one rule for all of them, paths quoted exactly", () => {
+		expect(shelfMarkerCss([])).toBe("");
+		const css = shelfMarkerCss(["Work/Eng", 'Say "hi"\\x']);
+		expect(css).toContain('.nav-folder-title[data-path="Work/Eng"] .nav-folder-title-content::after,');
+		expect(css).toContain('.nav-folder-title[data-path="Say \\"hi\\"\\\\x"] .nav-folder-title-content::after {');
+		expect(css.match(/\{/g)).toHaveLength(1);
 	});
 });

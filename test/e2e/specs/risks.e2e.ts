@@ -10,7 +10,7 @@
  */
 import { browser, expect } from "@wdio/globals";
 import { bs, galleryOf, getPage, listPages, pageByName, PNG, seed, updatePage, wipe } from "../support/bookstack";
-import { backgroundSync, clickModalButton, create, finishSync, modalText, modify, notices, openNote, read, startSyncNow, syncNow, until } from "../support/obsidian";
+import { backgroundSync, clickModalButton, create, finishSync, lastReport, modalText, modify, notices, openNote, read, startSyncNow, syncNow, until } from "../support/obsidian";
 
 type AnyApp = any;
 
@@ -63,11 +63,7 @@ const connectionBack = () =>
 		const w = window as AnyApp;
 		if (w.__e2eMakeClient) (app as AnyApp).plugins.plugins["bookstack-sync"].makeClient = w.__e2eMakeClient;
 	});
-const report = () =>
-	browser.executeObsidian(({ app }) => {
-		const r = (app as AnyApp).plugins.plugins["bookstack-sync"].lastReport;
-		return r as { errors: unknown[]; pushed: number; pulled: number; createdLocal: number; createdRemote: number; renamedOrMoved: number; deletedLocal: number; deletedRemote: number; downloaded: number };
-	});
+const report = lastReport;
 const changed = async () => {
 	const r = await report();
 	return r.pushed + r.pulled + r.createdLocal + r.createdRemote + r.renamedOrMoved + r.deletedLocal + r.deletedRemote + r.downloaded;

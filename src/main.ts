@@ -10,7 +10,8 @@ import { ObsidianVault, obsidianTransport, SelfOps } from "./obsidian/adapters";
 import { closeAllDialogs, ConfirmDeletionModal, ConfirmModal, ConflictModal, FirstRunModal, ReportModal } from "./obsidian/modals";
 import { PermissionsModal } from "./obsidian/permissions-modal";
 import { BookStackSyncSettingTab } from "./obsidian/settings-tab";
-import { normalizeRoot, RootedVault, rootAfterRename, toEnginePath } from "./core/rooted-vault";
+import { Layout, normalizeRoot, parentFolder, RootedVault, rootAfterRename } from "./core/rooted-vault";
+import { ShelfMarker } from "./obsidian/shelf-marker";
 import { NoteStatus, noteStatus } from "./core/note-status";
 import { ignoreMatcher, isIgnoredPath, rebase } from "./core/names";
 import { BookStackSyncSettings, isInTargets, legacyTokenSecret, normalizeSettings } from "./settings";
@@ -62,8 +63,9 @@ export default class BookStackSyncPlugin extends Plugin {
 	private stateSaveTimer: number | null = null;
 	/** Folder moves just handled: the per-item events that follow are covered by them. */
 	private recentFolderMoves: { from: string; to: string; until: number }[] = [];
-	/** Sync-folder moves just applied (their per-file events must not become rename hints). */
-	private recentRootMoves: { from: string; to: string; until: number }[] = [];
+	/** Moves of the sync folder or of shelf folders just followed: where the shelves were before. */
+	private recentLayoutMoves: { before: Layout; until: number }[] = [];
+	private readonly marker = new ShelfMarker();
 
 	// ================================================================ lifecycle
 
@@ -95,6 +97,11 @@ export default class BookStackSyncPlugin extends Plugin {
 			this.registerDomEvent(doc, "visibilitychange", () => {
 				if (doc.visibilityState === "visible") this.remindWaiting();
 			});
+			// the mark on synced shelf folders in the file explorer, also in pop-out windows
+			this.marker.attach(doc);
+			this.registerEvent(this.app.workspace.on("window-open", (w) => this.marker.attach(w.doc)));
+			this.registerEvent(this.app.workspace.on("window-close", (w) => this.marker.forget(w.doc)));
+			this.updateShelfMarker();
 		}
 
 		this.addCommand({ id: "batch-sync-notes", name: "Sync now", callback: () => void this.syncNow() });
@@ -126,6 +133,13 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.addSettingTab(this.settingTab);
 
 		this.registerEvent(this.app.vault.on("rename", (f, oldPath) => this.onRename(f, oldPath)));
+		// the settings list the shelf folders: kept up to date (Obsidian shows the list as last built)
+		const folderEvent = (f: TAbstractFile, oldPath?: string) => {
+			if (f instanceof TFolder && (this.listedInSettings(f.path) || (oldPath !== undefined && this.listedInSettings(oldPath)))) this.refreshSettingTab();
+		};
+		this.registerEvent(this.app.vault.on("create", (f) => folderEvent(f)));
+		this.registerEvent(this.app.vault.on("delete", (f) => folderEvent(f)));
+		this.registerEvent(this.app.vault.on("rename", (f, oldPath) => folderEvent(f, oldPath)));
 		this.registerEvent(this.app.vault.on("modify", (f) => this.onLocalChange(f.path)));
 		this.registerEvent(
 			this.app.vault.on("create", (f) => {
@@ -151,7 +165,9 @@ export default class BookStackSyncPlugin extends Plugin {
 		// (answered "keep everything" / "skip"): nothing acts on a stopped plugin
 		this.unloading = true;
 		closeAllDialogs();
+		this.marker.detach();
 		if (this.unsyncableTimer !== null) window.clearTimeout(this.unsyncableTimer);
+		if (this.settingTabTimer !== null) window.clearTimeout(this.settingTabTimer);
 		void this.scheduler?.dispose();
 		this.clearInterval();
 		if (this.stateSaveTimer !== null) window.clearTimeout(this.stateSaveTimer);
@@ -207,6 +223,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		const raw: unknown = await this.loadData();
 		this.settings = normalizeSettings(raw);
 		this.logger.level = this.settings.logLevel;
+		this.updateShelfMarker();
 		const legacy = legacyTokenSecret(raw);
 		if (legacy) await this.moveTokenSecretOutOfVault(legacy);
 	}
@@ -246,6 +263,13 @@ export default class BookStackSyncPlugin extends Plugin {
 	async saveSettings(): Promise<void> {
 		this.settings = normalizeSettings(this.settings);
 		this.logger.level = this.settings.logLevel;
+		this.updateShelfMarker();
+		// what the settings tab lists changed (not on every setting: that would redraw it each time)
+		const shelves = JSON.stringify([this.settings.syncRoot, this.settings.syncTargets, this.settings.shelfFolders]);
+		if (shelves !== this.listedShelves) {
+			this.listedShelves = shelves;
+			this.refreshSettingTab();
+		}
 		await this.saveData(this.settings);
 		this.applySchedule();
 	}
@@ -280,9 +304,58 @@ export default class BookStackSyncPlugin extends Plugin {
 
 	// ================================================================== events
 
-	/** Vault path → path relative to the sync folder ("/…" when outside it). */
+	/** Where the shelves are: the sync folder, and the shelves placed elsewhere. */
+	layout(): Layout {
+		return new Layout(this.settings.syncRoot, this.settings.shelfFolders);
+	}
+
+	/** Vault path → path starting with its shelf's name ("/…" when outside every shelf). */
 	rel(vaultPath: string): string {
-		return toEnginePath(this.settings.syncRoot, vaultPath);
+		return this.layout().toEngine(vaultPath);
+	}
+
+	/**
+	 * The same, for a path that existed before a move of the shelves just followed: it was in
+	 * a shelf as they were then.
+	 */
+	private relBefore(oldVaultPath: string): string {
+		const now = this.rel(oldVaultPath);
+		if (isInTargets(now, this.settings.syncTargets)) return now;
+		for (const m of [...this.recentLayoutMoves].reverse()) {
+			const was = m.before.toEngine(oldVaultPath);
+			if (!was.startsWith("/")) return was;
+		}
+		return now;
+	}
+
+	private settingTabTimer: number | null = null;
+	private listedShelves = "";
+
+	/** A folder the settings tab lists: one directly in the sync folder, or a shelf folder. */
+	private listedInSettings(folderPath: string): boolean {
+		const layout = this.layout();
+		return parentFolder(folderPath) === this.settings.syncRoot || this.settings.syncTargets.some((t) => layout.shelfFolder(t) === folderPath);
+	}
+
+	/** Rebuild the settings tab's list soon (once for a burst of changes, e.g. a large folder moved). */
+	private refreshSettingTab(): void {
+		if (!this.layoutReady || this.settingTabTimer !== null) return;
+		this.settingTabTimer = window.setTimeout(() => {
+			this.settingTabTimer = null;
+			const tab = this.settingTab?.containerEl;
+			// never under the user's typing: once they leave the field
+			const typing = tab?.ownerDocument?.activeElement;
+			if (typing && typing.tagName === "INPUT" && tab?.contains(typing)) {
+				this.refreshSettingTab();
+				return;
+			}
+			if (!this.unloading) this.settingTab?.update();
+		}, 200);
+	}
+
+	private updateShelfMarker(): void {
+		const layout = this.layout();
+		this.marker.show(this.settings.syncTargets.map((t) => layout.shelfFolder(t)));
 	}
 
 	private isFolder(vaultPath: string): boolean {
@@ -311,30 +384,22 @@ export default class BookStackSyncPlugin extends Plugin {
 
 	private onRename(file: TAbstractFile, oldPath: string): void {
 		if (this.selfOps.isOwnRename(oldPath, file.path)) return;
-		// The sync folder itself (or a folder containing it) moved: follow it. Paths inside it
-		// are relative, so nothing else changes — and its per-file events are not renames.
-		const movedRoot = rootAfterRename(this.settings.syncRoot, oldPath, file.path, (p) => this.isFolder(p));
-		if (movedRoot !== null) {
-			if (movedRoot !== this.settings.syncRoot) {
-				this.recentRootMoves.push({ from: this.settings.syncRoot, to: movedRoot, until: Date.now() + 60000 });
-				this.settings.syncRoot = movedRoot;
-				this.background(this.saveSettings(), "could not save the settings");
-				new Notice(`BookStack Sync: sync folder is now "${movedRoot}".`);
-			}
-			return;
-		}
-		// The remaining per-file events of a sync-folder move that was already applied: the item
-		// keeps its place relative to the sync folder, so it is not a rename at all.
-		this.recentRootMoves = this.recentRootMoves.filter((m) => m.until > Date.now());
+		// The sync folder or a shelf folder (or a folder containing them) moved or was renamed:
+		// followed. Paths in a shelf start with its name, so nothing inside it changes.
+		if (this.followShelves(oldPath, file.path)) return;
+		// The remaining per-file events of such a move: the item keeps its place in its shelf,
+		// so it is not a rename at all.
+		this.recentLayoutMoves = this.recentLayoutMoves.filter((m) => m.until > Date.now());
+		const layout = this.layout();
 		if (
-			this.recentRootMoves.some((m) => {
-				const before = toEnginePath(m.from, oldPath);
-				return !before.startsWith("/") && before === toEnginePath(this.settings.syncRoot, file.path);
+			this.recentLayoutMoves.some((m) => {
+				const before = m.before.toEngine(oldPath);
+				return !before.startsWith("/") && before === layout.toEngine(file.path);
 			})
 		) {
 			return;
 		}
-		const oldRel = this.rel(oldPath);
+		const oldRel = this.relBefore(oldPath);
 		const newRel = this.rel(file.path);
 		// A folder move is one event for the folder, then one per item in it: those are already
 		// covered by the folder's (every record and hint follows the folder), so they are not
@@ -349,20 +414,74 @@ export default class BookStackSyncPlugin extends Plugin {
 		this.syncState.relocateAssets(oldRel, newRel);
 		if (this.syncState.dirty) this.scheduleStateSave();
 		const targets = this.settings.syncTargets;
-		const topLevel = (p: string) => p !== "" && !p.startsWith("/") && !p.includes("/");
-		// A synced shelf folder was renamed: follow it (the engine renames the shelf).
-		if (file instanceof TFolder && topLevel(oldRel) && topLevel(newRel) && targets.includes(oldRel)) {
-			this.settings.syncTargets = targets.map((t) => (t === oldRel ? newRel : t));
-			this.background(this.saveSettings(), "could not save the settings");
-			this.settingTab?.update();
-		}
-		if (isInTargets(oldRel, targets) || isInTargets(newRel, this.settings.syncTargets)) {
+		if (isInTargets(oldRel, targets) || isInTargets(newRel, targets)) {
 			this.syncState.addHint(oldRel, newRel);
 			this.scheduleStateSave();
 			this.onLocalChange(file.path);
 		}
 		if (file instanceof TFile) this.warnIfUnsyncable(file.path);
 		this.updateNoteStatus();
+	}
+
+	/**
+	 * Follows the sync folder and the shelf folders through a rename in the vault (by the user,
+	 * or by "Location" in the settings). A shelf folder moved elsewhere keeps syncing there; one
+	 * renamed renames its shelf (as before). True if anything moved.
+	 */
+	private followShelves(oldPath: string, newPath: string): boolean {
+		const s = this.settings;
+		const before = this.layout();
+		const isFolder = (p: string) => this.isFolder(p);
+		const root = rootAfterRename(s.syncRoot, oldPath, newPath, isFolder) ?? s.syncRoot;
+		const places: Record<string, string> = {};
+		const renamed: [string, string][] = [];
+		const moved: string[] = [];
+		const targets = s.syncTargets.map((t) => {
+			const placed = before.places.has(t);
+			const folder = rootAfterRename(before.shelfFolder(t), oldPath, newPath, isFolder);
+			if (folder === null) {
+				// not this folder: its location may have moved (even before the shelf folder exists)
+				if (placed) {
+					const was = s.shelfFolders[t];
+					const parent = rootAfterRename(was, oldPath, newPath, isFolder) ?? was;
+					if (parent !== was) moved.push(t);
+					places[t] = parent;
+				}
+				return t;
+			}
+			const name = folder.slice(folder.lastIndexOf("/") + 1);
+			const parent = parentFolder(folder);
+			if (name !== t) renamed.push([t, name]);
+			// (in the sync folder, following it, is not a move of the shelf: the sync folder's is said)
+			if (parent !== before.parentOf(t) && (placed || parent !== root)) moved.push(name);
+			if (parent !== root) places[name] = parent;
+			return name;
+		});
+		if (root === s.syncRoot && renamed.length === 0 && moved.length === 0) return false;
+		this.recentLayoutMoves.push({ before, until: Date.now() + 60000 });
+		const rootMoved = root !== s.syncRoot;
+		s.syncRoot = root;
+		s.syncTargets = targets;
+		s.shelfFolders = places;
+		for (const [from, to] of renamed) {
+			// the engine renames the shelf; the per-item events that follow are covered by this one
+			this.syncState.addHint(from, to);
+			this.recentFolderMoves.push({ from, to, until: Date.now() + 10000 });
+		}
+		this.background(this.saveSettings(), "could not save the settings");
+		this.settingTab?.update();
+		if (rootMoved) new Notice(`BookStack Sync: sync folder is now "${root}".`);
+		const layout = this.layout();
+		for (const shelf of moved) {
+			const where = layout.parentOf(shelf);
+			new Notice(`BookStack Sync: shelf "${shelf}" now syncs from "${layout.shelfFolder(shelf)}"${where === root ? " (in the sync folder)" : ""}.`);
+		}
+		if (renamed.length > 0) {
+			this.scheduleStateSave();
+			this.onLocalChange(newPath);
+		}
+		this.updateNoteStatus();
+		return true;
 	}
 
 	/** Where the note at `vaultPath` stands with BookStack (null: not BookStack's business). */
@@ -429,25 +548,67 @@ export default class BookStackSyncPlugin extends Plugin {
 		);
 	}
 
+	/** A folder typed in the settings: its exact path ("" = vault root), or why it cannot be used. */
+	private typedFolder(input: string): { path: string } | { error: string } {
+		const norm = normalizeRoot(input);
+		if (norm === null) return { error: `"${input}" is not a valid folder path (no "..", no hidden folders).` };
+		if (norm === "") return { path: "" };
+		const match = this.app.vault.getAllLoadedFiles().find((f) => f instanceof TFolder && f.path.toLowerCase() === norm.toLowerCase());
+		return match ? { path: match.path } : { error: `Folder "${norm}" does not exist in this vault.` }; // exact casing
+	}
+
 	/** Validate and set the sync folder (from the settings tab). Returns an error message or null. */
 	async setSyncRoot(input: string): Promise<string | null> {
-		const norm = normalizeRoot(input);
-		if (norm === null) return `"${input}" is not a valid folder path (no "..", no hidden folders).`;
-		let root = norm;
-		if (root !== "") {
-			const match = this.app.vault
-				.getAllLoadedFiles()
-				.find((f) => f instanceof TFolder && f.path.toLowerCase() === root.toLowerCase());
-			if (!match) return `Folder "${root}" does not exist in this vault.`;
-			root = match.path; // exact casing
-		}
+		const typed = this.typedFolder(input);
+		if ("error" in typed) return typed.error;
+		const root = typed.path;
 		if (root === this.settings.syncRoot) return null;
+		const problem = new Layout(root, this.settings.shelfFolders).problem(this.settings.syncTargets);
+		if (problem) return problem.charAt(0).toUpperCase() + problem.slice(1) + ".";
 		if (this.scheduler.busy) return "A sync is running; try again when it has finished.";
 		this.settings.syncRoot = root;
+		// a shelf placed in what is now the sync folder is simply in the sync folder
+		for (const [shelf, parent] of Object.entries(this.settings.shelfFolders)) if (parent === root) delete this.settings.shelfFolders[shelf];
 		// Links are relative to the sync folder: if this points at different content, linked notes
 		// would look deleted. The next sync therefore confirms every deletion, whatever the threshold.
 		if (this.syncState.size > 0) this.settings.confirmNextDeletions = true;
 		await this.saveSettings();
+		return null;
+	}
+
+	/**
+	 * Settings → a shelf's location: moves its folder there (exactly like moving it in the file
+	 * explorer, which is followed); "" = the sync folder, "/" = the vault root. Returns an error
+	 * message or null.
+	 */
+	async setShelfLocation(shelf: string, input: string): Promise<string | null> {
+		const s = this.settings;
+		if (!s.syncTargets.includes(shelf)) return `"${shelf}" is not a synced shelf.`;
+		let parent = s.syncRoot;
+		if (input.trim() !== "") {
+			const typed = this.typedFolder(input);
+			if ("error" in typed) return typed.error;
+			parent = typed.path;
+		}
+		const from = this.layout().shelfFolder(shelf);
+		const places = { ...s.shelfFolders };
+		if (parent === s.syncRoot) delete places[shelf];
+		else places[shelf] = parent;
+		const after = new Layout(s.syncRoot, places);
+		const to = after.shelfFolder(shelf);
+		if (to === from) return null;
+		const problem = after.problem(s.syncTargets);
+		if (problem) return problem.charAt(0).toUpperCase() + problem.slice(1) + ".";
+		if (this.scheduler.busy) return "A sync is running; try again when it has finished.";
+		const folder = this.app.vault.getAbstractFileByPath(from);
+		if (folder instanceof TFolder) {
+			if (this.app.vault.getAbstractFileByPath(to)) return `"${to}" already exists: move or rename it first.`;
+			await this.app.fileManager.renameFile(folder, to); // followed like a move in the file explorer
+			if (this.layout().shelfFolder(shelf) === to) return null;
+		}
+		s.shelfFolders = places;
+		await this.saveSettings();
+		this.updateNoteStatus();
 		return null;
 	}
 
@@ -495,7 +656,7 @@ export default class BookStackSyncPlugin extends Plugin {
 
 		const report = await runSync({
 			api: this.makeClient(),
-			vault: new RootedVault(new ObsidianVault(this.app, this.selfOps), s.syncRoot),
+			vault: new RootedVault(new ObsidianVault(this.app, this.selfOps), this.layout()),
 			state: this.syncState,
 			targets: s.syncTargets,
 			direction,
@@ -545,6 +706,11 @@ export default class BookStackSyncPlugin extends Plugin {
 			},
 			onTargetRenamed: (from, to) => {
 				this.settings.syncTargets = this.settings.syncTargets.map((t) => (t === from ? to : t));
+				const places = this.settings.shelfFolders;
+				if (this.layout().places.has(from)) {
+					places[to] = places[from]; // a shelf renamed in BookStack stays where its folder is
+					delete places[from];
+				}
 				this.background(this.saveSettings(), "could not save the settings");
 				this.settingTab?.update();
 			},
@@ -628,8 +794,17 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		if (s.syncTargets.length === 0) return "no shelves selected";
 		// never sync against a missing folder: every note would look deleted
-		if (s.syncRoot !== "" && !this.isFolder(s.syncRoot)) return `sync folder "${s.syncRoot}" not found — nothing was synced`;
-		return null;
+		const layout = this.layout();
+		if (s.syncRoot !== "" && s.syncTargets.some((t) => !layout.places.has(t)) && !this.isFolder(s.syncRoot)) {
+			return `sync folder "${s.syncRoot}" not found — nothing was synced`;
+		}
+		for (const t of s.syncTargets) {
+			const where = layout.places.get(t) ?? "";
+			if (where !== "" && !this.isFolder(where)) {
+				return `folder "${where}" (where shelf "${t}" is) not found — nothing was synced; move the shelf's folder back or change its location in the plugin settings`;
+			}
+		}
+		return layout.problem(s.syncTargets);
 	}
 
 	/** What the status bar's ⚠ stands for. */
@@ -976,8 +1151,7 @@ export default class BookStackSyncPlugin extends Plugin {
 		}
 		this.converting = true; // no sync starts meanwhile
 		try {
-			const root = this.settings.syncRoot;
-			const files = this.app.vault.getMarkdownFiles().filter((f) => root === "" || f.path.startsWith(`${root}/`));
+			const files = this.app.vault.getMarkdownFiles().filter((f) => isInTargets(this.rel(f.path), this.settings.syncTargets));
 			const todo: TFile[] = [];
 			for (const f of files) if (migrateLegacyFooter(await this.app.vault.cachedRead(f)) !== null) todo.push(f);
 			if (todo.length === 0) {

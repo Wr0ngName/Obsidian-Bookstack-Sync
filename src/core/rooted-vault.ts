@@ -1,8 +1,9 @@
 /**
- * Sync folder support: the engine always works with paths relative to the sync folder
- * ("Shelf/Book/Note.md"), so its logic and the persisted state are independent of where
- * that folder sits in the vault. Files outside the sync folder (e.g. images in a vault-wide
- * attachment folder) are represented as "/" + their vault path.
+ * Where the shelves are: the engine always works with paths that start with the shelf's name
+ * ("Shelf/Book/Note.md"), so its logic and the persisted state are independent of where the
+ * shelf folders sit in the vault. By default a shelf folder is in the sync folder; a shelf can
+ * also be placed in another folder of the vault (its "location"). Files outside every shelf
+ * (e.g. images in a vault-wide attachment folder) are represented as "/" + their vault path.
  */
 import { VaultAdapter, VaultEntry } from "./vault";
 
@@ -19,19 +20,84 @@ export function normalizeRoot(input: string | undefined | null): string | null {
 	return segs.join("/");
 }
 
+const join = (parent: string, name: string) => (parent === "" ? name : `${parent}/${name}`);
+/** The folder a vault path is in ("" = vault root). */
+export const parentFolder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+
+/**
+ * The sync folder, and the shelves placed elsewhere: shelf name → the folder their shelf folder
+ * is in ("" = vault root). A shelf not listed is in the sync folder.
+ */
+export class Layout {
+	readonly places: Map<string, string>;
+
+	constructor(
+		readonly root: string,
+		places: Record<string, string> | Map<string, string> = {},
+	) {
+		this.places = new Map(places instanceof Map ? places : Object.entries(places));
+	}
+
+	/** The vault folder of a shelf. */
+	shelfFolder(shelf: string): string {
+		return join(this.places.get(shelf) ?? this.root, shelf);
+	}
+
+	/** The folder a shelf folder is in: the sync folder, or its own location. */
+	parentOf(shelf: string): string {
+		return this.places.get(shelf) ?? this.root;
+	}
+
+	toEngine(vaultPath: string): string {
+		for (const shelf of this.places.keys()) {
+			const f = this.shelfFolder(shelf);
+			if (vaultPath === f || vaultPath.startsWith(f + "/")) return shelf + vaultPath.slice(f.length);
+		}
+		let rel: string;
+		if (this.root === "") rel = vaultPath;
+		else if (vaultPath === this.root) return "";
+		else if (vaultPath.startsWith(this.root + "/")) rel = vaultPath.slice(this.root.length + 1);
+		else return "/" + vaultPath;
+		// a folder of the sync folder named like a shelf placed elsewhere is not that shelf
+		return this.places.has(rel.split("/")[0]) ? "/" + vaultPath : rel;
+	}
+
+	toVault(enginePath: string): string {
+		if (enginePath.startsWith("/")) return enginePath.slice(1);
+		const top = enginePath.split("/")[0];
+		if (top !== "" && this.places.has(top)) return join(this.places.get(top)!, enginePath);
+		if (this.root === "") return enginePath;
+		return enginePath === "" ? this.root : `${this.root}/${enginePath}`;
+	}
+
+	/** A shelf folder renamed (by the sync): the new name stays where the folder is. */
+	follow(from: string, to: string): void {
+		if (from.includes("/") || to.includes("/") || !this.places.has(from) || this.places.has(to)) return;
+		this.places.set(to, this.places.get(from)!);
+	}
+
+	/** Why these shelves cannot sync where they are (one inside another), or null. */
+	problem(shelves: string[]): string | null {
+		const folders = shelves.map((s) => ({ s, f: this.shelfFolder(s).toLowerCase() }));
+		for (const a of folders) {
+			for (const b of folders) {
+				if (a !== b && a.f.startsWith(b.f + "/")) {
+					return `the folder of shelf "${a.s}" (${this.shelfFolder(a.s)}) is inside the folder of shelf "${b.s}" — move it out (a shelf cannot hold another)`;
+				}
+			}
+		}
+		return null;
+	}
+}
+
 /** Vault path → engine path. */
-export function toEnginePath(root: string, vaultPath: string): string {
-	if (root === "") return vaultPath;
-	if (vaultPath === root) return "";
-	if (vaultPath.startsWith(root + "/")) return vaultPath.slice(root.length + 1);
-	return "/" + vaultPath;
+export function toEnginePath(layout: string | Layout, vaultPath: string): string {
+	return (typeof layout === "string" ? new Layout(layout) : layout).toEngine(vaultPath);
 }
 
 /** Engine path → vault path. */
-export function toVaultPath(root: string, enginePath: string): string {
-	if (enginePath.startsWith("/")) return enginePath.slice(1);
-	if (root === "") return enginePath;
-	return enginePath === "" ? root : `${root}/${enginePath}`;
+export function toVaultPath(layout: string | Layout, enginePath: string): string {
+	return (typeof layout === "string" ? new Layout(layout) : layout).toVault(enginePath);
 }
 
 export function isInsideRoot(root: string, vaultPath: string): boolean {
@@ -77,27 +143,45 @@ export function rootAfterRename(
 	return null;
 }
 
-/** Thrown when the sync folder disappears during a run: the run must stop, not recreate it. */
+/** Thrown when the sync folder (or a shelf's location) disappears during a run: the run must stop, not recreate it. */
 export class SyncFolderMissingError extends Error {
 	readonly fatal = true;
-	constructor(root: string) {
-		super(`the sync folder "${root}" was moved or removed during the sync — sync stopped, run it again`);
+	constructor(root: string, shelf?: string) {
+		super(
+			shelf === undefined
+				? `the sync folder "${root}" was moved or removed during the sync — sync stopped, run it again`
+				: `the folder "${root}" (where shelf "${shelf}" is) was moved or removed during the sync — sync stopped, run it again`,
+		);
 		this.name = "SyncFolderMissingError";
 	}
 }
 
-/** VaultAdapter view of the sync folder over a whole-vault adapter. */
+/** VaultAdapter view of the shelves (in the sync folder, or placed elsewhere) over a whole-vault adapter. */
 export class RootedVault implements VaultAdapter {
+	readonly layout: Layout;
+
 	constructor(
 		private readonly inner: VaultAdapter,
-		readonly root: string,
-	) {}
+		layout: string | Layout,
+	) {
+		// a copy: shelf renames made by this run follow their folder here; the settings follow by onTargetRenamed
+		this.layout = typeof layout === "string" ? new Layout(layout) : new Layout(layout.root, layout.places);
+	}
+
+	get root(): string {
+		return this.layout.root;
+	}
 
 	private v(p: string): string {
-		return toVaultPath(this.root, p);
+		return this.layout.toVault(p);
 	}
 	private e(p: string): string {
-		return toEnginePath(this.root, p);
+		return this.layout.toEngine(p);
+	}
+
+	/** The shelf folder `from` is being renamed `to` by the sync: `to` is where `from` is. */
+	followShelf(from: string, to: string): void {
+		this.layout.follow(from, to);
 	}
 
 	async list(top: string): Promise<VaultEntry[]> {
@@ -107,11 +191,17 @@ export class RootedVault implements VaultAdapter {
 		const s = await this.inner.stat(this.v(path));
 		return s ? { ...s, path } : null;
 	}
-	/** Before any change inside the sync folder: it must still be where we think it is. */
+	/** Before any change inside a shelf: the folder it is in must still be where we think it is. */
 	private async guard(...paths: string[]): Promise<void> {
-		if (this.root === "" || paths.every((p) => p.startsWith("/"))) return;
-		const st = await this.inner.stat(this.root);
-		if (!st || st.kind !== "folder") throw new SyncFolderMissingError(this.root);
+		for (const p of paths) {
+			if (p.startsWith("/")) continue;
+			const top = p.split("/")[0];
+			const placed = top !== "" && this.layout.places.has(top);
+			const base = this.layout.parentOf(top);
+			if (base === "") continue;
+			const st = await this.inner.stat(base);
+			if (!st || st.kind !== "folder") throw new SyncFolderMissingError(base, placed ? top : undefined);
+		}
 	}
 
 	read(path: string): Promise<string> {
@@ -134,6 +224,7 @@ export class RootedVault implements VaultAdapter {
 		return this.inner.mkdir(this.v(path));
 	}
 	async rename(from: string, to: string): Promise<void> {
+		this.layout.follow(from, to); // a shelf folder renamed stays where it is
 		await this.guard(from, to);
 		return this.inner.rename(this.v(from), this.v(to));
 	}

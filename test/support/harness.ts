@@ -4,7 +4,7 @@ import * as nodePath from "path";
 import { BookStackClient } from "../../src/core/bookstack-api";
 import { Conflict, Direction, PlannedDeletion, Resolution, runSync, SyncReport } from "../../src/core/engine";
 import { createFetchTransport } from "./fetch-transport";
-import { RootedVault } from "../../src/core/rooted-vault";
+import { Layout, RootedVault } from "../../src/core/rooted-vault";
 import { loadState, StateStore } from "../../src/core/state";
 import { FsVault } from "./fs-vault";
 
@@ -76,6 +76,8 @@ export interface Ctx {
 	idProperty?: boolean;
 	/** Sync folder ("" = vault root). Test code uses real vault paths via `vault`. */
 	root: string;
+	/** Shelves placed outside the sync folder: shelf → the folder its folder is in (setting "Location"). */
+	places: Record<string, string>;
 	/** like a manual "Sync now": retry actions BookStack refused before */
 	retryRefused: boolean;
 	renamedTargets: [string, string][];
@@ -101,6 +103,7 @@ export async function makeCtx(targets: string[], opts: { root?: string; dir?: st
 		guard: 50,
 		ignore: ["*.excalidraw.md"],
 		root: opts.root ?? "",
+		places: {},
 		retryRefused: false,
 		renamedTargets: [],
 		hint(from, to) {
@@ -116,7 +119,7 @@ export async function makeCtx(targets: string[], opts: { root?: string; dir?: st
 			for (const h of pendingHints.splice(0)) state.addHint(h.from, h.to);
 			const report = await runSync({
 				api: ctx.api,
-				vault: new RootedVault(ctx.vault, ctx.root),
+				vault: new RootedVault(ctx.vault, new Layout(ctx.root, ctx.places)),
 				state,
 				targets: ctx.targets,
 				direction,
@@ -139,6 +142,10 @@ export async function makeCtx(targets: string[], opts: { root?: string; dir?: st
 				onTargetRenamed: (from, to) => {
 					ctx.renamedTargets.push([from, to]);
 					ctx.targets = ctx.targets.map((t) => (t === from ? to : t));
+					if (Object.prototype.hasOwnProperty.call(ctx.places, from)) {
+						ctx.places[to] = ctx.places[from];
+						delete ctx.places[from];
+					}
 				},
 			});
 			ctx.saved = JSON.stringify(state.toJSON());

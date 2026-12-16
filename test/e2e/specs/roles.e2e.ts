@@ -6,7 +6,7 @@
  */
 import { browser, expect } from "@wdio/globals";
 import { BOOKSTACK_LINK, createPage, getPage, listPages, seed, updatePage, wipe } from "../support/bookstack";
-import { backgroundSync, create, modalText, modify, read, rename, setSetting, syncNow, until } from "../support/obsidian";
+import { backgroundSync, create, lastReport, modalText, modify, read, rename, setSetting, syncNow, until } from "../support/obsidian";
 
 type AnyApp = any;
 type Role = "editor" | "viewer" | "nodelete" | "noupdate";
@@ -28,11 +28,7 @@ const useToken = (id: string, secret: string) =>
 		id,
 		secret,
 	);
-const report = () =>
-	browser.executeObsidian(({ app }) => {
-		const r = (app as AnyApp).plugins.plugins["bookstack-sync"].lastReport;
-		return r as { errors: unknown[]; refused: { op: string; held?: boolean }[]; pushed: number; pulled: number; createdLocal: number; createdRemote: number };
-	});
+const report = lastReport;
 
 for (const role of Object.keys(CAN) as Role[]) {
 	const can = CAN[role];

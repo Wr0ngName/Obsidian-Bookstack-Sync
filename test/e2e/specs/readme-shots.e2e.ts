@@ -95,6 +95,12 @@ const REMOTE = [
 		});
 		await browser.pause(500);
 		await browser.saveScreenshot(`${DIR}/settings-sync.png`);
+		await browser.execute(() => {
+			const h = [...document.querySelectorAll(".setting-group-heading, .setting-item-heading, h3, h2, .setting-item-name")].find((e) => e.textContent?.trim() === "Synced shelves");
+			h?.scrollIntoView({ block: "start" });
+		});
+		await browser.pause(500);
+		await browser.saveScreenshot(`${DIR}/settings-shelves.png`);
 		await browser.switchToWindow(main);
 		await browser.executeObsidian(async ({ app }) => {
 			(app as any).setting.close();

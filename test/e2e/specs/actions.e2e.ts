@@ -5,63 +5,15 @@
  */
 import { $, browser, expect } from "@wdio/globals";
 import { bs, listPages, seed, wipe } from "../support/bookstack";
-import { clickModalButton, clickWhenStill, modalText, notices, openNote, setSetting, syncNow, until } from "../support/obsidian";
+import { clickModalButton, clickWhenStill, lastReport, modalText, notices, openNote, pluginSettings, restartPlugin, setSetting, syncNow, until } from "../support/obsidian";
+import { closeSettings, inMainWindow, openPluginSettings, settingsNotices, typeInto } from "../support/settings";
 
 type AnyApp = any;
+const SYNC_FOLDER = 'input[placeholder="(vault root)"]';
 let ids: Awaited<ReturnType<typeof seed>>;
-let mainWindow = "";
-let settingsWindow = "";
 
-const settings = () => browser.executeObsidian(({ app }) => ({ ...(app as AnyApp).plugins.plugins["bookstack-sync"].settings }));
-const report = () => browser.executeObsidian(({ app }) => (app as AnyApp).plugins.plugins["bookstack-sync"].lastReport as { errors: unknown[]; createdLocal: number; createdRemote: number; deletedLocal: number; deletedRemote: number } | null);
-
-/** Restart the plugin (as Obsidian does at start), after its last save. */
-async function restartPlugin(): Promise<void> {
-	await browser.executeObsidian(async ({ app }) => {
-		const plugins = (app as AnyApp).plugins;
-		const instance = plugins.plugins["bookstack-sync"];
-		await plugins.disablePlugin("bookstack-sync");
-		await instance.saveChain;
-		await plugins.enablePlugin("bookstack-sync");
-	});
-	await until(async () => (await browser.executeObsidian(({ app }) => !!(app as AnyApp).plugins.plugins["bookstack-sync"]?.syncState)) === true, "restarted");
-}
-
-/** The plugin's settings tab: its own window on desktop, the app's window on phones. */
-async function openPluginSettings(): Promise<void> {
-	mainWindow ||= await browser.getWindowHandle();
-	const before = await browser.getWindowHandles();
-	await browser.executeObsidian(({ app }) => {
-		(app as AnyApp).setting.open();
-		(app as AnyApp).setting.openTabById("bookstack-sync");
-	});
-	if (await browser.executeObsidian(({ obsidian }) => obsidian.Platform.isMobile)) settingsWindow = mainWindow;
-	else {
-		await browser.waitUntil(async () => (await browser.getWindowHandles()).length > before.length, { timeout: 10000 });
-		settingsWindow = (await browser.getWindowHandles()).find((h) => !before.includes(h))!;
-	}
-	await browser.switchToWindow(settingsWindow);
-	await $("button=Test").waitForDisplayed({ timeout: 10000 });
-}
-async function closeSettings(): Promise<void> {
-	await browser.switchToWindow(mainWindow);
-	await browser.executeObsidian(({ app }) => (app as AnyApp).setting.close());
-}
-const windowNotices = async () => (await browser.execute(() => [...document.querySelectorAll(".notice")].map((n) => n.textContent ?? ""))).join("\n");
-
-/** Type into the sync folder field and leave it (the setting applies on "change"). */
-async function typeSyncFolder(value: string): Promise<void> {
-	const input = await $('input[placeholder="(vault root)"]');
-	await input.scrollIntoView();
-	await browser.execute(
-		(el, v) => {
-			(el as unknown as HTMLInputElement).value = v;
-			el.dispatchEvent(new Event("change"));
-		},
-		input,
-		value,
-	);
-}
+const settings = pluginSettings;
+const report = lastReport;
 
 describe("user actions (real Obsidian)", () => {
 	before(async () => {
@@ -118,16 +70,13 @@ describe("user actions (real Obsidian)", () => {
 			if (!app.vault.getAbstractFileByPath("Other root")) await app.vault.createFolder("Other root");
 		});
 		await openPluginSettings();
-		await typeSyncFolder("Nope");
-		await until(async () => /Folder "Nope" does not exist in this vault/.test(await windowNotices()), "the folder is refused");
+		await typeInto(SYNC_FOLDER, "Nope");
+		await until(async () => /Folder "Nope" does not exist in this vault/.test(await settingsNotices()), "the folder is refused");
 		expect(await browser.execute(() => (document.querySelector('input[placeholder="(vault root)"]') as HTMLInputElement).value)).toBe("");
-		await typeSyncFolder("Other root");
-		await browser.switchToWindow(mainWindow);
-		await until(async () => (await settings()).syncRoot === "Other root", "the sync folder applied");
-		await browser.switchToWindow(settingsWindow);
-		await typeSyncFolder("");
-		await browser.switchToWindow(mainWindow);
-		await until(async () => (await settings()).syncRoot === "", "back to the vault root");
+		await typeInto(SYNC_FOLDER, "Other root");
+		await inMainWindow(() => until(async () => (await settings()).syncRoot === "Other root", "the sync folder applied"));
+		await typeInto(SYNC_FOLDER, "");
+		await inMainWindow(() => until(async () => (await settings()).syncRoot === "", "back to the vault root"));
 		await closeSettings();
 		await syncNow();
 		expect((await report())!.errors).toEqual([]);
@@ -142,8 +91,9 @@ describe("user actions (real Obsidian)", () => {
 		await clickWhenStill(reset);
 		const confirm = $('//div[contains(concat(" ", @class, " "), " modal ") and .//h3[normalize-space()="Reset sync state?"]]//button[normalize-space()="Reset"]');
 		await clickWhenStill(confirm);
-		await browser.switchToWindow(mainWindow);
-		await until(async () => (await browser.executeObsidian(({ app }) => (app as AnyApp).plugins.plugins["bookstack-sync"].syncState.size)) === 0, "the sync state reset");
+		await inMainWindow(() =>
+			until(async () => (await browser.executeObsidian(({ app }) => (app as AnyApp).plugins.plugins["bookstack-sync"].syncState.size)) === 0, "the sync state reset"),
+		);
 		await closeSettings();
 		await syncNow();
 		const r = (await report())!;

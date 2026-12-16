@@ -33,6 +33,11 @@ export interface BookStackSyncSettings {
 	maxDownloadMB: number;
 	/** Vault folder whose subfolders are the shelves ("" = vault root). */
 	syncRoot: string;
+	/**
+	 * Shelves placed outside the sync folder: shelf name → the vault folder its shelf folder is in
+	 * ("" = vault root). Optional: a shelf not listed is in the sync folder.
+	 */
+	shelfFolders: Record<string, string>;
 	/** Set when the sync folder was changed by hand: the next sync confirms every deletion. */
 	confirmNextDeletions: boolean;
 	/** Write `bookstack: page/<id>` into each synced note (recovery anchor; off by default). */
@@ -55,6 +60,7 @@ export const DEFAULT_SETTINGS: BookStackSyncSettings = {
 	ignorePatterns: ["*.excalidraw.md"],
 	maxDownloadMB: 20,
 	syncRoot: "",
+	shelfFolders: {},
 	confirmNextDeletions: false,
 	idProperty: false,
 };
@@ -118,12 +124,24 @@ export function normalizeSettings(raw: unknown): BookStackSyncSettings {
 			: [...d.ignorePatterns],
 		maxDownloadMB: clampInt(r.maxDownloadMB, LIMITS.maxDownloadMB.min, LIMITS.maxDownloadMB.max, d.maxDownloadMB),
 		syncRoot: (typeof r.syncRoot === "string" ? normalizeRoot(r.syncRoot) : null) ?? d.syncRoot,
+		shelfFolders: shelfFolders(r.shelfFolders, targets),
 		confirmNextDeletions: r.confirmNextDeletions === true,
 		idProperty: r.idProperty === true,
 	};
 }
 
-/** `path` is relative to the sync folder; a leading "/" marks a path outside it. */
+/** Locations of selected shelves only (unselecting a shelf forgets where it was). */
+function shelfFolders(v: unknown, targets: string[]): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+	for (const [shelf, folder] of Object.entries(v as Record<string, unknown>)) {
+		const norm = typeof folder === "string" ? normalizeRoot(folder) : null;
+		if (norm !== null && targets.includes(shelf) && shelf !== "__proto__") out[shelf] = norm;
+	}
+	return out;
+}
+
+/** `path` is an engine path (starts with the shelf's name); a leading "/" marks a path outside every shelf. */
 export function isInTargets(path: string, targets: string[]): boolean {
 	if (path.startsWith("/")) return false;
 	const top = path.split("/")[0];

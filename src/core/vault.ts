@@ -11,6 +11,8 @@ export interface VaultAdapter {
 	/** All entries under folder `top` (recursively), including `top` itself. Empty if it does not exist. */
 	list(top: string): Promise<VaultEntry[]>;
 	stat(path: string): Promise<VaultEntry | null>;
+	/** The shelf folder `from` is about to be renamed `to`: `to` is looked for where `from` is (shelves placed outside the sync folder). */
+	followShelf?(from: string, to: string): void;
 	read(path: string): Promise<string>;
 	/** Overwrite an existing file. */
 	write(path: string, content: string): Promise<void>;

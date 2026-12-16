@@ -26,6 +26,7 @@ import {
 	exists,
 	finishSync,
 	isMobile,
+	lastReport,
 	modalText,
 	modify,
 	notices,
@@ -44,11 +45,7 @@ let ids: Awaited<ReturnType<typeof seed>>;
 const INTRO = "Shelf/Book A/Intro.md";
 
 /** What the last sync did (the plugin's own report). */
-const report = () =>
-	browser.executeObsidian(({ app }) => {
-		const r = (app as AnyApp).plugins.plugins["bookstack-sync"].lastReport;
-		return r as { pushed: number; pulled: number; createdLocal: number; createdRemote: number; conflicts: number; warnings: string[]; errors: { path: string; message: string }[] };
-	});
+const report = lastReport;
 const changed = async () => {
 	const r = await report();
 	return r.pushed + r.pulled + r.createdLocal + r.createdRemote;
@@ -334,6 +331,9 @@ describe("code review fixes (real Obsidian)", () => {
 	describe("plugin lifecycle", () => {
 		it("settings changed on disk by another device are used at once", async () => {
 			await setSetting("deletionGuard", 10);
+			// another device's change arrives later than this device's own save: written right after
+			// it, Obsidian's file watcher may take it for that save (seen once in 24 runs)
+			await browser.pause(2000);
 			await browser.executeObsidian(({ app }) => {
 				const req = (window as AnyApp).require;
 				const fs = req("fs");
