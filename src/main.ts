@@ -344,7 +344,8 @@ export default class BookStackSyncPlugin extends Plugin {
 			this.settingTabTimer = null;
 			const tab = this.settingTab?.containerEl;
 			// never under the user's typing: once they leave the field
-			if (tab?.contains(tab.ownerDocument.activeElement) && tab.ownerDocument.activeElement?.tagName === "INPUT") {
+			const typing = tab?.ownerDocument?.activeElement;
+			if (typing && typing.tagName === "INPUT" && tab?.contains(typing)) {
 				this.refreshSettingTab();
 				return;
 			}
